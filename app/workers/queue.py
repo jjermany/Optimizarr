@@ -20,6 +20,7 @@ from app.models.settings import QueueSortEnum, Settings
 from app.services.job_service import _probe_partial_duration, cleanup_replaced_optimized_outputs, prune_job_history
 from app.services.notification_service import enqueue_job_complete, enqueue_job_failed, enqueue_low_disk_space_alert, format_display_name, handle_job_terminal_state
 from app.services.job_timing_service import start_encode_timing, stop_encode_timing, touch_encode_timing
+from app.services.movie_edition import movie_path_edition
 from app.services.plex_service import trigger_scan_after_job
 from app.services.optimization_service import (
     dimensions_match_target_box,
@@ -680,6 +681,8 @@ def _normalized_title_key(text: str) -> str:
 
 
 def _is_same_release_family(source_file: Path, candidate: Path) -> bool:
+    if movie_path_edition(str(source_file)) != movie_path_edition(str(candidate)):
+        return False
     source_prefix = _normalized_title_key(_candidate_title_prefix(source_file))
     candidate_prefix = _normalized_title_key(_candidate_title_prefix(candidate))
     if not source_prefix or not candidate_prefix:

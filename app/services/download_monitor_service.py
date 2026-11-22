@@ -28,6 +28,7 @@ from app.services.job_service import (
     find_existing_target_artifact_for_identity,
     media_identity_key,
 )
+from app.services.movie_edition import movie_path_edition, split_movie_edition
 from app.services.optimization_service import (
     dimensions_match_target_box,
     is_hdr_video,
@@ -95,27 +96,6 @@ _qbt_strike_state: dict[str, dict[str, object]] = {}
 _last_qbt_strike_cleanup_monotonic = 0.0
 _SAB_ORPHAN_CLEANUP_INTERVAL_SECONDS = 300
 _last_sab_orphan_cleanup_monotonic = 0.0
-_UNWANTED_RELEASE_VARIANT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r'\bsing[\s._-]*along\b', re.IGNORECASE),
-    re.compile(r"\bdirector'?s[\s._-]*cut\b", re.IGNORECASE),
-    re.compile(r'\bextended\b', re.IGNORECASE),
-    re.compile(r'\btheatrical\b', re.IGNORECASE),
-    re.compile(r'\bimax\b', re.IGNORECASE),
-    re.compile(r'\bopen[\s._-]*matte\b', re.IGNORECASE),
-    re.compile(r'\bunrated\b', re.IGNORECASE),
-    re.compile(r'\buncut\b', re.IGNORECASE),
-)
-_UNWANTED_RELEASE_VARIANT_REQUIRED_TOKENS: dict[re.Pattern[str], tuple[str, ...]] = {
-    _UNWANTED_RELEASE_VARIANT_PATTERNS[0]: ('sing', 'along', 'version'),
-    _UNWANTED_RELEASE_VARIANT_PATTERNS[1]: ('director', 'cut'),
-    _UNWANTED_RELEASE_VARIANT_PATTERNS[2]: ('extended',),
-    _UNWANTED_RELEASE_VARIANT_PATTERNS[3]: ('theatrical',),
-    _UNWANTED_RELEASE_VARIANT_PATTERNS[4]: ('imax',),
-    _UNWANTED_RELEASE_VARIANT_PATTERNS[5]: ('open', 'matte'),
-    _UNWANTED_RELEASE_VARIANT_PATTERNS[6]: ('unrated',),
-    _UNWANTED_RELEASE_VARIANT_PATTERNS[7]: ('uncut',),
-}
-
 _DOWNLOAD_ATTEMPTS_CLOSED_STATUSES = {
     DownloadJobStatus.waiting_encode.value,
     DownloadJobStatus.fallback_queued.value,
@@ -480,7 +460,9 @@ def _loose_download_identity_key(value: str | None) -> str | None:
     tokens = _extract_title_tokens(raw)
     if not tokens:
         return None
-    return f'loose:{year}:{tokens[0]}'
+    editions = '+'.join(sorted(movie_path_edition(raw)))
+    key = f'loose:{year}:{tokens[0]}'
+    return f'{key}:{editions}' if editions else key
 
 
 def _download_identity_keys(value: str | None) -> set[str]:
@@ -1057,8 +1039,11 @@ def _find_sab_queue_item_for_download_job(dj: DownloadJob, sab) -> dict | None:
         return None
 
     candidates: list[dict] = []
+    expected_edition = _expected_movie_edition(dj.source_file_path)
     for item in download_client_service.get_sab_queue_items(sab):
         name = str(item.get('name') or '')
+        if not _release_matches_edition(name, expected_edition):
+            continue
         item_keys = _download_identity_keys(name)
         if target_keys.isdisjoint(item_keys):
             continue
@@ -1620,10 +1605,11 @@ def recover_completed_artifact_for_source(
             return False
 
         completed_items = download_client_service.get_sab_completed_history_items(sab)
+        expected_edition = _expected_movie_edition(source_path)
         for item in completed_items:
             name = str(item.get('name') or '')
             name_key = _normalize_release_key(name)
-            if not name_key:
+            if not name_key or not _release_matches_edition(name, expected_edition):
                 continue
             if not any(k and (k in name_key or name_key in k) for k in keys):
                 continue
@@ -1729,10 +1715,11 @@ def _recover_sab_completed_for_waiting_queue_jobs(
             continue
 
         matched_item = None
+        expected_edition = _expected_movie_edition(probe.source_file_path)
         for item in completed_items:
             name = str(item.get('name') or '')
             name_key = _normalize_release_key(name)
-            if not name_key:
+            if not name_key or not _release_matches_edition(name, expected_edition):
                 continue
             if any(k and (k in name_key or name_key in k) for k in keys):
                 matched_item = item
@@ -1825,10 +1812,11 @@ def _recover_sab_completed_for_existing_download_jobs(
 
         matched_idx = None
         matched_item = None
+        expected_edition = _expected_movie_edition(dj.source_file_path)
         for idx, item in enumerate(completed_items):
             name = str(item.get('name') or '')
             name_key = _normalize_release_key(name)
-            if not name_key:
+            if not name_key or not _release_matches_edition(name, expected_edition):
                 continue
             if any(k and (k in name_key or name_key in k) for k in keys):
                 matched_idx = idx
@@ -2102,19 +2090,7 @@ def _build_search_query(
     *,
     include_resolution: bool | None = None,
 ) -> str:
-    stem = Path(source_path).stem
-    # Normalize dots/underscores to spaces
-    clean = re.sub(r'[._]', ' ', stem)
-    # Extract 4-digit year
-    year_match = re.search(r'\b(19|20)\d{2}\b', clean)
-    if year_match:
-        year = year_match.group(0)
-        # Strip any trailing punctuation/brackets left by the year pattern
-        # e.g. "Movie Name (2024) [...]" → title up to start of "2024" contains "("
-        title = re.sub(r'[\s()\[\]]+$', '', clean[:year_match.start()]).strip()
-    else:
-        year = ''
-        title = clean.strip()
+    title, year = _extract_source_title_and_year(source_path)
     if include_resolution is None:
         include_resolution = _infer_search_categories(source_path) != [2000]
     resolution = f"{profile.target_resolution}p" if include_resolution else ''
@@ -2124,7 +2100,7 @@ def _build_search_query(
     # Including the quality keyword in the search would silently exclude valid
     # releases when indexers use non-standard naming (e.g. "WEB.DL" instead of
     # "WEB-DL"), producing zero results even when good releases exist.
-    return ' '.join(filter(None, [title, year, resolution]))
+    return ' '.join(filter(None, [title, str(year) if year else '', resolution]))
 
 
 def _strip_bracketed_metadata(value: str) -> str:
@@ -2425,6 +2401,11 @@ def _search_passes_for_job(dj: DownloadJob, profile: LibraryProfile) -> list[dic
             generic_movie_search.get('query'),
         }:
             search_passes.append({'name': 'title_fallback_profile_hint', **generic_movie_hinted_search})
+
+    if base_search.get('categories') != [5000] and (editions := movie_path_edition(dj.source_file_path)):
+        title, year = _extract_source_title_and_year(dj.source_file_path)
+        query = ' '.join([title, *([str(year)] if year else []), *sorted(editions), f'{profile.target_resolution}p'])
+        search_passes.append({'name': 'edition', 'query': query, 'categories': [2000], 'search_type': None})
     return search_passes
 
 
@@ -2437,6 +2418,10 @@ def _extract_source_title_and_year(source_path: str) -> tuple[str, int | None]:
         title = re.sub(r'[\s()\[\]{}._-]+$', '', clean[:year_match.start()]).strip()
     else:
         title = clean.strip()
+    if _infer_search_categories(source_path) != [5000]:
+        base_title, editions = split_movie_edition(stem)
+        if editions:
+            title = base_title
     return title, year
 
 
@@ -2562,34 +2547,14 @@ def _is_hdr_release(title_lower: str) -> bool:
     return bool(re.search(r'\b(dv|hlg)\b', title_lower))
 
 
-def _source_allows_variant(source_path: str, required_tokens: tuple[str, ...]) -> bool:
-    source_title, _ = _extract_source_title_and_year(source_path or '')
-    source_tokens = set(_title_tokens_for_matching(source_title))
-
-    def _has_token(token: str) -> bool:
-        if token in source_tokens:
-            return True
-        if token.endswith('s') and token[:-1] in source_tokens:
-            return True
-        if f'{token}s' in source_tokens:
-            return True
-        return False
-
-    return all(_has_token(token) for token in required_tokens)
+def _expected_movie_edition(source_path: str) -> frozenset[str] | None:
+    if _infer_search_categories(source_path) == [5000]:
+        return None
+    return movie_path_edition(source_path)
 
 
-def _is_unwanted_variant_release(title: str, source_path: str = '') -> bool:
-    """Return True when a release title matches a blocked edition/variant token."""
-    if not title:
-        return False
-    for pattern in _UNWANTED_RELEASE_VARIANT_PATTERNS:
-        if not pattern.search(title):
-            continue
-        required_tokens = _UNWANTED_RELEASE_VARIANT_REQUIRED_TOKENS.get(pattern, ())
-        if required_tokens and source_path and _source_allows_variant(source_path, required_tokens):
-            return False
-        return True
-    return False
+def _release_matches_edition(title: str, expected_edition: frozenset[str] | None) -> bool:
+    return expected_edition is None or split_movie_edition(title)[1] == expected_edition
 
 
 def _release_match_confidence_score(release_title: str, source_path: str) -> int:
@@ -2669,9 +2634,10 @@ def _select_best_release(
     filtered_by_tonemap_hdr = 0
     filtered_by_quality = 0
     filtered_by_client = 0
-    filtered_by_variant = 0
+    filtered_by_edition = 0
     filtered_by_codec = 0
     allowed_codecs = _allowed_download_codecs(profile)
+    expected_edition = _expected_movie_edition(source_path)
 
     for r in releases:
         title = r.get('title', '')
@@ -2688,8 +2654,8 @@ def _select_best_release(
             filtered_by_tonemap_hdr += 1
             continue
 
-        if _is_unwanted_variant_release(title, source_path):
-            filtered_by_variant += 1
+        if not _release_matches_edition(title, expected_edition):
+            filtered_by_edition += 1
             continue
 
         # Codec filter: if codec is detectable and doesn't match the library
@@ -2749,14 +2715,14 @@ def _select_best_release(
     logger.info(
         'Download filtering produced no candidates: total=%d filtered_resolution=%d '
         'filtered_tone_map_hdr=%d filtered_quality=%d '
-        'filtered_variant=%d filtered_codec=%d '
+        'filtered_edition=%d filtered_codec=%d '
         'filtered_client=%d profile={target_resolution=%s quality=%s tone_map_hdr=%s} '
         'clients={qbt=%s sab=%s}',
         len(releases),
         filtered_by_resolution,
         filtered_by_tonemap_hdr,
         filtered_by_quality,
-        filtered_by_variant,
+        filtered_by_edition,
         filtered_by_codec,
         filtered_by_client,
         getattr(profile, 'target_resolution', None),
@@ -4239,6 +4205,8 @@ def _assess_download_for_import(
     target_resolution = int(getattr(profile, 'target_resolution', 1080) or 1080)
     release_title = str(dj.release_name or Path(save_path).name or '').strip()
     release_matches = _release_matches_source_title(release_title, dj.source_file_path)
+    expected_edition = _expected_movie_edition(dj.source_file_path)
+    release_edition_matches = _release_matches_edition(release_title, expected_edition)
     inspected: list[dict] = []
     for candidate in candidates:
         try:
@@ -4259,6 +4227,7 @@ def _assess_download_for_import(
                 'codec': codec,
                 'duration_seconds': round(duration_seconds, 1) if duration_seconds is not None else None,
                 'title_matches': _release_matches_source_title(candidate.name, dj.source_file_path),
+                'edition_matches': expected_edition is None or movie_path_edition(str(candidate)) == expected_edition,
                 'resolution_matches': dimensions_match_target_box(width, height, target_resolution),
             }
         )
@@ -4270,11 +4239,15 @@ def _assess_download_for_import(
         reasons.append(f'{len(inspected)} video files require a selection')
     if not release_matches:
         reasons.append('The completed release title does not confidently match the source title/year')
+    if not release_edition_matches:
+        reasons.append('The completed release title does not confidently match the source movie edition')
 
     selected = inspected[0] if inspected else None
     if selected is not None:
         if not selected['title_matches']:
             reasons.append('The downloaded video filename does not confidently match the source title/year')
+        if not selected['edition_matches']:
+            reasons.append('The downloaded video path does not confidently match the source movie edition')
         if selected['height'] is None:
             reasons.append('The downloaded video resolution could not be verified')
         elif not selected['resolution_matches']:
@@ -4290,8 +4263,10 @@ def _assess_download_for_import(
     high_confidence = bool(
         len(inspected) == 1
         and release_matches
+        and release_edition_matches
         and selected
         and selected['title_matches']
+        and selected['edition_matches']
         and selected['resolution_matches']
     )
     review = {
@@ -4763,6 +4738,8 @@ def _build_completed_root_match_keys(dj: DownloadJob) -> list[str]:
 
 
 def _find_qbt_torrent_for_release(dj: DownloadJob, torrents: list[dict]) -> dict | None:
+    expected_edition = _expected_movie_edition(dj.source_file_path)
+    torrents = [t for t in torrents if _release_matches_edition(str(t.get('name') or ''), expected_edition)]
     if not torrents:
         logger.info('Download job %s match: no qBit torrents available for release matching', dj.id)
         return None
@@ -4866,10 +4843,11 @@ def _find_completed_download_match(dj: DownloadJob, completed_root: str | None) 
         logger.info('Download job %s match: no completed-root keys available for path matching', dj.id)
         return None
 
+    expected_edition = _expected_movie_edition(dj.source_file_path)
     try:
         for candidate in root.iterdir():
             name_key = _normalize_release_key(candidate.name)
-            if any(k and k in name_key for k in keys):
+            if any(k and k in name_key for k in keys) and _release_matches_edition(candidate.name, expected_edition):
                 found = download_client_service.find_video_in_path(str(candidate))
                 if found:
                     logger.info(

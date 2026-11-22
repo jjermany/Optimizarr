@@ -73,6 +73,17 @@ def test_get_sab_status_parses_timeleft_eta_and_speed(monkeypatch):
     assert status['not_found'] is False
 
 
+def test_find_sab_nzo_for_release_skips_a_different_movie_edition(monkeypatch):
+    release = 'Example Movie (2024) 1080p WEB-DL'
+    slots = {
+        'queue': [{'name': f'{release} Extended Cut', 'nzo_id': 'extended'}],
+        'history': [{'name': release, 'nzo_id': 'standard'}],
+    }
+    monkeypatch.setattr(download_client_service, '_sab_api', lambda _settings, mode, **_kwargs: {mode: {'slots': slots[mode]}})
+
+    assert download_client_service.find_sab_nzo_for_release(SimpleNamespace(), release) == 'standard'
+
+
 def test_get_sab_status_from_snapshot_matches_get_sab_status_for_queued_item():
     queue_payload = {
         'queue': {

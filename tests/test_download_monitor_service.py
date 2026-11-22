@@ -113,6 +113,31 @@ def test_import_assessment_holds_wrong_movie_payload(monkeypatch, tmp_path):
     assert any('video filename' in reason for reason in review['reasons'])
 
 
+@pytest.mark.parametrize(
+    ('release_edition', 'payload_edition', 'expected_match'),
+    [('Extended', 'Extended.Cut', True), ('Extended', 'Theatrical', False), ('', '', False)],
+)
+def test_import_assessment_checks_source_movie_edition(monkeypatch, tmp_path, release_edition, payload_edition, expected_match):
+    def release_name(edition):
+        return '.'.join(filter(None, ('Example.Movie.2024', edition, '1080p.WEB-DL')))
+
+    video = tmp_path / f'{release_name(payload_edition)}.mkv'
+    video.touch()
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
+    dj = DownloadJob(
+        source_file_path='/movies/Example Movie (2024) {edition-Extended Edition}/Example Movie (2024).mkv',
+        release_name=release_name(release_edition),
+    )
+
+    selected, review = _assess_download_for_import(dj, str(tmp_path), _profile(DownloadQualityProfileEnum.web_dl))
+
+    assert selected == (video if expected_match else None)
+    assert review['confidence'] == ('high' if expected_match else 'low')
+    assert sum('source movie edition' in reason for reason in review['reasons']) == (
+        int(not release_edition) + int(payload_edition != 'Extended.Cut')
+    )
+
+
 def test_import_assessment_holds_ambiguous_multiple_video_payload(monkeypatch, tmp_path):
     (tmp_path / 'When.Harry.Met.Sally.1989.1080p.WEB-DL.mkv').write_bytes(b'main')
     (tmp_path / 'When.Harry.Met.Sally.1989.Interview.1080p.mkv').write_bytes(b'extra')
@@ -1194,7 +1219,7 @@ def test_startup_recovery_imports_match_from_completed_download_root(monkeypatch
 
 def test_find_completed_download_match_uses_title_year_fallback_keys(tmp_path):
     completed_root = tmp_path / 'complete'
-    candidate = completed_root / 'Doctor Strange (2016) IMAX (1080p DSNP WEB-DL x265 HEVC 10bit EAC3 5.1 Silence)'
+    candidate = completed_root / 'Doctor Strange (2016) (1080p DSNP WEB-DL x265 HEVC 10bit EAC3 5.1 Silence)'
     candidate.mkdir(parents=True)
     (candidate / 'Doctor.Strange.2016.1080p.mkv').write_bytes(b'x')
 
@@ -1208,6 +1233,15 @@ def test_find_completed_download_match_uses_title_year_fallback_keys(tmp_path):
 
     match = _find_completed_download_match(dj, str(completed_root))
     assert match == str(candidate)
+
+
+def test_find_completed_download_match_skips_different_edition(tmp_path):
+    candidate = tmp_path / 'Example.Movie.2024.1080p.WEB-DL'
+    candidate.mkdir()
+    (candidate / 'Example.Movie.2024.1080p.mkv').touch()
+    dj = DownloadJob(source_file_path='/movies/Example Movie (2024) [Extended Cut].mkv')
+
+    assert _find_completed_download_match(dj, str(tmp_path)) is None
 
 
 def test_check_download_progress_recovers_stale_qbit_hash_and_imports(monkeypatch):
@@ -5107,6 +5141,47 @@ def test_do_search_uses_movie_category_when_source_looks_like_movie(monkeypatch)
         _do_search(db, dj, prowlarr_stub, qbt, sab)
 
         assert search_calls == [{'query': 'The Gorge 2025 {Year:2025}', 'categories': [2000], 'search_type': 'movie'}]
+
+
+@pytest.mark.parametrize('matching_release_available', [True, False])
+def test_do_search_requires_the_source_movie_edition(monkeypatch, matching_release_available):
+    from app.services import download_monitor_service, prowlarr_service
+
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        library = _seed_library_with_profile(db)
+        dj = DownloadJob(
+            library_id=library.id,
+            source_file_path='/media/Example Movie (2025) {edition-Extended Cut}.mkv',
+            status=DownloadJobStatus.searching.value,
+        )
+        db.add(dj)
+        db.commit()
+
+        standard = {
+            'title': 'Example.Movie.2025.1080p.WEB-DL',
+            'protocol': 'usenet', 'seeders': 99, 'guid': 'standard', 'indexerId': 1,
+        }
+        extended = {**standard, 'title': 'Example.Movie.2025.Extended.1080p.WEB-DL', 'seeders': 1, 'guid': 'extended'}
+
+        def search(_settings, query, **_kwargs):
+            return [standard, extended] if matching_release_available and 'extended' in query.lower() else [standard]
+
+        grabs = []
+        fallbacks = []
+        monkeypatch.setattr(prowlarr_service, 'search', search)
+        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args: [{'id': 1, 'name': 'Indexer'}])
+        monkeypatch.setattr(prowlarr_service, 'grab', lambda _settings, guid, *args, **kwargs: grabs.append(guid) or {'downloadId': 'NZO'})
+        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda *_args: '')
+        monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
+        monkeypatch.setattr(download_monitor_service, '_fallback_to_encode', lambda _db, job, *_args: fallbacks.append(job.id))
+
+        _do_search(db, dj, SimpleNamespace(enabled=True), SimpleNamespace(enabled=False), SimpleNamespace(enabled=True))
+
+        assert grabs == (['extended'] if matching_release_available else [])
+        assert fallbacks == ([] if matching_release_available else [dj.id])
 
 
 def test_do_search_uses_tv_category_when_source_looks_like_episode(monkeypatch):

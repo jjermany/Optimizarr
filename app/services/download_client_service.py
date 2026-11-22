@@ -13,6 +13,7 @@ from app.core import secrets_store
 from app.core.security import normalize_http_host_without_port
 from app.models.qbittorrent_settings import QBittorrentSettings
 from app.models.sabnzbd_settings import SabnzbdSettings
+from app.services.movie_edition import split_movie_edition
 
 logger = logging.getLogger(__name__)
 
@@ -794,6 +795,7 @@ def find_sab_nzo_for_release(s: SabnzbdSettings, release_name: str) -> str:
     key = _normalize_release_key(release_name)
     if not key:
         return ''
+    edition = split_movie_edition(release_name)[1]
     try:
         queue_data = _sab_api(s, mode='queue')
         queue_slots = queue_data.get('queue', {}).get('slots', [])
@@ -803,7 +805,7 @@ def find_sab_nzo_for_release(s: SabnzbdSettings, release_name: str) -> str:
             if not nzo_id:
                 continue
             slot_key = _normalize_release_key(name)
-            if slot_key and (key in slot_key or slot_key in key):
+            if slot_key and (key in slot_key or slot_key in key) and split_movie_edition(name)[1] == edition:
                 return nzo_id
 
         history_data = _sab_api(s, mode='history', limit=200)
@@ -814,7 +816,7 @@ def find_sab_nzo_for_release(s: SabnzbdSettings, release_name: str) -> str:
             if not nzo_id:
                 continue
             slot_key = _normalize_release_key(name)
-            if slot_key and (key in slot_key or slot_key in key):
+            if slot_key and (key in slot_key or slot_key in key) and split_movie_edition(name)[1] == edition:
                 return nzo_id
     except Exception as exc:
         logger.warning('SABnzbd release lookup failed for %r: %s', release_name, exc)

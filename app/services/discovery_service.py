@@ -25,6 +25,7 @@ from app.services.job_service import (
     has_completed_job_for_identity,
     job_exists_for_source,
 )
+from app.services.movie_edition import movie_path_edition
 from app.services.optimization_service import (
     dimensions_match_target_box,
     is_hdr_video,
@@ -639,6 +640,8 @@ def _normalized_title_key(text: str) -> str:
 
 
 def _is_same_release_family(source_file: Path, candidate: Path) -> bool:
+    if movie_path_edition(str(source_file)) != movie_path_edition(str(candidate)):
+        return False
     source_prefix = _normalized_title_key(_candidate_title_prefix(source_file))
     candidate_prefix = _normalized_title_key(_candidate_title_prefix(candidate))
     if not source_prefix or not candidate_prefix:
@@ -835,11 +838,13 @@ def _prepare_probe_candidate(
     if bracket_pos > 0:
         title_prefix = media_file.stem[:bracket_pos].rstrip(' ._-')
         if title_prefix:
+            edition = movie_path_edition(str(media_file))
             for sibling in media_file.parent.iterdir():
                 if (sibling != media_file
                         and sibling.stem.startswith(title_prefix)
                         and sibling.stem.endswith(profile.output_suffix)
-                        and sibling.suffix.lower() == f'.{container}'):
+                        and sibling.suffix.lower() == f'.{container}'
+                        and movie_path_edition(str(sibling)) == edition):
                     return None
 
     source_path = str(media_file)

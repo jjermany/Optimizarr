@@ -18,6 +18,21 @@ def test_media_identity_key_strips_release_info():
     assert media_identity_key('/media/tv/Example Show/Season 01/Example Show S01E01 1080p.mkv') == 'tv:exampleshow:s01:e001'
 
 
+def test_find_existing_target_artifact_requires_the_same_movie_edition(tmp_path):
+    source = tmp_path / 'Example Movie (2024) {edition-Extended Edition} 2160p.mkv'
+    standard = tmp_path / 'Example Movie (2024) 1080p.mkv'
+    extended = tmp_path / 'Example.Movie.Extended.Cut.2024.1080p.mkv'
+    source.touch()
+    standard.touch()
+
+    assert media_identity_key(str(source)) != media_identity_key(str(standard))
+    assert find_existing_target_artifact_for_identity(str(source), 1080) is None
+
+    extended.touch()
+    assert media_identity_key(str(source)) == media_identity_key(str(extended))
+    assert find_existing_target_artifact_for_identity(str(source), 1080) == extended
+
+
 def test_find_existing_target_artifact_for_identity_matches_different_id_tag(tmp_path):
     existing = tmp_path / (
         'Companion (2025) {imdb-tt26584495} [Bluray-2160p][DV HDR10Plus]'

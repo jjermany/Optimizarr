@@ -12,6 +12,7 @@ from app.models.library import Library, LibraryProfile
 from app.models.settings import Settings
 from app.services import optimization_service
 from app.services.job_timing_service import reset_encode_timing, stop_encode_timing
+from app.services.movie_edition import movie_path_edition, split_movie_edition
 
 TERMINAL_STATUSES = {'complete', 'failed', 'skipped', 'cancelled'}
 
@@ -160,19 +161,22 @@ def media_identity_key(source_path: str) -> str | None:
             episode = int(episode_match.group(2))
             return f'tv:{normalized_title}:s{season:02d}:e{episode:03d}'
 
-    candidates = [_strip_release_suffix(stem)]
-    if len(parts) >= 2:
-        candidates.append(_strip_release_suffix(parts[-2]))
-
-    for candidate in candidates:
+    names = [stem, *parts[-2:-1]]
+    for name in names:
+        candidate = _strip_release_suffix(name)
         paren_match = re.search(r'\(((?:19|20)\d{2})\)', candidate)
         year_match = paren_match or re.search(r'\b((?:19|20)\d{2})\b', candidate)
         if not year_match:
             continue
         title = candidate[:year_match.start()].strip(' ._-')
+        base_title, name_editions = split_movie_edition(name)
+        if name_editions:
+            title = _strip_release_suffix(base_title)
         normalized_title = _normalize_identity_text(title)
         if normalized_title:
-            return f'movie:{normalized_title}:{year_match.group(1)}'
+            edition_key = '+'.join(sorted(movie_path_edition(source_path)))
+            identity = f'movie:{normalized_title}:{year_match.group(1)}'
+            return f'{identity}:{edition_key}' if edition_key else identity
 
     return None
 
@@ -801,6 +805,9 @@ def find_existing_target_artifact_for_identity(
     # fallback.  Some managers omit the year from filenames (or only put it in
     # metadata), which previously disabled this check entirely.
     def local_title_key(path: Path) -> str:
+        title, editions = split_movie_edition(path.name)
+        if editions:
+            return _normalize_identity_text(re.sub(r'\[[^\]]+\]|\{[^}]+\}', ' ', title))
         stem = re.sub(r'\[[^\]]+\]|\{[^}]+\}', ' ', path.stem)
         stem = re.split(
             r'(?i)(?:\b(?:19|20)\d{2}\b|\b(?:2160|1080|720|480)[pi]\b|\b[24]k\b)',
@@ -810,6 +817,7 @@ def find_existing_target_artifact_for_identity(
         return _normalize_identity_text(stem)
 
     source_local_key = local_title_key(source)
+    source_edition = movie_path_edition(source_path) if not identity_key else frozenset()
 
     source_resolved = None
     try:
@@ -830,7 +838,11 @@ def find_existing_target_artifact_for_identity(
         if identity_key:
             if candidate_identity != identity_key:
                 continue
-        elif not source_local_key or local_title_key(candidate) != source_local_key:
+        elif (
+            not source_local_key
+            or local_title_key(candidate) != source_local_key
+            or movie_path_edition(str(candidate)) != source_edition
+        ):
             continue
         if output_suffix and candidate.stem.endswith(output_suffix):
             return candidate
