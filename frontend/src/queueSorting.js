@@ -1,8 +1,5 @@
 const ENCODE_WORKING_STATUSES = new Set(['starting', 'running', 'preflight', 'aborting']);
-const ENCODE_WAITING_STATUSES = new Set(['queued', 'paused', 'paused_schedule']);
-// All client-side download phases share one rank. A row therefore keeps its
-// position as it moves from pending/queued into active transfer/post-processing.
-const DOWNLOAD_WORKING_STATUSES = new Set(['pending', 'checking', 'searching', 'queued', 'paused', 'downloading', 'repairing', 'unpacking', 'moving', 'stalled', 'importing', 'needs_review']);
+const DOWNLOAD_WORKING_STATUSES = new Set(['checking', 'searching', 'downloading', 'repairing', 'unpacking', 'moving', 'importing']);
 const DOWNLOAD_WAITING_ENCODE_STATUSES = new Set(['waiting_encode']);
 
 function queueItemPath(item) {
@@ -88,24 +85,27 @@ function encodeStatusRank(statusValue) {
 function downloadPreferenceScore(item) {
   const status = String(item.status || '').toLowerCase();
   const phaseScore = ['importing', 'moving', 'repairing', 'unpacking'].includes(status)
-    ? 40
+    ? 50
     : status === 'downloading'
-      ? 30
-      : ['queued', 'paused', 'checking'].includes(status)
-        ? 20
-        : ['searching', 'pending'].includes(status)
-          ? 10
-          : 0;
+      ? 40
+      : DOWNLOAD_WORKING_STATUSES.has(status)
+        ? 30
+        : ['queued', 'paused'].includes(status)
+          ? 20
+          : status === 'pending' ? 10 : 0;
   return phaseScore + (item.progress_observed ? 4 : 0) + (item.download_hash ? 2 : 0);
 }
 
 function queuePinRank(item) {
   const status = String(item.status || '').toLowerCase();
-  if (item._itemType === 'download' && DOWNLOAD_WORKING_STATUSES.has(status)) return 0;
-  if (item._itemType === 'encode' && ENCODE_WORKING_STATUSES.has(status)) return 1;
-  if (item._itemType === 'download' && DOWNLOAD_WAITING_ENCODE_STATUSES.has(status)) return 2;
-  if (item._itemType === 'encode' && ENCODE_WAITING_STATUSES.has(status)) return 3;
-  return 3;
+  if (item._itemType === 'download') {
+    if (DOWNLOAD_WORKING_STATUSES.has(status)) return 0;
+    if (status === 'queued') return 2;
+    if (DOWNLOAD_WAITING_ENCODE_STATUSES.has(status)) return 3;
+  } else if (ENCODE_WORKING_STATUSES.has(status)) {
+    return 1;
+  }
+  return 4;
 }
 
 function comparePinnedDownloadItems(left, right) {
@@ -266,17 +266,8 @@ export function buildUnifiedQueueItems({
       const rightPinRank = queuePinRank(right);
       const pinRankDelta = leftPinRank - rightPinRank;
       if (pinRankDelta !== 0) return pinRankDelta;
-      // Download rows within the same work/wait bucket stay stable FIFO so
-      // status and progress refreshes do not reshuffle the visible queue.
-      if ([0, 2].includes(leftPinRank) && leftPinRank === rightPinRank) {
-        if (left._itemType === 'download' && right._itemType === 'download') {
-          return comparePinnedDownloadItems(left, right);
-        }
-        return compareByCreatedAt(left, right, 'asc');
-      }
-      if ([1, 3].includes(leftPinRank) && leftPinRank === rightPinRank) {
-        return compareByCreatedAt(left, right, 'asc');
-      }
+      if (leftPinRank === 0 || leftPinRank === 2) return comparePinnedDownloadItems(left, right);
+      if (leftPinRank === 1 || leftPinRank === 3) return compareByCreatedAt(left, right, 'asc');
     }
 
     return compareQueueItemsBySortOption(left, right, sortOption, extractTitleYear);

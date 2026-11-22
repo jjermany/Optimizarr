@@ -17,11 +17,12 @@ _EDITION_PATTERNS = {
     'imax': r'imax(?:\s+enhanced)?',
     'open matte': r'open\s*matte',
     'unrated': r'unrated',
-    'uncut': r'uncut',
+    'uncut': r'(?:uncut|uncensored)(?:\s+(?:edition|version))?',
+    'censored': r'censored(?:\s+(?:edition|version))?',
     'final cut': r'final\s+cut',
 }
 _EDITION_MARKER = re.compile(
-    r'\b(?:' + '|'.join(
+    r'\b(?:edition\s+)?(?:' + '|'.join(
         f"(?P<{edition.replace(' ', '_')}>{pattern})" for edition, pattern in _EDITION_PATTERNS.items()
     ) + r')\b',
     re.IGNORECASE,

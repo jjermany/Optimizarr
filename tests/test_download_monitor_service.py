@@ -5144,7 +5144,20 @@ def test_do_search_uses_movie_category_when_source_looks_like_movie(monkeypatch)
 
 
 @pytest.mark.parametrize('matching_release_available', [True, False])
-def test_do_search_requires_the_source_movie_edition(monkeypatch, matching_release_available):
+@pytest.mark.parametrize(
+    ('source_name', 'release_title', 'edition_query', 'other_edition'),
+    [
+        ('Example Movie (2025) {edition-Extended Cut}', 'Example.Movie.2025.Extended.1080p.WEB-DL', 'extended', 'IMAX'),
+        ('Example Movie edition-Extended Cut (2025)', 'Example.Movie.2025.Extended.1080p.WEB-DL', 'extended', 'IMAX'),
+        ('Example Movie (2025) {edition-IMAX}', 'Example.Movie.IMAX.2025.1080p.WEB-DL', 'imax', 'Extended'),
+        ('Example Movie edition-IMAX (2025)', 'Example.Movie.IMAX.2025.1080p.WEB-DL', 'imax', 'Extended'),
+        ('Example Movie (2025) {edition-uncut}', 'Example.Movie.2025.Uncensored.1080p.WEB-DL', 'uncensored', 'Censored'),
+        ('Example Movie edition-Uncensored (2025)', 'Example.Movie.2025.Uncut.1080p.WEB-DL', 'uncut', 'Unrated'),
+    ],
+)
+def test_do_search_requires_the_source_movie_edition(
+    monkeypatch, matching_release_available, source_name, release_title, edition_query, other_edition,
+):
     from app.services import download_monitor_service, prowlarr_service
 
     with SessionLocal() as db:
@@ -5154,7 +5167,7 @@ def test_do_search_requires_the_source_movie_edition(monkeypatch, matching_relea
         library = _seed_library_with_profile(db)
         dj = DownloadJob(
             library_id=library.id,
-            source_file_path='/media/Example Movie (2025) {edition-Extended Cut}.mkv',
+            source_file_path=f'/media/{source_name}.mkv',
             status=DownloadJobStatus.searching.value,
         )
         db.add(dj)
@@ -5164,10 +5177,13 @@ def test_do_search_requires_the_source_movie_edition(monkeypatch, matching_relea
             'title': 'Example.Movie.2025.1080p.WEB-DL',
             'protocol': 'usenet', 'seeders': 99, 'guid': 'standard', 'indexerId': 1,
         }
-        extended = {**standard, 'title': 'Example.Movie.2025.Extended.1080p.WEB-DL', 'seeders': 1, 'guid': 'extended'}
+        alternate = {**standard, 'title': f'Example.Movie.2025.{other_edition}.1080p.WEB-DL', 'guid': 'alternate'}
+        matching = {**standard, 'title': release_title, 'seeders': 1, 'guid': 'matching'}
 
         def search(_settings, query, **_kwargs):
-            return [standard, extended] if matching_release_available and 'extended' in query.lower() else [standard]
+            if matching_release_available and edition_query in query.lower():
+                return [standard, alternate, matching]
+            return [standard, alternate]
 
         grabs = []
         fallbacks = []
@@ -5180,7 +5196,7 @@ def test_do_search_requires_the_source_movie_edition(monkeypatch, matching_relea
 
         _do_search(db, dj, SimpleNamespace(enabled=True), SimpleNamespace(enabled=False), SimpleNamespace(enabled=True))
 
-        assert grabs == (['extended'] if matching_release_available else [])
+        assert grabs == (['matching'] if matching_release_available else [])
         assert fallbacks == ([] if matching_release_available else [dj.id])
 
 

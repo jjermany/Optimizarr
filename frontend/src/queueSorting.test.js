@@ -66,7 +66,7 @@ describe('buildUnifiedQueueItems', () => {
     expect(items.map((item) => item.id)).toEqual([1, 50]);
   });
 
-  it('keeps routed download phases together ahead of encode rows', () => {
+  it('pins active downloads and encodes above pending rows', () => {
     const items = buildUnifiedQueueItems({
       encodeItems,
       downloadItems,
@@ -75,10 +75,10 @@ describe('buildUnifiedQueueItems', () => {
       pinActiveFirst: true,
     });
 
-    expect(items.map((item) => item.id)).toEqual([10, 13, 16, 14, 9, 11]);
+    expect(items.map((item) => item.id)).toEqual([10, 14, 9, 11, 13, 16]);
   });
 
-  it('keeps pending download routes ahead of encode work deterministically', () => {
+  it('pins a running encode above pending downloads', () => {
     const items = buildUnifiedQueueItems({
       encodeItems: [
         { id: 5, status: 'running', source_path: '/media/Active.Encode.A.2020.mkv' },
@@ -93,9 +93,9 @@ describe('buildUnifiedQueueItems', () => {
     });
 
     expect(items.map((item) => `${item._itemType}-${item.id}`)).toEqual([
-      'download-5',
       'encode-5',
       'encode-2',
+      'download-5',
     ]);
   });
 
@@ -124,7 +124,7 @@ describe('buildUnifiedQueueItems', () => {
     ]);
   });
 
-  it('keeps download rows FIFO even when statuses differ', () => {
+  it('keeps active download rows FIFO across working phases', () => {
     const items = buildUnifiedQueueItems({
       encodeItems: [
         { id: 19, status: 'queued', source_path: '/media/Queued.Encode.2021.mkv', created_at: '2026-03-01T12:00:00Z' },
@@ -172,13 +172,13 @@ describe('buildUnifiedQueueItems', () => {
     expect(items.map((item) => `${item._itemType}-${item.id}`)).toEqual([
       'download-294',
       'download-287',
-      'download-288',
       'encode-10',
+      'download-288',
       'encode-11',
     ]);
   });
 
-  it('keeps client queue positions stable across download phases', () => {
+  it('keeps client queue positions stable below active downloads', () => {
     const items = buildUnifiedQueueItems({
       encodeItems: [],
       downloadItems: [
@@ -192,10 +192,10 @@ describe('buildUnifiedQueueItems', () => {
       pinActiveFirst: true,
     });
 
-    expect(items.map((item) => item.id)).toEqual([596, 604, 544, 602]);
+    expect(items.map((item) => item.id)).toEqual([544, 602, 596, 604]);
   });
 
-  it('does not move an older queued row when another row enters checking', () => {
+  it('pins a checking download over an older client-queued row', () => {
     const items = buildUnifiedQueueItems({
       encodeItems: [],
       downloadItems: [
@@ -207,10 +207,10 @@ describe('buildUnifiedQueueItems', () => {
       pinActiveFirst: true,
     });
 
-    expect(items.map((item) => item.id)).toEqual([7, 8]);
+    expect(items.map((item) => item.id)).toEqual([8, 7]);
   });
 
-  it('does not move a download row when status progresses through the client lifecycle', () => {
+  it('moves a download to the top when it starts transferring', () => {
     const before = buildUnifiedQueueItems({
       encodeItems: [],
       downloadItems: [
@@ -224,8 +224,8 @@ describe('buildUnifiedQueueItems', () => {
     const after = buildUnifiedQueueItems({
       encodeItems: [],
       downloadItems: [
-        { id: 40, status: 'downloading', source_file_path: '/downloads/Queued.Older.2025.mkv', created_at: '2026-03-01T10:00:00Z' },
-        { id: 41, status: 'queued', source_file_path: '/downloads/Queued.Newer.2026.mkv', created_at: '2026-03-01T11:00:00Z' },
+        { id: 40, status: 'queued', source_file_path: '/downloads/Queued.Older.2025.mkv', created_at: '2026-03-01T10:00:00Z' },
+        { id: 41, status: 'downloading', source_file_path: '/downloads/Queued.Newer.2026.mkv', created_at: '2026-03-01T11:00:00Z' },
       ],
       sortOption: 'newest',
       extractTitleYear,
@@ -233,7 +233,29 @@ describe('buildUnifiedQueueItems', () => {
     });
 
     expect(before.map((item) => item.id)).toEqual([40, 41]);
-    expect(after.map((item) => item.id)).toEqual([40, 41]);
+    expect(after.map((item) => item.id)).toEqual([41, 40]);
+  });
+
+  it.each([
+    ['default', [2, 1, 3]],
+    ['newest', [2, 3, 1]],
+    ['year_newest', [2, 1, 3]],
+    ['year_oldest', [2, 3, 1]],
+  ])('pins a retrying download above pending jobs with %s sort', (sortOption, expectedIds) => {
+    const items = buildUnifiedQueueItems({
+      encodeItems: [],
+      downloadItems: [
+        { id: 1, status: 'pending', source_file_path: '/movies/Mandalorian.2026.mkv' },
+        { id: 2, status: 'searching', retry_count: 4, source_file_path: '/movies/Scary.Movie.2026.mkv' },
+        { id: 3, status: 'pending', source_file_path: '/movies/Doctor.Strange.2016.IMAX.mkv' },
+        { id: 4, status: 'queued', download_hash: 'previous', source_file_path: '/movies/Scary.Movie.2026.mkv' },
+      ],
+      sortOption,
+      extractTitleYear,
+      pinActiveFirst: true,
+    });
+
+    expect(items.map((item) => item.id)).toEqual(expectedIds);
   });
 
   it('hides queued encode placeholder rows when an active download row exists for the same source', () => {

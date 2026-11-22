@@ -2404,8 +2404,12 @@ def _search_passes_for_job(dj: DownloadJob, profile: LibraryProfile) -> list[dic
 
     if base_search.get('categories') != [5000] and (editions := movie_path_edition(dj.source_file_path)):
         title, year = _extract_source_title_and_year(dj.source_file_path)
-        query = ' '.join([title, *([str(year)] if year else []), *sorted(editions), f'{profile.target_resolution}p'])
-        search_passes.append({'name': 'edition', 'query': query, 'categories': [2000], 'search_type': None})
+        edition_queries = [editions]
+        if 'uncut' in editions:
+            edition_queries.append((editions - {'uncut'}) | {'uncensored'})
+        for labels in edition_queries:
+            query = ' '.join([title, *([str(year)] if year else []), *sorted(labels), f'{profile.target_resolution}p'])
+            search_passes.append({'name': 'edition', 'query': query, 'categories': [2000], 'search_type': None})
     return search_passes
 
 
