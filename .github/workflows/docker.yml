@@ -3,6 +3,9 @@ name: Build and Push Docker Image
 on:
   push:
     branches: ["main"]
+    # The Unraid template is fetched from the repo by URL; it isn't in the image.
+    paths-ignore:
+      - "optimizarr.xml"
 
 jobs:
   build:
