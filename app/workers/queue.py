@@ -9,6 +9,7 @@ import shutil
 from threading import Event, Lock, Thread
 import time
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
@@ -43,6 +44,12 @@ _queue_paused = False
 _last_prune_at = 0.0
 _last_schedule_check_at = 0.0
 _last_workers_allowed: bool | None = None
+# Diagnostics surfaced to the UI so a queue that isn't moving explains itself.
+_last_tick_at: datetime | None = None
+_last_error: str | None = None
+_last_error_at: datetime | None = None
+_hold_reasons: dict[int, str] = {}
+_hold_reasons_lock = Lock()
 
 logger = logging.getLogger(__name__)
 
@@ -310,6 +317,22 @@ def _process_job(job_id: int) -> None:
         # Clear the resume position from the DB now that we are about to use it;
         # on success it is no longer needed, and on failure the job will be retried
         # from scratch or re-paused with a new position.
+        # Refresh only the fields the API may change: preflight has set
+        # output_path / profile_snapshot_json without committing, and a full
+        # refresh would discard them (and the rename conflict policy with them).
+        db.refresh(job, attribute_names=['status', 'cancel_requested'])
+        if job.status != 'preflight' or job.cancel_requested:
+            # The API cancelled, paused or aborted this job while preflight ran.
+            # Respect that state instead of overwriting it with 'running'.
+            logger.info('Job %s changed to %s during preflight; not starting encode', job.id, job.status)
+            if job.cancel_requested and job.status in {'preflight', 'aborting'}:
+                job.status = 'cancelled'
+                job.cancel_requested = False
+                _mark_finished(job)
+                db.commit()
+                _publish_job(job, throttle_progress=False)
+                handle_job_terminal_state(job.id, job.status)
+            return
         job.resume_position_seconds = None
         job.status = 'running'
         start_encode_timing(job)
@@ -458,12 +481,7 @@ def _process_job(job_id: int) -> None:
         if duplicate_job_ids:
             for duplicate_job in db.query(Job).filter(Job.id.in_(duplicate_job_ids)).all():
                 _publish_job(duplicate_job, throttle_progress=False)
-        if job.status == 'complete':
-            trigger_scan_after_job(job.library_id)
-            enqueue_job_complete(job)
-        if job.status == 'failed':
-            enqueue_job_failed(job)
-        handle_job_terminal_state(job.id, job.status)
+        _run_post_terminal_side_effects(job)
     except Exception as exc:
         logger.exception('Unhandled exception while processing queued job %s', job_id)
         db.rollback()
@@ -474,19 +492,54 @@ def _process_job(job_id: int) -> None:
         if stop_event.is_set():
             return
 
-        job = db.query(Job).filter(Job.id == job_id).first()
-        if job:
-            job.status = 'failed'
-            job.error_message = str(exc) or exc.__class__.__name__
-            _mark_finished(job)
-            db.commit()
-            _publish_job(job, throttle_progress=False)
-            enqueue_job_failed(job)
-            handle_job_terminal_state(job.id, job.status)
+        _mark_job_failed_after_exception(db, job_id, exc)
     finally:
         db.close()
         with _pool_lock:
             _active_workers.pop(job_id, None)
+
+
+def _run_post_terminal_side_effects(job: Job) -> None:
+    # The terminal state is already committed. A Plex or notification failure
+    # here must never rewrite a completed encode as failed.
+    for action in (
+        (lambda: trigger_scan_after_job(job.library_id)) if job.status == 'complete' else None,
+        (lambda: enqueue_job_complete(job)) if job.status == 'complete' else None,
+        (lambda: enqueue_job_failed(job)) if job.status == 'failed' else None,
+        lambda: handle_job_terminal_state(job.id, job.status),
+    ):
+        if action is None:
+            continue
+        try:
+            action()
+        except Exception:
+            logger.exception('Post-processing side effect failed for job %s', job.id)
+
+
+def _mark_job_failed_after_exception(db: Session, job_id: int, exc: Exception) -> None:
+    message = str(exc) or exc.__class__.__name__
+    for attempt in range(2):
+        session = db if attempt == 0 else SessionLocal()
+        try:
+            job = session.query(Job).filter(Job.id == job_id).first()
+            if job is None or job.status in TERMINAL_STATUSES:
+                return
+            job.status = 'failed'
+            job.error_message = message
+            _mark_finished(job)
+            session.commit()
+            _publish_job(job, throttle_progress=False)
+            _run_post_terminal_side_effects(job)
+            return
+        except Exception:
+            logger.exception('Failed to record failure for job %s (attempt %s)', job_id, attempt + 1)
+            try:
+                session.rollback()
+            except Exception:
+                pass
+        finally:
+            if session is not db:
+                session.close()
 
 
 def _is_within_schedule_window(current_hour: int, start_hour: int, end_hour: int) -> bool:
@@ -844,8 +897,42 @@ def _claim_next_queued_job(db: Session, settings: Settings, now: datetime) -> in
 
         queued.sort(key=sort_key)
 
+    hold_reasons: dict[int, str] = {}
+    try:
+        return _claim_from_candidates(
+            db, settings, now, queued, active_download_sources, active_download_by_source, hold_reasons,
+        )
+    finally:
+        with _hold_reasons_lock:
+            _hold_reasons.clear()
+            _hold_reasons.update(hold_reasons)
+
+
+def _start_blocked_reason(settings: Settings, now: datetime, library: Library | None, profile: LibraryProfile | None) -> str:
+    if not settings.enable_optimizer:
+        return 'Optimizer is disabled in settings'
+    if library is not None and not library.enabled:
+        return f'Library "{library.name}" is disabled'
+    if profile is not None and profile.schedule_enabled:
+        return (
+            f'Outside library schedule window '
+            f'({profile.schedule_start_hour:02d}:00-{profile.schedule_end_hour:02d}:00)'
+        )
+    return 'Library cannot start jobs right now'
+
+
+def _claim_from_candidates(
+    db: Session,
+    settings: Settings,
+    now: datetime,
+    queued: list,
+    active_download_sources: set,
+    active_download_by_source: dict,
+    hold_reasons: dict[int, str],
+) -> int | None:
     for job, library, profile in queued:
         if not _library_job_can_start(settings, now, library, profile):
+            hold_reasons[job.id] = _start_blocked_reason(settings, now, library, profile)
             continue
 
         if not _queued_job_still_matches_disk(db, job, profile):
@@ -906,11 +993,46 @@ def _claim_next_queued_job(db: Session, settings: Settings, now: datetime) -> in
                     dj_id,
                     dj_status,
                 )
+                hold_reasons[job.id] = f'Waiting on download job {dj_id} ({dj_status})'
                 continue
+            # A download row that has closed its attempts (waiting_encode /
+            # fallback_queued) is the explicit signal that this source must be
+            # encoded. Start the encode regardless of which job id the row was
+            # linked to (retries can leave a stale link) and regardless of
+            # whether the download route is currently enabled. Relink the row
+            # so it closes when this encode reaches a terminal state.
+            fallback_download = (
+                db.query(DownloadJob)
+                .filter(
+                    DownloadJob.source_file_path == job.source_path,
+                    or_(DownloadJob.library_id == job.library_id, DownloadJob.library_id.is_(None)),
+                    DownloadJob.status.in_([
+                        DownloadJobStatus.waiting_encode.value,
+                        DownloadJobStatus.fallback_queued.value,
+                    ]),
+                )
+                .order_by(DownloadJob.id.desc())
+                .first()
+            )
+            if fallback_download is not None:
+                if fallback_download.encode_job_id != job.id and fallback_download.status == DownloadJobStatus.waiting_encode.value:
+                    logger.info(
+                        'Queue routing: relinking waiting_encode download job %s from encode job %s to %s',
+                        fallback_download.id,
+                        fallback_download.encode_job_id,
+                        job.id,
+                    )
+                    fallback_download.encode_job_id = job.id
+                logger.info(
+                    'Queue routing bypass: queued encode job %s is the fallback for download job %s (%s)',
+                    job.id,
+                    fallback_download.id,
+                    fallback_download.status,
+                )
             # Safety net: if a queued encode job exists for a download-enabled
             # library and the download route is available, create the download
             # job now and keep the encode job queued as a placeholder.
-            if can_attempt_download(db):
+            elif can_attempt_download(db):
                 terminal_download_row = (
                     db.query(DownloadJob.id, DownloadJob.status)
                     .filter(
@@ -952,6 +1074,7 @@ def _claim_next_queued_job(db: Session, settings: Settings, now: datetime) -> in
                     broker.publish_system_event('job_removed', job_id=placeholder_job_id)
                     continue
                 else:
+                    hold_reasons[job.id] = 'A download job already exists for this source'
                     continue
             elif download_job_exists_for_source(db, job.source_path):
                 logger.debug(
@@ -959,10 +1082,26 @@ def _claim_next_queued_job(db: Session, settings: Settings, now: datetime) -> in
                     job.id,
                     job.source_path,
                 )
+                hold_reasons[job.id] = 'A download job already exists for this source'
                 continue
 
-        job.status = 'starting'
+        with _pool_lock:
+            already_active = job.id in _active_workers
+        if already_active:
+            hold_reasons[job.id] = 'Previous worker for this job is still shutting down'
+            continue
+        # Conditional claim: an API action (start/cancel/pause) may have changed
+        # the row while the prechecks above ran.
+        claimed = (
+            db.query(Job)
+            .filter(Job.id == job.id, Job.status == 'queued')
+            .update({Job.status: 'starting'}, synchronize_session=False)
+        )
         db.commit()
+        if claimed != 1:
+            db.expire(job)
+            continue
+        db.refresh(job)
         _publish_job(job, throttle_progress=False)
         return job.id
 
@@ -1034,11 +1173,25 @@ def start_queued_job(job_id: int, *, manual: bool = False) -> tuple[bool, str | 
         with _pool_lock:
             if job_id in _active_workers:
                 return False, 'Job is already active'
+            db.refresh(job)
+            if job.status != 'queued':
+                return False, f'Job status is {job.status}'
 
             max_workers = max(1, int(settings.max_workers))
+            if len(_active_workers) >= max_workers and not manual:
+                return False, 'Maximum workers already running'
+
+            # Claim first so a lost race never preempts a running job for nothing.
+            claimed = (
+                db.query(Job)
+                .filter(Job.id == job_id, Job.status == 'queued')
+                .update({Job.status: 'starting'}, synchronize_session=False)
+            )
+            db.commit()
+            if claimed != 1:
+                return False, 'Job was claimed by another worker'
+
             if len(_active_workers) >= max_workers:
-                if not manual:
-                    return False, 'Maximum workers already running'
 
                 # Manual starts are intentionally preemptive: pause a currently
                 # running job so the explicitly selected job can begin.
@@ -1049,6 +1202,10 @@ def start_queued_job(job_id: int, *, manual: bool = False) -> tuple[bool, str | 
                     .first()
                 )
                 if running_job is None:
+                    db.query(Job).filter(Job.id == job_id, Job.status == 'starting').update(
+                        {Job.status: 'queued'}, synchronize_session=False,
+                    )
+                    db.commit()
                     return False, 'Maximum workers already running'
 
                 current_position = get_active_position(running_job.id)
@@ -1064,13 +1221,12 @@ def start_queued_job(job_id: int, *, manual: bool = False) -> tuple[bool, str | 
                 _publish_job(running_job, throttle_progress=False)
                 broker.publish_system_event('job_paused', job_id=running_job.id)
 
-            job.status = 'starting'
-            db.commit()
+            db.refresh(job)
             _publish_job(job, throttle_progress=False)
 
             worker = Thread(target=_process_job, args=(job_id,), daemon=True, name=f'optimizer-job-{job_id}')
-            worker.start()
             _active_workers[job_id] = worker
+            worker.start()
         return True, None
     finally:
         db.close()
@@ -1083,6 +1239,15 @@ def _should_workers_run(settings: Settings, now: datetime) -> bool:
     return bool(settings.enable_optimizer)
 
 
+def _reap_dead_workers() -> None:
+    with _pool_lock:
+        dead = [job_id for job_id, thread in _active_workers.items() if thread.ident is not None and not thread.is_alive()]
+        for job_id in dead:
+            _active_workers.pop(job_id, None)
+    for job_id in dead:
+        logger.warning('Queue manager: reaped dead worker entry for job %s', job_id)
+
+
 def _manager_loop() -> None:
     global _workers_allowed
     global _last_prune_at
@@ -1091,6 +1256,8 @@ def _manager_loop() -> None:
     while not stop_event.is_set():
         loop_sleep_seconds = 0.2
         launched_worker = False
+        global _last_tick_at, _last_error, _last_error_at
+        _last_tick_at = datetime.now(UTC)
         db = SessionLocal()
         try:
             settings = _get_settings(db)
@@ -1113,10 +1280,19 @@ def _manager_loop() -> None:
                 _last_prune_at = now_monotonic
 
             if now_monotonic - _last_schedule_check_at >= 60:
-                _enforce_library_schedule_policies(db, settings, datetime.now())
                 _last_schedule_check_at = now_monotonic
+                _enforce_library_schedule_policies(db, settings, datetime.now())
+                try:
+                    from app.services.download_monitor_service import reconcile_waiting_encode_downloads
+                    repaired = reconcile_waiting_encode_downloads(db)
+                    if repaired:
+                        logger.info('Repaired %s waiting_encode download rows', repaired)
+                except Exception:
+                    logger.exception('waiting_encode reconciliation failed')
+                    db.rollback()
 
             max_workers = max(1, int(settings.max_workers))
+            _reap_dead_workers()
 
             if _workers_allowed:
                 while True:
@@ -1130,13 +1306,32 @@ def _manager_loop() -> None:
                         break
 
                     worker = Thread(target=_process_job, args=(next_job_id,), daemon=True, name=f'optimizer-job-{next_job_id}')
-                    worker.start()
-                    launched_worker = True
+                    # Register before start(): a worker that exits immediately
+                    # pops its own entry in finally; registering afterwards would
+                    # leak a dead thread into the pool and wedge a worker slot.
                     with _pool_lock:
                         _active_workers[next_job_id] = worker
+                    try:
+                        worker.start()
+                    except Exception:
+                        with _pool_lock:
+                            _active_workers.pop(next_job_id, None)
+                        raise
+                    launched_worker = True
             else:
                 # Paused/disabled queue: back off to reduce idle DB churn.
                 loop_sleep_seconds = 1.0
+        except Exception as exc:
+            # Never let one bad cycle kill the manager thread: a dead manager
+            # leaves every queued job waiting forever with no visible error.
+            logger.exception('Queue manager cycle failed; retrying')
+            _last_error = f'{type(exc).__name__}: {exc}'
+            _last_error_at = datetime.now(UTC)
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            loop_sleep_seconds = 5.0
         finally:
             db.close()
 
@@ -1145,6 +1340,24 @@ def _manager_loop() -> None:
             loop_sleep_seconds = 1.0
 
         time.sleep(loop_sleep_seconds)
+
+
+def get_worker_status() -> dict:
+    with _pool_lock:
+        active_job_ids = sorted(_active_workers.keys())
+    with _hold_reasons_lock:
+        hold_reasons = dict(_hold_reasons)
+    return {
+        'manager_alive': bool(_manager_thread and _manager_thread.is_alive()),
+        'workers_allowed': bool(_workers_allowed),
+        'queue_paused': bool(_queue_paused),
+        'low_disk': bool(_disk_space_alert_active),
+        'active_job_ids': active_job_ids,
+        'last_tick_at': _last_tick_at.isoformat() if _last_tick_at else None,
+        'last_error': _last_error,
+        'last_error_at': _last_error_at.isoformat() if _last_error_at else None,
+        'hold_reasons': {str(job_id): reason for job_id, reason in hold_reasons.items()},
+    }
 
 
 def start_worker() -> Thread:

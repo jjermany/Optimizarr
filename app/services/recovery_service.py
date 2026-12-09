@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 import json
 import shutil
@@ -113,6 +114,19 @@ def run_startup_recovery(db: Session) -> dict[str, int | list[int]]:
 
     for job in jobs:
         stop_encode_timing(job, include_idle_since_last_activity=False)
+        if job.status == 'aborting':
+            # The user asked to abort before the restart; honour that instead
+            # of re-encoding the job.
+            job.status = 'cancelled'
+            job.cancel_requested = False
+            job.completed_at = datetime.now(UTC)
+            job.eta_seconds = None
+            job.fps = None
+            workspace = _workspace_path(settings, job.id)
+            if workspace.exists():
+                shutil.rmtree(workspace, ignore_errors=True)
+                cleaned_workspaces += 1
+            continue
         recovered_jobs += 1
         interrupted_job_ids.append(job.id)
         job.status = 'interrupted'

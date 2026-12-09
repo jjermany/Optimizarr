@@ -116,7 +116,90 @@ function DownloadProgress({ job, compact = false }) {
   );
 }
 
-const QueueDownloadCard = memo(function QueueDownloadCard({ dj, libName, actionPending, nowMs, onCancel, onRetry, onDelete, onReview }) {
+const RESETTABLE_DOWNLOAD_STATUSES = new Set(['checking', 'searching', 'queued', 'paused', 'downloading', 'repairing', 'unpacking', 'moving', 'stalled', 'importing', 'waiting_encode']);
+
+function ResetSearchButton({ dj, actionPending, onCancel }) {
+  // For a row already handed to the encoder, re-searching is a secondary
+  // option, not the main action, so don't style it as a destructive primary.
+  const handedToEncoder = dj.status === 'waiting_encode';
+  return (
+    <Btn
+      size="sm"
+      variant={handedToEncoder ? 'secondary' : 'danger'}
+      disabled={Boolean(actionPending)}
+      title={handedToEncoder
+        ? 'Discard the encode fallback and search indexers for a new release'
+        : 'Cancel this download attempt and search indexers again'}
+      onClick={() => onCancel(dj.id)}
+    >
+      {actionPending === 'remove_reset' ? 'Working…' : handedToEncoder ? 'Search Again' : 'Reset Search'}
+    </Btn>
+  );
+}
+
+export function describeWaitingEncode(dj, jobsById, jobsBySource, workerStatus) {
+  if (dj.status !== 'waiting_encode') return null;
+  const linked = (dj.encode_job_id != null ? jobsById.get(dj.encode_job_id) : null)
+    ?? jobsBySource.get(dj.source_file_path);
+  if (!linked) {
+    return { tone: 'warn', text: 'No encode job found. Automatic repair re-queues it within a minute.' };
+  }
+  const status = String(linked.status || '').toLowerCase();
+  const holdReason = workerStatus?.hold_reasons?.[String(linked.id)];
+  if (status === 'queued') {
+    if (holdReason) return { tone: 'warn', text: `Encode #${linked.id} on hold: ${holdReason}` };
+    if (workerStatus?.queue_paused) return { tone: 'warn', text: `Encode #${linked.id} queued. New jobs are paused.` };
+    if (workerStatus && !workerStatus.workers_allowed) return { tone: 'warn', text: `Encode #${linked.id} queued. Optimizer is disabled.` };
+    const activeCount = workerStatus?.active_job_ids?.length ?? 0;
+    return { tone: 'info', text: activeCount > 0
+      ? `Encode #${linked.id} queued; waiting for a free worker (${activeCount} busy).`
+      : `Encode #${linked.id} queued; starting shortly.` };
+  }
+  if (['starting', 'preflight'].includes(status)) return { tone: 'info', text: `Encode #${linked.id} is starting…` };
+  if (status === 'paused' || status === 'paused_schedule') return { tone: 'warn', text: `Encode #${linked.id} is paused.` };
+  if (TERMINAL_STATUSES.has(status)) return { tone: 'warn', text: `Encode #${linked.id} ended (${status}). This row closes automatically.` };
+  return { tone: 'info', text: `Encode #${linked.id}: ${status.replace(/_/g, ' ')}` };
+}
+
+function WorkerStatusBanner({ workerStatus, queuedEncodeCount }) {
+  if (!workerStatus) return null;
+  const messages = [];
+  if (!workerStatus.manager_alive) {
+    messages.push({ tone: 'error', text: 'The encode worker is not running. Queued encodes cannot start. Restart Optimizarr and check the logs.' });
+  }
+  if (workerStatus.last_error && workerStatus.last_error_at) {
+    const ageMs = Date.now() - Date.parse(workerStatus.last_error_at);
+    if (Number.isFinite(ageMs) && ageMs < 10 * 60 * 1000) {
+      messages.push({ tone: 'warn', text: `Worker error ${Math.max(1, Math.round(ageMs / 60000))} min ago: ${workerStatus.last_error}` });
+    }
+  }
+  if (workerStatus.low_disk) {
+    messages.push({ tone: 'warn', text: 'Cache disk space is low; new encodes are paused until space is freed.' });
+  }
+  if (workerStatus.last_tick_at) {
+    const tickAge = Date.now() - Date.parse(workerStatus.last_tick_at);
+    if (workerStatus.manager_alive && Number.isFinite(tickAge) && tickAge > 2 * 60 * 1000) {
+      messages.push({ tone: 'warn', text: `The worker hasn't checked the queue for ${Math.round(tickAge / 60000)} min. It may be blocked on a slow disk or network call.` });
+    }
+  }
+  const heldCount = Object.keys(workerStatus.hold_reasons ?? {}).length;
+  const activeCount = workerStatus.active_job_ids?.length ?? 0;
+  const summary = `${activeCount} encoding · ${queuedEncodeCount} queued${heldCount ? ` · ${heldCount} on hold` : ''}`;
+  const toneClass = {
+    error: 'border-red-500/40 bg-red-950/40 text-red-200',
+    warn: 'border-amber-500/40 bg-amber-950/30 text-amber-200',
+  };
+  return (
+    <div role="status" aria-live="polite" className="mt-3 space-y-1.5">
+      <p className="text-xs text-slate-400">Worker: {summary}</p>
+      {messages.map((message) => (
+        <p key={message.text} className={`rounded-lg border px-3 py-1.5 text-xs ${toneClass[message.tone]}`}>{message.text}</p>
+      ))}
+    </div>
+  );
+}
+
+const QueueDownloadCard = memo(function QueueDownloadCard({ dj, libName, actionPending, nowMs, waitNote, onCancel, onRetry, onDelete, onReview }) {
   const { year } = extractTitleYear(dj.source_file_path);
   const title = getDisplayTitle(dj.source_file_path);
   const elapsedStart = dj.download_started_at ?? dj.created_at;
@@ -161,13 +244,12 @@ const QueueDownloadCard = memo(function QueueDownloadCard({ dj, libName, actionP
           <DownloadProgress job={dj} />
         </div>
       )}
+      {waitNote && <p className={`mt-2.5 text-xs ${waitNote.tone === 'warn' ? 'text-amber-300' : 'text-fuchsia-300/90'}`}>{waitNote.text}</p>}
       {dj.error_message && <p className="mt-2.5 text-xs text-red-400">{dj.error_message}</p>}
       {dj.status === 'needs_review' && <DownloadReviewActions dj={dj} actionPending={actionPending} onReview={onReview} />}
       <MobileActionMenu>
-        {['checking', 'searching', 'queued', 'paused', 'downloading', 'repairing', 'unpacking', 'moving', 'stalled', 'importing', 'waiting_encode'].includes(dj.status) && (
-          <Btn size="sm" variant="danger" disabled={Boolean(actionPending)} onClick={() => onCancel(dj.id)}>
-            {actionPending === 'remove_reset' ? 'Working…' : 'Reset Search'}
-          </Btn>
+        {RESETTABLE_DOWNLOAD_STATUSES.has(dj.status) && (
+          <ResetSearchButton dj={dj} actionPending={actionPending} onCancel={onCancel} />
         )}
         {['failed', 'timed_out', 'stalled'].includes(dj.status) && (
           <Btn size="sm" variant="primary" disabled={Boolean(actionPending)} onClick={() => onRetry(dj.id)}>
@@ -184,7 +266,7 @@ const QueueDownloadCard = memo(function QueueDownloadCard({ dj, libName, actionP
   );
 });
 
-const QueueEncodeCard = memo(function QueueEncodeCard({ job, libName, actionPending, activeDj, downloadEnabled, onJobAction }) {
+const QueueEncodeCard = memo(function QueueEncodeCard({ job, libName, actionPending, activeDj, downloadEnabled, holdReason, onJobAction }) {
   const progress = progressFromJob(job);
   const isRunning = job.status === 'running';
   const eta = formatEta(job.eta_seconds);
@@ -214,6 +296,7 @@ const QueueEncodeCard = memo(function QueueEncodeCard({ job, libName, actionPend
         <span>{year ?? '—'}</span>
         <span>{libName}</span>
       </div>
+      {holdReason && job.status === 'queued' && <p className="mt-1.5 text-xs text-amber-300">On hold: {holdReason}</p>}
       <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
         <span>{formatResolution(job.source_resolution)} · {formatHdrIndicator(job.source_is_hdr)}</span>
         {job.encoder_used && <span>{job.encoder_used}{job.hwaccel_used ? ' (HW)' : ''}</span>}
@@ -278,7 +361,7 @@ const QueueEncodeCard = memo(function QueueEncodeCard({ job, libName, actionPend
   );
 });
 
-const QueueDownloadRow = memo(function QueueDownloadRow({ dj, libName, actionPending, nowMs, onCancel, onRetry, onDelete, onReview }) {
+const QueueDownloadRow = memo(function QueueDownloadRow({ dj, libName, actionPending, nowMs, waitNote, onCancel, onRetry, onDelete, onReview }) {
   const [reviewOpen, setReviewOpen] = useState(false);
   const { year } = extractTitleYear(dj.source_file_path);
   const title = getDisplayTitle(dj.source_file_path);
@@ -336,6 +419,7 @@ const QueueDownloadRow = memo(function QueueDownloadRow({ dj, libName, actionPen
             {downloadMetaParts.join(' · ')}
           </p>
         )}
+        {waitNote && <p className={`mt-0.5 text-xs ${waitNote.tone === 'warn' ? 'text-amber-300' : 'text-fuchsia-300/90'}`}>{waitNote.text}</p>}
         {dj.error_message && <p className="mt-0.5 text-xs text-red-400">{dj.error_message}</p>}
         </div>
       </td>
@@ -355,10 +439,8 @@ const QueueDownloadRow = memo(function QueueDownloadRow({ dj, libName, actionPen
               Review Match
             </Btn>
           )}
-          {['checking', 'searching', 'queued', 'paused', 'downloading', 'repairing', 'unpacking', 'moving', 'stalled', 'importing', 'waiting_encode'].includes(dj.status) && (
-            <Btn size="sm" variant="danger" disabled={Boolean(actionPending)} onClick={() => onCancel(dj.id)}>
-              {actionPending === 'remove_reset' ? 'Working…' : 'Reset Search'}
-            </Btn>
+          {RESETTABLE_DOWNLOAD_STATUSES.has(dj.status) && (
+            <ResetSearchButton dj={dj} actionPending={actionPending} onCancel={onCancel} />
           )}
           {['failed', 'timed_out', 'stalled'].includes(dj.status) && (
             <Btn size="sm" variant="primary" disabled={Boolean(actionPending)} onClick={() => onRetry(dj.id)}>
@@ -386,7 +468,7 @@ const QueueDownloadRow = memo(function QueueDownloadRow({ dj, libName, actionPen
   );
 });
 
-const QueueEncodeRow = memo(function QueueEncodeRow({ job, libName, actionPending, activeDj, downloadEnabled, onJobAction }) {
+const QueueEncodeRow = memo(function QueueEncodeRow({ job, libName, actionPending, activeDj, downloadEnabled, holdReason, onJobAction }) {
   const progress = progressFromJob(job);
   const isRunning = job.status === 'running';
   const eta = formatEta(job.eta_seconds);
@@ -411,6 +493,9 @@ const QueueEncodeRow = memo(function QueueEncodeRow({ job, libName, actionPendin
         <span className={`rounded-full border px-2 py-0.5 text-xs font-medium ${queueWaitingForRoute ? 'border-sky-500/40 bg-sky-950/30 text-sky-300' : job.status === 'running' ? 'border-cyan-500/40 bg-cyan-950/30 text-cyan-300' : job.status === 'failed' ? 'border-red-500/40 bg-red-950/30 text-red-300' : job.status === 'paused' ? 'border-amber-500/40 bg-amber-950/30 text-amber-300' : 'border-slate-700 bg-slate-800/60 text-slate-300'}`}>{jobStatusLabel}</span>
         {queueWaitingForRoute && (
           <p className="mt-0.5 text-xs text-sky-400">Auto-routing: download first, encode fallback.</p>
+        )}
+        {holdReason && job.status === 'queued' && (
+          <p className="mt-0.5 text-xs normal-case text-amber-300">On hold: {holdReason}</p>
         )}
         {job.status === 'failed' && job.error_message && (
           <p className="mt-0.5 text-xs text-red-400">{job.error_message}</p>
@@ -741,6 +826,7 @@ function JobsPage({
   libraryById,
   libraryProfiles,
   queuePaused,
+  workerStatus = null,
   pendingJobActions,
   pendingDownloadActions,
   settingsQueueSort,
@@ -816,6 +902,20 @@ function JobsPage({
     () => jobs.filter((job) => TERMINAL_STATUSES.has(job.status?.toLowerCase())),
     [jobs],
   );
+
+  const waitNotesByDownloadId = useMemo(() => {
+    const jobsById = new Map(jobs.map((job) => [job.id, job]));
+    const jobsBySource = new Map();
+    for (const job of activeJobs) {
+      if (job.source_path && !jobsBySource.has(job.source_path)) jobsBySource.set(job.source_path, job);
+    }
+    const notes = {};
+    for (const dj of downloadJobs) {
+      const note = describeWaitingEncode(dj, jobsById, jobsBySource, workerStatus);
+      if (note) notes[dj.id] = note;
+    }
+    return notes;
+  }, [jobs, activeJobs, downloadJobs, workerStatus]);
 
   const sortedActiveJobs = useMemo(
     () => sortJobsByOption(activeJobs, queueSort, compareActiveJobsDefault),
@@ -1012,6 +1112,7 @@ function JobsPage({
               )}
             </div>
           </div>
+          {jobsView === 'queue' && <WorkerStatusBanner workerStatus={workerStatus} queuedEncodeCount={queuedEncodeCount} />}
           <div className="flex flex-wrap items-center justify-between gap-3">
           {/* Tab switcher */}
           <div role="tablist" aria-label="Job activity view" className="flex gap-1 rounded-xl border border-slate-700/70 bg-slate-950/60 p-1">
@@ -1156,6 +1257,7 @@ function JobsPage({
                 item._itemType === 'download' ? (
                   <QueueDownloadCard
                     key={item._logicalKey}
+                    waitNote={waitNotesByDownloadId[item.id]}
                     dj={item}
                     libName={libNameFor(item.library_id)}
                     actionPending={pendingDownloadActions[item.id]}
@@ -1168,6 +1270,7 @@ function JobsPage({
                 ) : (
                   <QueueEncodeCard
                     key={item._logicalKey}
+                    holdReason={workerStatus?.hold_reasons?.[String(item.id)]}
                     job={item}
                     libName={libNameFor(item.library_id)}
                     actionPending={pendingJobActions[item.id]}
@@ -1205,6 +1308,7 @@ function JobsPage({
                     item._itemType === 'download' ? (
                       <QueueDownloadRow
                         key={item._logicalKey}
+                        waitNote={waitNotesByDownloadId[item.id]}
                         dj={item}
                         libName={libNameFor(item.library_id)}
                         actionPending={pendingDownloadActions[item.id]}
@@ -1217,6 +1321,7 @@ function JobsPage({
                     ) : (
                       <QueueEncodeRow
                         key={item._logicalKey}
+                        holdReason={workerStatus?.hold_reasons?.[String(item.id)]}
                         job={item}
                         libName={libNameFor(item.library_id)}
                         actionPending={pendingJobActions[item.id]}

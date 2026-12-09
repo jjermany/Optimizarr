@@ -1033,6 +1033,67 @@ def test_claim_next_queued_job_starts_fallback_encode_without_rerouting(monkeypa
         assert created_downloads == []
 
 
+def _setup_waiting_encode_fallback(tmp_path, *, link_encode: bool, name: str):
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(Job).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.query(Settings).delete()
+        db.add(Settings(enable_optimizer=True, max_workers=1, global_quiet_enabled=False))
+        db.commit()
+        library = Library(name='Movies', path='/media/movies', enabled=True)
+        db.add(library)
+        db.commit()
+        db.refresh(library)
+        db.add(LibraryProfile(library_id=library.id, download_enabled=True, schedule_enabled=False))
+        db.commit()
+        source_path = _media_path(tmp_path, f'movies/{name}.mkv')
+        encode_job = Job(input_path=source_path, status='queued', library_id=library.id)
+        db.add(encode_job)
+        db.commit()
+        db.refresh(encode_job)
+        download = DownloadJob(
+            library_id=library.id,
+            source_file_path=source_path,
+            status=DownloadJobStatus.waiting_encode.value,
+            # A stale link (e.g. from an earlier retry cycle) must not hold the encode.
+            encode_job_id=encode_job.id if link_encode else encode_job.id + 999,
+        )
+        db.add(download)
+        db.commit()
+        return encode_job.id, download.id
+
+
+def test_claim_starts_waiting_encode_fallback_with_stale_link(monkeypatch, tmp_path):
+    queue.resume_queue()
+    job_id, download_id = _setup_waiting_encode_fallback(tmp_path, link_encode=False, name='stale-link')
+    monkeypatch.setattr(
+        'app.services.download_monitor_service.recover_completed_artifact_for_queue_job',
+        lambda *_args, **_kwargs: False,
+    )
+    monkeypatch.setattr('app.services.download_monitor_service.can_attempt_download', lambda _db: True)
+    with SessionLocal() as db:
+        settings = queue._get_settings(db)
+        assert queue._claim_next_queued_job(db, settings, datetime.now()) == job_id
+        download = db.get(DownloadJob, download_id)
+        # Relinked so the download row closes when this encode finishes.
+        assert download.encode_job_id == job_id
+
+
+def test_claim_starts_waiting_encode_fallback_when_download_route_disabled(monkeypatch, tmp_path):
+    queue.resume_queue()
+    job_id, _ = _setup_waiting_encode_fallback(tmp_path, link_encode=True, name='route-off')
+    monkeypatch.setattr(
+        'app.services.download_monitor_service.recover_completed_artifact_for_queue_job',
+        lambda *_args, **_kwargs: False,
+    )
+    monkeypatch.setattr('app.services.download_monitor_service.can_attempt_download', lambda _db: False)
+    with SessionLocal() as db:
+        settings = queue._get_settings(db)
+        assert queue._claim_next_queued_job(db, settings, datetime.now()) == job_id
+
+
 def test_process_job_ignores_late_progress_after_pause(monkeypatch):
     queue.resume_queue()
     queue.stop_event.clear()
@@ -1623,3 +1684,83 @@ def test_start_queued_job_non_manual_rejects_when_optimizer_disabled():
 
         assert started is False
         assert reason == 'Optimizer is disabled'
+
+
+def test_manager_loop_survives_exceptions(monkeypatch):
+    calls = {'count': 0}
+
+    def flaky_settings(_db):
+        calls['count'] += 1
+        if calls['count'] == 1:
+            raise RuntimeError('transient db error')
+        queue.stop_event.set()
+        raise RuntimeError('second error after stop requested')
+
+    monkeypatch.setattr(queue, '_get_settings', flaky_settings)
+    monkeypatch.setattr(queue.time, 'sleep', lambda _s: None)
+    queue.stop_event.clear()
+    try:
+        queue._manager_loop()  # must not raise
+    finally:
+        queue.stop_event.clear()
+    assert calls['count'] == 2
+    status = queue.get_worker_status()
+    assert status['last_error'] and 'second error' in status['last_error']
+
+
+def _queued_job_for_preflight_test(path: str) -> int:
+    with SessionLocal() as db:
+        db.query(Job).delete()
+        db.query(Settings).delete()
+        db.add(Settings(enable_optimizer=True, global_quiet_enabled=False))
+        job = Job(input_path=path, status='queued', progress_percent=0)
+        db.add(job)
+        db.commit()
+        return job.id
+
+
+def test_process_job_keeps_preflight_output_path(monkeypatch):
+    queue.stop_event.clear()
+    job_id = _queued_job_for_preflight_test('/media/rename-policy.mkv')
+    monkeypatch.setattr(queue, '_publish_job', lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(queue, 'handle_job_terminal_state', lambda *_args: None)
+
+    def fake_preflight(job, _settings):
+        # Uncommitted, exactly like the real preflight_job.
+        job.output_path = '/media/rename-policy-v2.mkv'
+        return True
+
+    seen = {}
+
+    def fake_optimize_video(_input_path, _settings, **kwargs):
+        with SessionLocal() as db:
+            seen['output_path'] = db.get(Job, job_id).output_path
+        return OptimizationMetrics(input_path='/media/rename-policy.mkv', output_path='', status='cancelled')
+
+    monkeypatch.setattr(queue, 'preflight_job', fake_preflight)
+    monkeypatch.setattr(queue, 'optimize_video', fake_optimize_video)
+    queue._process_job(job_id)
+    assert seen['output_path'] == '/media/rename-policy-v2.mkv'
+
+
+def test_process_job_cancels_job_aborted_during_preflight(monkeypatch):
+    queue.stop_event.clear()
+    job_id = _queued_job_for_preflight_test('/media/abort-in-preflight.mkv')
+    monkeypatch.setattr(queue, '_publish_job', lambda *_args, **_kwargs: None)
+    terminal = []
+    monkeypatch.setattr(queue, 'handle_job_terminal_state', lambda job_id, status: terminal.append(status))
+
+    def aborting_preflight(job, _settings):
+        with SessionLocal() as other:
+            row = other.get(Job, job.id)
+            row.status = 'aborting'
+            row.cancel_requested = True
+            other.commit()
+        return True
+
+    monkeypatch.setattr(queue, 'preflight_job', aborting_preflight)
+    monkeypatch.setattr(queue, 'optimize_video', lambda *_a, **_k: (_ for _ in ()).throw(AssertionError('must not encode')))
+    queue._process_job(job_id)
+    with SessionLocal() as db:
+        assert db.get(Job, job_id).status == 'cancelled'
+    assert terminal == ['cancelled']

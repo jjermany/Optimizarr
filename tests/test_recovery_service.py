@@ -47,6 +47,28 @@ def test_startup_recovery_requeues_starting_jobs(monkeypatch, tmp_path):
         assert job.error_message == 'Interrupted by application restart'
 
 
+def test_startup_recovery_finalizes_aborting_jobs_as_cancelled(monkeypatch, tmp_path):
+    with SessionLocal() as db:
+        db.query(Job).delete()
+        db.commit()
+        workspace_root = tmp_path / 'workspaces'
+        _configure_settings(db, workspace_root, requeue=True)
+        job = Job(input_path='/media/user-aborted.mkv', status='aborting', cancel_requested=True)
+        db.add(job)
+        db.commit()
+        db.refresh(job)
+        (workspace_root / str(job.id)).mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(recovery_service, '_probe_partial_duration', lambda *_: None)
+
+        summary = recovery_service.run_startup_recovery(db)
+        db.refresh(job)
+
+        assert job.status == 'cancelled'
+        assert job.completed_at is not None
+        assert summary['requeued_jobs'] == 0
+        assert not (workspace_root / str(job.id)).exists()
+
+
 def test_startup_recovery_preserves_partial_resume_state_when_available(monkeypatch, tmp_path):
     workspace_root = tmp_path / 'workspaces'
 

@@ -6282,3 +6282,72 @@ def test_mark_failed_sends_failure_notification(monkeypatch):
                 'Suggested action: Review the download/import logs and retry the job.\n',
             )
         ]
+
+
+def _reconcile_fixture(tmp_path, *, linked_status, source_exists=True, deleted_link=None):
+    from app.services import download_monitor_service as dms
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(Job).delete()
+        db.commit()
+        source = tmp_path / 'Movie.2020.mkv'
+        if source_exists:
+            source.write_text('x')
+        linked_id = None
+        if linked_status is not None:
+            linked = Job(input_path=str(source), status=linked_status, library_id=None)
+            db.add(linked)
+            db.commit()
+            linked_id = linked.id
+        dj = DownloadJob(
+            library_id=None,
+            source_file_path=str(source),
+            status=DownloadJobStatus.waiting_encode.value,
+            encode_job_id=linked_id if linked_id is not None else deleted_link,
+        )
+        db.add(dj)
+        db.commit()
+        return dms, dj.id, str(source)
+
+
+def test_reconcile_waiting_encode_requeues_missing_encode(tmp_path):
+    dms, dj_id, source = _reconcile_fixture(tmp_path, linked_status=None)
+    with SessionLocal() as db:
+        assert dms.reconcile_waiting_encode_downloads(db) == 1
+        dj = db.get(DownloadJob, dj_id)
+        job = db.get(Job, dj.encode_job_id)
+        assert dj.status == DownloadJobStatus.waiting_encode.value
+        assert job is not None and job.status == 'queued' and job.input_path == source
+
+
+def test_reconcile_waiting_encode_closes_row_for_terminal_encode(tmp_path):
+    dms, dj_id, _ = _reconcile_fixture(tmp_path, linked_status='cancelled')
+    with SessionLocal() as db:
+        dms.reconcile_waiting_encode_downloads(db)
+        dj = db.get(DownloadJob, dj_id)
+        assert dj.status == DownloadJobStatus.failed.value
+
+
+def test_reconcile_waiting_encode_fails_row_when_source_missing(tmp_path):
+    dms, dj_id, _ = _reconcile_fixture(tmp_path, linked_status=None, source_exists=False)
+    with SessionLocal() as db:
+        dms.reconcile_waiting_encode_downloads(db)
+        dj = db.get(DownloadJob, dj_id)
+        assert dj.status == DownloadJobStatus.failed.value
+        assert 'missing' in (dj.error_message or '').lower()
+
+
+def test_reconcile_waiting_encode_does_not_resurrect_deleted_encode(tmp_path):
+    dms, dj_id, _ = _reconcile_fixture(tmp_path, linked_status=None, deleted_link=424242)
+    with SessionLocal() as db:
+        dms.reconcile_waiting_encode_downloads(db)
+        dj = db.get(DownloadJob, dj_id)
+        assert dj.status == DownloadJobStatus.failed.value
+        assert db.query(Job).count() == 0
+
+
+def test_reconcile_waiting_encode_leaves_healthy_rows(tmp_path):
+    dms, dj_id, _ = _reconcile_fixture(tmp_path, linked_status='queued')
+    with SessionLocal() as db:
+        assert dms.reconcile_waiting_encode_downloads(db) == 0
+        assert db.get(DownloadJob, dj_id).status == DownloadJobStatus.waiting_encode.value

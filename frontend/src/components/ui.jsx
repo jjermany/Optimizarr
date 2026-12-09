@@ -86,10 +86,16 @@ export function FormField({ label, hint, error, children, span2 = false }) {
   );
 }
 
+// Callers that pass their own width (e.g. "w-44") must win over the default
+// full width; with both classes present Tailwind's CSS order picks w-full.
+function defaultWidth(className) {
+  return /(^|\s)([a-z0-9]+:)?!?w-/.test(className) ? '' : 'w-full ';
+}
+
 export function TextInput({ className = '', ...props }) {
   return (
     <input
-      className={`w-full rounded-xl border border-slate-600/80 bg-slate-900/80 px-3 py-2 text-sm text-slate-100 placeholder-slate-500/90 shadow-inner shadow-black/20 outline-none transition-all duration-150 focus:border-cyan-400/70 focus:bg-slate-900 ${className}`}
+      className={`${defaultWidth(className)}rounded-xl border border-slate-600/80 bg-slate-900/80 px-3 py-2 text-sm text-slate-100 placeholder-slate-500/90 shadow-inner shadow-black/20 outline-none transition-all duration-150 focus:border-cyan-400/70 focus:bg-slate-900 ${className}`}
       {...props}
     />
   );
@@ -98,7 +104,7 @@ export function TextInput({ className = '', ...props }) {
 export function SelectInput({ children, className = '', ...props }) {
   return (
     <select
-      className={`w-full rounded-xl border border-slate-600/80 bg-slate-900/80 px-3 py-2 text-sm text-slate-100 shadow-inner shadow-black/20 outline-none transition-all duration-150 focus:border-cyan-400/70 focus:bg-slate-900 ${className}`}
+      className={`${defaultWidth(className)}rounded-xl border border-slate-600/80 bg-slate-900/80 px-3 py-2 text-sm text-slate-100 shadow-inner shadow-black/20 outline-none transition-all duration-150 focus:border-cyan-400/70 focus:bg-slate-900 ${className}`}
       {...props}
     >
       {children}

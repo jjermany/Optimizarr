@@ -15,6 +15,12 @@ from app.main import app
 BOOTSTRAP_TOKEN = 'test-bootstrap-token'
 
 
+
+def _job_media_path(name: str) -> str:
+    import os
+    from pathlib import Path
+    return str(Path(os.environ['MEDIA_ROOT']).resolve() / name)
+
 def _clear_auth_state() -> None:
     with SessionLocal() as db:
         db.query(AuthSession).delete()
@@ -518,6 +524,36 @@ def test_auth_login_requires_totp_when_enabled():
     _clear_auth_state()
 
 
+def test_password_change_revokes_other_sessions():
+    _clear_auth_state()
+
+    with TestClient(app) as client, TestClient(app) as other:
+        bootstrap = client.post(
+            '/auth/bootstrap',
+            json={
+                'username': 'admin',
+                'bootstrap_token': BOOTSTRAP_TOKEN,
+                'password': 'VeryStrongPassword123',
+                'enable_two_factor': False,
+            },
+        )
+        assert bootstrap.status_code == 201
+        login = other.post('/auth/login', json={'username': 'admin', 'password': 'VeryStrongPassword123'})
+        assert login.status_code == 200
+        assert other.get('/auth/account').status_code == 200
+
+        update = client.post(
+            '/auth/account',
+            headers={'X-CSRF-Token': client.cookies.get('optimizarr_csrf', '')},
+            json={'current_password': 'VeryStrongPassword123', 'new_password': 'AnotherStrongPassword123'},
+        )
+        assert update.status_code == 200
+        assert client.get('/auth/account').status_code == 200
+        assert other.get('/auth/account').status_code == 401
+
+    _clear_auth_state()
+
+
 def test_auth_account_update_and_enable_two_factor():
     _clear_auth_state()
 
@@ -840,7 +876,7 @@ def test_qbt_retry_limit_defaults_and_clamps_on_save():
 
 def test_create_and_fetch_job():
     with TestClient(app) as client:
-        create_response = client.post('/jobs', json={'source_path': '/media/demo.mkv'})
+        create_response = client.post('/jobs', json={'source_path': _job_media_path('demo.mkv')})
         assert create_response.status_code == 201
         job = create_response.json()
         assert job['status'] in {'queued', 'starting', 'running', 'complete', 'failed', 'skipped', 'cancelled'}
@@ -850,7 +886,7 @@ def test_create_and_fetch_job():
         get_response = client.get(f"/jobs/{job['id']}")
         assert get_response.status_code == 200
         fetched = get_response.json()
-        assert fetched['source_path'] == '/media/demo.mkv'
+        assert fetched['source_path'] == _job_media_path('demo.mkv')
         assert fetched['status'] in {'queued', 'starting', 'running', 'complete', 'failed', 'skipped', 'cancelled'}
 
 
@@ -859,7 +895,7 @@ def test_delete_job_endpoint(monkeypatch):
     monkeypatch.setattr('app.api.routes.broker.publish_system_event', lambda event, **data: system_events.append((event, data)))
 
     with TestClient(app) as client:
-        create_response = client.post('/jobs', json={'source_path': '/media/delete-me.mkv'})
+        create_response = client.post('/jobs', json={'source_path': _job_media_path('delete-me.mkv')})
         assert create_response.status_code == 201
         job_id = create_response.json()['id']
 
@@ -1370,7 +1406,7 @@ def test_pause_resume_abort_and_queue_controls(monkeypatch, tmp_path):
         settings_response = client.post('/settings', json={'workspace_root': str(workspace_root)})
         assert settings_response.status_code == 200
 
-        create_response = client.post('/jobs', json={'source_path': '/media/demo.mkv'})
+        create_response = client.post('/jobs', json={'source_path': _job_media_path('demo.mkv')})
         assert create_response.status_code == 201
         job_id = create_response.json()['id']
 
@@ -1424,7 +1460,9 @@ def test_pause_resume_abort_and_queue_controls(monkeypatch, tmp_path):
 
         paused_status_response = client.get('/queue/status')
         assert paused_status_response.status_code == 200
-        assert paused_status_response.json() == {'status': 'paused'}
+        assert paused_status_response.json()['status'] == 'paused'
+        assert paused_status_response.json()['worker']['queue_paused'] is True
+        assert 'hold_reasons' in paused_status_response.json()['worker']
 
         resume_queue_response = client.post('/queue/resume')
         assert resume_queue_response.status_code == 200
@@ -1432,7 +1470,8 @@ def test_pause_resume_abort_and_queue_controls(monkeypatch, tmp_path):
 
         running_status_response = client.get('/queue/status')
         assert running_status_response.status_code == 200
-        assert running_status_response.json() == {'status': 'running'}
+        assert running_status_response.json()['status'] == 'running'
+        assert running_status_response.json()['worker']['queue_paused'] is False
 
 
 
@@ -1445,7 +1484,7 @@ def test_start_job_endpoint(monkeypatch, tmp_path):
     monkeypatch.setattr(worker_queue, 'start_queued_job', lambda job_id, manual=False: (called.append((job_id, manual)) or (True, None)))
 
     with TestClient(app) as client:
-        create_response = client.post('/jobs', json={'source_path': '/media/start-me.mkv'})
+        create_response = client.post('/jobs', json={'source_path': _job_media_path('start-me.mkv')})
         assert create_response.status_code == 201
         job_id = create_response.json()['id']
 
@@ -1467,7 +1506,7 @@ def test_start_job_endpoint_resumes_paused_job_before_start(monkeypatch):
     monkeypatch.setattr(worker_queue, 'start_queued_job', lambda job_id, manual=False: (calls.append((job_id, manual)) or (True, None)))
 
     with TestClient(app) as client:
-        create_response = client.post('/jobs', json={'source_path': '/media/start-paused.mkv'})
+        create_response = client.post('/jobs', json={'source_path': _job_media_path('start-paused.mkv')})
         assert create_response.status_code == 201
         job_id = create_response.json()['id']
 
@@ -1493,7 +1532,7 @@ def test_start_job_endpoint_returns_reason_when_rejected(monkeypatch):
     monkeypatch.setattr(worker_queue, 'start_queued_job', lambda job_id, manual=False: (False, 'Maximum workers already running'))
 
     with TestClient(app) as client:
-        create_response = client.post('/jobs', json={'source_path': '/media/start-me-too.mkv'})
+        create_response = client.post('/jobs', json={'source_path': _job_media_path('start-me-too.mkv')})
         assert create_response.status_code == 201
         job_id = create_response.json()['id']
 
@@ -1710,7 +1749,7 @@ def test_recovery_endpoint_marks_interrupted_requeues_and_cleans_workspace(tmp_p
         )
         assert settings_response.status_code == 200
 
-        create_response = client.post('/jobs', json={'source_path': '/media/recover-me.mkv'})
+        create_response = client.post('/jobs', json={'source_path': _job_media_path('recover-me.mkv')})
         assert create_response.status_code == 201
         job_id = create_response.json()['id']
 
@@ -1761,7 +1800,7 @@ def test_recovery_endpoint_can_keep_workspace_and_not_requeue(tmp_path):
         )
         assert settings_response.status_code == 200
 
-        create_response = client.post('/jobs', json={'source_path': '/media/keep-workspace.mkv'})
+        create_response = client.post('/jobs', json={'source_path': _job_media_path('keep-workspace.mkv')})
         assert create_response.status_code == 201
         job_id = create_response.json()['id']
 
@@ -1803,8 +1842,8 @@ def test_cleanup_endpoint_removes_stale_workspaces_only(tmp_path):
         settings_response = client.post('/settings', json={'workspace_root': str(workspace_root)})
         assert settings_response.status_code == 200
 
-        running_response = client.post('/jobs', json={'source_path': '/media/running-cleanup.mkv'})
-        stale_response = client.post('/jobs', json={'source_path': '/media/stale-cleanup.mkv'})
+        running_response = client.post('/jobs', json={'source_path': _job_media_path('running-cleanup.mkv')})
+        stale_response = client.post('/jobs', json={'source_path': _job_media_path('stale-cleanup.mkv')})
         assert running_response.status_code == 201
         assert stale_response.status_code == 201
         running_id = running_response.json()['id']
@@ -1841,8 +1880,8 @@ def test_abort_all_jobs_endpoint():
     from app.models.job import Job
 
     with TestClient(app) as client:
-        first = client.post('/jobs', json={'source_path': '/media/a.mkv'})
-        second = client.post('/jobs', json={'source_path': '/media/b.mkv'})
+        first = client.post('/jobs', json={'source_path': _job_media_path('a.mkv')})
+        second = client.post('/jobs', json={'source_path': _job_media_path('b.mkv')})
         assert first.status_code == 201
         assert second.status_code == 201
 
@@ -1880,8 +1919,8 @@ def test_remove_all_jobs_endpoint_removes_only_terminal_jobs():
     from app.models.job import Job
 
     with TestClient(app) as client:
-        complete = client.post('/jobs', json={'source_path': '/media/complete-remove.mkv'})
-        queued = client.post('/jobs', json={'source_path': '/media/queued-keep.mkv'})
+        complete = client.post('/jobs', json={'source_path': _job_media_path('complete-remove.mkv')})
+        queued = client.post('/jobs', json={'source_path': _job_media_path('queued-keep.mkv')})
         assert complete.status_code == 201
         assert queued.status_code == 201
 
@@ -1947,7 +1986,7 @@ def test_cleanup_optimized_endpoint_preserves_single_recorded_output(tmp_path):
     output_file.write_text('optimized')
 
     with TestClient(app) as client:
-        created = client.post('/jobs', json={'source_path': '/media/source-hdr.mkv'})
+        created = client.post('/jobs', json={'source_path': _job_media_path('source-hdr.mkv')})
         assert created.status_code == 201
         job_id = created.json()['id']
 

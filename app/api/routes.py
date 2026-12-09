@@ -245,6 +245,25 @@ def require_ui_auth(request: Request, db: Session = Depends(get_db)) -> AdminUse
 
 
 def _ws_user_or_unauthorized(websocket: WebSocket) -> None:
+    # Browsers always send Origin on WebSocket handshakes. Reject other origins
+    # (e.g. another service on the same host) so they can't read the event
+    # stream using the session cookie.
+    origin = (websocket.headers.get('origin') or '').strip()
+    host = (websocket.headers.get('host') or '').strip().lower()
+    if origin and host:
+        origin_host = urlsplit(origin).netloc.lower()
+        # Reverse proxies often rewrite Host; accept the forwarded host and any
+        # explicitly configured origins as well.
+        forwarded_host = (websocket.headers.get('x-forwarded-host') or '').split(',')[0].strip().lower()
+        allowed_hosts = {host}
+        if forwarded_host:
+            allowed_hosts.add(forwarded_host)
+        for configured in os.getenv('OPTIMIZARR_ALLOWED_ORIGINS', '').split(','):
+            configured = configured.strip()
+            if configured:
+                allowed_hosts.add((urlsplit(configured).netloc or configured).lower())
+        if origin_host not in allowed_hosts:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Cross-origin websocket rejected')
     with SessionLocal() as db:
         if not auth_service.has_admin_user(db):
             if _is_test_runtime():
@@ -512,6 +531,7 @@ def get_auth_account(current_user: AdminUser | None = Depends(require_ui_auth)) 
 
 @router.post('/auth/account', response_model=AuthUserResponse)
 def update_auth_account(
+    request: Request,
     payload: AccountUpdateRequest,
     db: Session = Depends(get_db),
     current_user: AdminUser | None = Depends(require_ui_auth),
@@ -549,12 +569,15 @@ def update_auth_account(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='No account changes provided')
 
     db.commit()
+    if payload.new_password is not None:
+        auth_service.revoke_other_sessions(db, current_user.id, request.cookies.get(auth_service.SESSION_COOKIE_NAME))
     db.refresh(current_user)
     return AuthUserResponse(username=current_user.username, two_factor_enabled=current_user.two_factor_enabled)
 
 
 @router.post('/auth/account/2fa/enable', response_model=AuthUserResponse)
 def enable_auth_account_two_factor(
+    request: Request,
     payload: EnableTwoFactorRequest,
     db: Session = Depends(get_db),
     current_user: AdminUser | None = Depends(require_ui_auth),
@@ -571,12 +594,14 @@ def enable_auth_account_two_factor(
     current_user.two_factor_enabled = True
     current_user.totp_secret = payload.totp_secret
     db.commit()
+    auth_service.revoke_other_sessions(db, current_user.id, request.cookies.get(auth_service.SESSION_COOKIE_NAME))
     db.refresh(current_user)
     return AuthUserResponse(username=current_user.username, two_factor_enabled=current_user.two_factor_enabled)
 
 
 @router.post('/auth/account/2fa/disable', response_model=AuthUserResponse)
 def disable_auth_account_two_factor(
+    request: Request,
     payload: DisableTwoFactorRequest,
     db: Session = Depends(get_db),
     current_user: AdminUser | None = Depends(require_ui_auth),
@@ -593,12 +618,28 @@ def disable_auth_account_two_factor(
     current_user.two_factor_enabled = False
     current_user.totp_secret = None
     db.commit()
+    auth_service.revoke_other_sessions(db, current_user.id, request.cookies.get(auth_service.SESSION_COOKIE_NAME))
     db.refresh(current_user)
     return AuthUserResponse(username=current_user.username, two_factor_enabled=current_user.two_factor_enabled)
 
 
 class JobCreateRequest(BaseModel):
     source_path: str = Field(..., examples=['/data/media/in/movie.mkv'])
+
+    @field_validator('source_path')
+    @classmethod
+    def validate_source_path(cls, value: str) -> str:
+        # The path is handed to ffmpeg/ffprobe and the output is written next
+        # to it, so it must be a plain file path inside the media root (no
+        # URLs, protocols or arbitrary system files).
+        if '://' in value or value.strip().lower().startswith(('concat:', 'pipe:', 'data:')):
+            raise ValueError('source_path must be a local file path')
+        return normalize_path_within_root(
+            value,
+            root=MEDIA_ROOT,
+            must_exist=False,
+            must_be_dir=False,
+        )
 
 
 class JobResponse(BaseModel):
@@ -2436,8 +2477,11 @@ def run_duplicate_optimized_cleanup_endpoint(
 
 
 @router.get('/queue/status')
-def queue_status_endpoint(_: None = Depends(require_ui_auth)) -> dict[str, str]:
-    return {'status': 'paused' if worker_queue.is_queue_paused() else 'running'}
+def queue_status_endpoint(_: None = Depends(require_ui_auth)) -> dict:
+    return {
+        'status': 'paused' if worker_queue.is_queue_paused() else 'running',
+        'worker': worker_queue.get_worker_status(),
+    }
 
 
 @router.get('/queue/snapshot')
@@ -2464,6 +2508,7 @@ def queue_snapshot_endpoint(_: None = Depends(require_ui_auth), db: Session = De
         'jobs': jobs,
         'download_jobs': downloads,
         'queue_status': 'paused' if worker_queue.is_queue_paused() else 'running',
+        'worker': worker_queue.get_worker_status(),
     }
 
 @router.post('/queue/pause')

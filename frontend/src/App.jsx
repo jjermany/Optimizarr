@@ -28,6 +28,7 @@ import {
   fetchPlexSettings,
   fetchProwlarrSettings,
   fetchQueueSnapshot,
+  fetchQueueStatus,
   fetchSettings,
   fallbackReviewedDownload,
   importReviewedDownload,
@@ -170,6 +171,7 @@ export default function App() {
   const [connectionStatus, setConnectionStatus] = useState('connecting');
   const [fallbackPollingEnabled, setFallbackPollingEnabled] = useState(false);
   const [queuePaused, setQueuePaused] = useState(false);
+  const [workerStatus, setWorkerStatus] = useState(null);
   const [toasts, setToasts] = useState([]);
   const [pinnedOperation, setPinnedOperation] = useState(null);
   const [authStatus, setAuthStatus] = useState({ loading: true, setup_required: false, authenticated: false, username: null, two_factor_enabled: false });
@@ -559,6 +561,7 @@ export default function App() {
       const encoderMap = Object.fromEntries((nextEncoders?.encoders ?? []).map((item) => [item.codec, item.available_encoders]));
       setAvailableEncodersByCodec(encoderMap);
       setQueuePaused(nextQueueSnapshot?.queue_status === 'paused');
+      if (nextQueueSnapshot?.worker) setWorkerStatus(nextQueueSnapshot.worker);
       setAuthStatus((prev) => ({
         ...prev,
         username: nextAccountSettings?.username ?? prev.username,
@@ -583,6 +586,28 @@ export default function App() {
     }
   }
 
+  // Worker diagnostics change without emitting events (hold reasons, manager
+  // heartbeat), so poll them while the Jobs page is open.
+  useEffect(() => {
+    if (activePage !== 'jobs' || !authStatus.authenticated) return undefined;
+    let cancelled = false;
+    const load = () => {
+      fetchQueueStatus()
+        .then((payload) => {
+          if (cancelled || !payload) return;
+          if (payload.worker) setWorkerStatus(payload.worker);
+          setQueuePaused(payload.status === 'paused');
+        })
+        .catch(() => {});
+    };
+    load();
+    const timer = setInterval(load, 10000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [activePage, authStatus.authenticated]);
+
   async function refreshQueueSnapshot() {
     if (liveRefreshInFlightRef.current) return false;
     liveRefreshInFlightRef.current = true;
@@ -599,6 +624,7 @@ export default function App() {
         downloadJobs: nextQueueSnapshot?.download_jobs,
       }));
       setQueuePaused(nextQueueSnapshot?.queue_status === 'paused');
+      if (nextQueueSnapshot?.worker) setWorkerStatus(nextQueueSnapshot.worker);
       return true;
     } catch (refreshError) {
       if (refreshError.status === 401) {
@@ -2705,6 +2731,7 @@ export default function App() {
             libraryById={libraryById}
             libraryProfiles={libraryProfiles}
             queuePaused={queuePaused}
+            workerStatus={workerStatus}
             pendingJobActions={pendingJobActions}
             pendingDownloadActions={pendingDownloadActions}
             settingsQueueSort={settings?.queue_sort}

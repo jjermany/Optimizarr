@@ -193,3 +193,16 @@ def revoke_session(db: Session, token: str | None) -> None:
     digest = _token_hash(token)
     db.query(AuthSession).filter(AuthSession.token_hash == digest).delete(synchronize_session=False)
     db.commit()
+
+
+def revoke_other_sessions(db: Session, user_id: int, keep_token: str | None) -> int:
+    """Revoke every session for the user except the current one.
+
+    Called after credential changes so a stolen cookie stops working.
+    """
+    query = db.query(AuthSession).filter(AuthSession.user_id == user_id)
+    if keep_token:
+        query = query.filter(AuthSession.token_hash != _token_hash(keep_token))
+    removed = query.delete(synchronize_session=False)
+    db.commit()
+    return int(removed or 0)

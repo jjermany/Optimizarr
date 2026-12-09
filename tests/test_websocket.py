@@ -13,6 +13,12 @@ BOOTSTRAP_TOKEN = 'test-bootstrap-token'
 
 
 
+
+def _job_media_path(name: str) -> str:
+    import os
+    from pathlib import Path
+    return str(Path(os.environ['MEDIA_ROOT']).resolve() / name)
+
 def _clear_jobs():
     with SessionLocal() as db:
         db.query(Job).delete()
@@ -37,13 +43,13 @@ def test_ws_stream_receives_job_update():
     _clear_jobs()
     with TestClient(app) as client:
         with client.websocket_connect('/ws') as websocket:
-            create_response = client.post('/jobs', json={'source_path': '/media/ws-demo.mkv'})
+            create_response = client.post('/jobs', json={'source_path': _job_media_path('ws-demo.mkv')})
             assert create_response.status_code == 201
             created_job = create_response.json()
 
             event = _receive_event_of_type(websocket, 'job_update')
             assert event['data']['id'] == created_job['id']
-            assert event['data']['source_path'] == '/media/ws-demo.mkv'
+            assert event['data']['source_path'] == _job_media_path('ws-demo.mkv')
 
 
 def test_ws_requires_session_when_admin_configured():
@@ -85,13 +91,13 @@ def test_ws_requires_session_when_admin_configured():
         with client.websocket_connect('/ws') as websocket:
             create_response = client.post(
                 '/jobs',
-                json={'source_path': '/media/ws-auth-demo.mkv'},
+                json={'source_path': _job_media_path('ws-auth-demo.mkv')},
                 headers={'X-CSRF-Token': client.cookies.get('optimizarr_csrf', '')},
             )
             assert create_response.status_code == 201
 
             event = _receive_event_of_type(websocket, 'job_update')
-            assert event['data']['source_path'] == '/media/ws-auth-demo.mkv'
+            assert event['data']['source_path'] == _job_media_path('ws-auth-demo.mkv')
 
     _clear_auth_state()
 
@@ -206,3 +212,16 @@ def test_realtime_broker_revisions_are_monotonic():
     assert broker.current_revision() == second['revision']
 
     broker.unsubscribe(subscription.client_id)
+
+
+def test_ws_rejects_cross_origin_handshake():
+    with TestClient(app) as client:
+        try:
+            with client.websocket_connect('/ws', headers={'origin': 'http://evil.example:9999'}):
+                raise AssertionError('expected cross-origin websocket rejection')
+        except AssertionError:
+            raise
+        except Exception:
+            pass
+        with client.websocket_connect('/ws', headers={'origin': 'http://testserver'}) as websocket:
+            assert websocket is not None

@@ -4928,8 +4928,139 @@ def _reset_download_job_to_searching(db: Session, dj: DownloadJob) -> None:
 # Fallback + failure helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
+_fallback_in_progress: set[int] = set()
+_fallback_in_progress_lock = threading.Lock()
+_ENCODE_TERMINAL_STATUSES = {'complete', 'failed', 'skipped', 'cancelled'}
+
+
+def reconcile_waiting_encode_downloads(db: Session) -> int:
+    """Repair waiting_encode rows whose encode job is gone, terminal or unlinked.
+
+    A waiting_encode row is only closed when its linked encode job reaches a
+    terminal state through the worker. Bulk cancels, deletes and stale links
+    from retry cycles bypass that, leaving rows that look like they are waiting
+    forever. Returns the number of rows changed.
+    """
+    rows = (
+        db.query(DownloadJob)
+        .filter(DownloadJob.status == DownloadJobStatus.waiting_encode.value)
+        .all()
+    )
+    changed = 0
+    for dj in rows:
+        with _fallback_in_progress_lock:
+            if dj.id in _fallback_in_progress:
+                continue
+        linked = db.get(Job, dj.encode_job_id) if dj.encode_job_id is not None else None
+        if linked is not None and linked.status not in _ENCODE_TERMINAL_STATUSES:
+            continue
+
+        # Prefer an existing live encode job for the same source.
+        live = (
+            db.query(Job)
+            .filter(
+                Job.input_path == dj.source_file_path,
+                ~Job.status.in_(_ENCODE_TERMINAL_STATUSES),
+            )
+            .order_by(Job.id.desc())
+            .first()
+        )
+        if live is not None:
+            logger.info('Reconcile: relinking waiting_encode download job %s to encode job %s', dj.id, live.id)
+            dj.encode_job_id = live.id
+            db.commit()
+            _publish_download_job(dj)
+            changed += 1
+            continue
+
+        if linked is not None:
+            # The encode finished (or was cancelled) without closing this row.
+            if linked.status == 'complete':
+                dj.status = DownloadJobStatus.fallback_queued.value
+                dj.error_message = None
+            else:
+                dj.status = DownloadJobStatus.failed.value
+                dj.error_message = dj.error_message or f'Fallback encode {linked.status}'
+            dj.completed_at = datetime.now(timezone.utc)
+            dj.eta_seconds = None
+            dj.download_speed_bps = None
+            logger.info('Reconcile: closed waiting_encode download job %s as %s (encode %s %s)',
+                        dj.id, dj.status, linked.id, linked.status)
+            db.commit()
+            _publish_download_job(dj)
+            changed += 1
+            continue
+
+        if dj.encode_job_id is not None:
+            # The linked encode row was deleted (e.g. by the user). Don't bring
+            # it back; close the download row instead.
+            dj.status = DownloadJobStatus.failed.value
+            dj.error_message = dj.error_message or 'Fallback encode was removed'
+            dj.completed_at = datetime.now(timezone.utc)
+            dj.eta_seconds = None
+            dj.download_speed_bps = None
+            logger.info('Reconcile: closed waiting_encode download job %s; encode job %s no longer exists',
+                        dj.id, dj.encode_job_id)
+            db.commit()
+            _publish_download_job(dj)
+            changed += 1
+            continue
+
+        if not dj.source_file_path or not Path(dj.source_file_path).exists():
+            dj.status = DownloadJobStatus.failed.value
+            dj.error_message = 'Fallback encode missing and source file is missing'
+            dj.completed_at = datetime.now(timezone.utc)
+            db.commit()
+            _publish_download_job(dj)
+            changed += 1
+            continue
+
+        library = db.get(Library, dj.library_id) if dj.library_id is not None else None
+        profile = (
+            db.query(LibraryProfile).filter(LibraryProfile.library_id == library.id).first()
+            if library is not None else None
+        )
+        try:
+            encode_job = create_job(
+                db,
+                dj.source_file_path,
+                library_id=dj.library_id,
+                profile=profile,
+            )
+        except Exception as exc:
+            logger.exception('Reconcile: failed to re-create fallback encode for download job %s', dj.id)
+            db.rollback()
+            dj.status = DownloadJobStatus.failed.value
+            dj.error_message = f'Failed to queue fallback encode: {exc}'
+            dj.completed_at = datetime.now(timezone.utc)
+            db.commit()
+            _publish_download_job(dj)
+            changed += 1
+            continue
+        if encode_job.status in _ENCODE_TERMINAL_STATUSES:
+            # create_job returned an existing completed job with output on disk.
+            dj.status = DownloadJobStatus.fallback_queued.value
+            dj.completed_at = datetime.now(timezone.utc)
+        dj.encode_job_id = encode_job.id
+        db.commit()
+        logger.info('Reconcile: re-queued fallback encode job %s for download job %s', encode_job.id, dj.id)
+        _publish_download_job(dj)
+        changed += 1
+    return changed
+
+
 def _fallback_to_encode(db: Session, dj: DownloadJob, library: Library, profile: LibraryProfile) -> None:
     """Atomically leave download processing and create the source encode job."""
+    with _fallback_in_progress_lock:
+        _fallback_in_progress.add(dj.id)
+    try:
+        _fallback_to_encode_inner(db, dj, library, profile)
+    finally:
+        with _fallback_in_progress_lock:
+            _fallback_in_progress.discard(dj.id)
+
+
+def _fallback_to_encode_inner(db: Session, dj: DownloadJob, library: Library, profile: LibraryProfile) -> None:
     claimable_statuses = {
         DownloadJobStatus.pending.value,
         DownloadJobStatus.checking.value,
