@@ -700,14 +700,34 @@ def _discovery_signature(profile: LibraryProfile) -> str:
     return json.dumps(payload, sort_keys=True, separators=(',', ':'))
 
 
-# Temporary name used by optimization_service._commit_output_file while copying
-# a finished encode across filesystems into the library folder.
-# Temp files Optimizarr writes into library folders (encode commits, imports).
+# Temp files Optimizarr writes into library folders: encode commits copied
+# across filesystems and download imports staged before an atomic replace.
 _COMMIT_TEMP_PREFIX = '.optimizarr-'
+_REMOVABLE_TEMP_PREFIXES = ('.optimizarr-commit-', '.optimizarr-import-')
+_STALE_TEMP_SECONDS = 24 * 3600
 
 
 def _is_commit_temp_file(path: Path) -> bool:
     return path.name.startswith(_COMMIT_TEMP_PREFIX)
+
+
+def _remove_if_stale_temp_file(path: Path, stat_result) -> None:
+    """Delete a leftover temp file from a crashed commit/import.
+
+    Only files untouched for a day are removed. An in-progress copy keeps
+    updating mtime, and creating a hard link updates ctime, so active work is
+    never affected.
+    """
+    if not path.name.startswith(_REMOVABLE_TEMP_PREFIXES):
+        return
+    last_touched = max(stat_result.st_mtime, stat_result.st_ctime)
+    if time.time() - last_touched < _STALE_TEMP_SECONDS:
+        return
+    try:
+        path.unlink()
+        logger.info('Removed stale Optimizarr temp file %r', str(path))
+    except OSError:
+        logger.warning('Could not remove stale Optimizarr temp file %r', str(path), exc_info=True)
 
 
 def _iter_media_file_states(library_path: Path):
@@ -730,6 +750,7 @@ def _iter_media_file_states(library_path: Path):
                         if path.suffix.lower() not in MEDIA_SUFFIXES:
                             continue
                         if _is_commit_temp_file(path):
+                            _remove_if_stale_temp_file(path, entry.stat(follow_symlinks=False))
                             continue
                         stat = entry.stat(follow_symlinks=False)
                     except OSError:

@@ -143,3 +143,37 @@ def test_discovery_skips_all_optimizarr_temp_files():
     assert _is_commit_temp_file(Path('/m/.optimizarr-import-3-1700000000000.mkv'))
     assert _is_commit_temp_file(Path('/m/.optimizarr-commit-abc.mkv'))
     assert not _is_commit_temp_file(Path('/m/Movie (2020).mkv'))
+
+
+def test_discovery_removes_only_stale_optimizarr_temp_files(tmp_path):
+    import os
+    import time
+    from app.services.discovery_service import _iter_media_file_states
+    stale = tmp_path / '.optimizarr-import-3-1700000000000.mkv'
+    fresh = tmp_path / '.optimizarr-commit-abc.mkv'
+    keep = tmp_path / 'Movie (2020).mkv'
+    for path in (stale, fresh, keep):
+        path.write_text('x')
+    old = time.time() - 3 * 24 * 3600
+    os.utime(stale, (old, old))
+
+    found = [state.path.name for state in _iter_media_file_states(tmp_path)]
+
+    assert found == ['Movie (2020).mkv']
+    assert fresh.exists()  # may still be in use by an import/commit
+    # Windows can't backdate ctime, so only assert removal where ctime follows mtime.
+    if os.name != 'nt':
+        assert not stale.exists()
+
+
+def test_discovery_removes_temp_files_after_a_day(tmp_path, monkeypatch):
+    import time
+    from app.services import discovery_service
+    leftover = tmp_path / '.optimizarr-import-9-1700000000000.mkv'
+    leftover.write_text('x')
+    real_time = time.time
+    monkeypatch.setattr(discovery_service.time, 'time', lambda: real_time() + 2 * 24 * 3600)
+
+    list(discovery_service._iter_media_file_states(tmp_path))
+
+    assert not leftover.exists()

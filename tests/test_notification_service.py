@@ -762,3 +762,25 @@ def test_get_or_create_settings_encrypts_plaintext_pushover_secrets():
         assert secrets_store.decrypt_secret(settings.pushover_user_key) == 'plain-user'
     finally:
         db.close()
+
+
+def test_failure_notification_uses_readable_reason(monkeypatch):
+    queued = []
+    monkeypatch.setattr(notification_service, 'enqueue_notification', lambda subject, body, kind=None: queued.append((subject, body)))
+    with SessionLocal() as db:
+        settings = notification_service.get_or_create_notification_settings(db)
+        settings.notify_on_batch_complete = False
+        settings.notify_on_job_failed = True
+        db.commit()
+    notification_service._batches.clear()
+
+    job = type('JobStub', (), {'id': 77, 'source_path': '/media/Movies/title.mkv', 'error_message': 'output_duration_mismatch', 'library_id': None})
+    notification_service.enqueue_job_failed(job)
+
+    assert queued and 'output_duration_mismatch' not in queued[0][1]
+    assert "didn't match the source" in queued[0][1]
+
+
+def test_describe_failure_reason_passes_free_text_through():
+    assert notification_service.describe_failure_reason('Input missing') == 'Input missing'
+    assert notification_service.describe_failure_reason(None) == 'Unknown error'

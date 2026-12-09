@@ -542,10 +542,32 @@ def enqueue_job_failed(job: Job) -> None:
     body = _format_notification_body(
         library_name=library_name,
         file_name=file_name,
-        reason=job.error_message or 'optimization_failed',
+        reason=describe_failure_reason(job.error_message or 'optimization_failed'),
         suggested_action='Review the file and encoder settings, then retry the job.',
     )
     enqueue_notification(subject='Optimizarr job failed', body=body, kind='job_failed')
+
+
+_FAILURE_REASON_TEXT = {
+    'commit_failed': 'Could not move the finished encode into the library.',
+    'concat_failed': 'Could not join the resumed encode segments.',
+    'download_failed': 'The download failed.',
+    'ffmpeg_unavailable': 'ffmpeg is not available in the container.',
+    'ffprobe_failed': 'Could not read the source file (ffprobe failed).',
+    'optimization_failed': 'Encode failed. Check the logs for ffmpeg output.',
+    'output_bitrate_too_low': 'Output bitrate was implausibly low; the encode was discarded.',
+    'output_duration_mismatch': "Output length didn't match the source; the encode was discarded to protect the original.",
+    'qsv_encode_failed': 'Intel QSV hardware encode failed.',
+    'workspace_prepare_failed': 'Could not prepare the encode workspace (check cache disk).',
+}
+
+
+def describe_failure_reason(reason: str | None) -> str:
+    """Translate internal reason codes into readable text (free text passes through)."""
+    if not reason:
+        return 'Unknown error'
+    key = str(reason).strip()
+    return _FAILURE_REASON_TEXT.get(key, key)
 
 
 def enqueue_download_job_failed(download_job: DownloadJob) -> None:
@@ -566,7 +588,7 @@ def enqueue_download_job_failed(download_job: DownloadJob) -> None:
     body = _format_notification_body(
         library_name=library_name,
         file_name=file_name,
-        reason=download_job.error_message or 'download_failed',
+        reason=describe_failure_reason(download_job.error_message or 'download_failed'),
         suggested_action='Review the download/import logs and retry the job.',
     )
     enqueue_notification(subject='Optimizarr job failed', body=body, kind='job_failed')
