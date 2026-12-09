@@ -18,5 +18,8 @@ services:
       - LIBVA_DRIVER_NAME=iHD
       - QSV_DEVICE=/dev/dri/renderD128
       - MEDIA_ROOT=/data
+      # - PUID=99   # optional: run as this user instead of root (Unraid: 99/100)
+      # - PGID=100
+      # - FORWARDED_ALLOW_IPS=172.17.0.1   # optional: your reverse proxy's IP
       - OPTIMIZARR_QMMD_METRICS_URL=http://host.docker.internal:9000/metrics
     restart: unless-stopped

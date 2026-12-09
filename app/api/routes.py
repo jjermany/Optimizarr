@@ -105,6 +105,8 @@ SETUP_ALLOWED_PATHS = {
 SETUP_ALLOWED_PREFIXES = ('/branding/',)
 LOGIN_RATE_LIMIT_WINDOW_SECONDS = 5 * 60
 LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 5
+# Per-username cap across all client addresses, to slow distributed guessing.
+LOGIN_RATE_LIMIT_MAX_ATTEMPTS_PER_USER = 20
 _login_attempts_by_key: dict[str, list[float]] = {}
 _login_attempts_lock = Lock()
 logger = logging.getLogger(__name__)
@@ -293,11 +295,12 @@ def _prune_login_attempts(now_monotonic: float) -> None:
         _login_attempts_by_key.pop(key, None)
 
 
-def _record_failed_login_attempt(key: str) -> None:
+def _record_failed_login_attempt(*keys: str) -> None:
     now_mono = time.monotonic()
     with _login_attempts_lock:
         _prune_login_attempts(now_mono)
-        _login_attempts_by_key.setdefault(key, []).append(now_mono)
+        for key in keys:
+            _login_attempts_by_key.setdefault(key, []).append(now_mono)
 
 
 def _clear_login_attempts(key: str) -> None:
@@ -305,14 +308,18 @@ def _clear_login_attempts(key: str) -> None:
         _login_attempts_by_key.pop(key, None)
 
 
-def _login_retry_after_seconds(key: str) -> int | None:
+def _login_user_rate_limit_key(username: str) -> str:
+    return f'user:{auth_service.normalize_username(username).lower()}'
+
+
+def _login_retry_after_seconds(key: str, max_attempts: int = LOGIN_RATE_LIMIT_MAX_ATTEMPTS) -> int | None:
     now_mono = time.monotonic()
     with _login_attempts_lock:
         _prune_login_attempts(now_mono)
         attempts = _login_attempts_by_key.get(key, [])
-        if len(attempts) < LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
+        if len(attempts) < max_attempts:
             return None
-        oldest_relevant = attempts[-LOGIN_RATE_LIMIT_MAX_ATTEMPTS]
+        oldest_relevant = attempts[-max_attempts]
         retry_after = int((oldest_relevant + LOGIN_RATE_LIMIT_WINDOW_SECONDS) - now_mono)
         return max(retry_after, 1)
 
@@ -482,7 +489,10 @@ def login(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Admin setup required')
 
     rate_key = _login_rate_limit_key(request, payload.username)
+    user_rate_key = _login_user_rate_limit_key(payload.username)
     retry_after = _login_retry_after_seconds(rate_key)
+    if retry_after is None:
+        retry_after = _login_retry_after_seconds(user_rate_key, LOGIN_RATE_LIMIT_MAX_ATTEMPTS_PER_USER)
     if retry_after is not None:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -492,18 +502,19 @@ def login(
 
     user = auth_service.get_user_by_username(db, payload.username)
     if not user or not auth_service.verify_password(payload.password, user.password_hash):
-        _record_failed_login_attempt(rate_key)
+        _record_failed_login_attempt(rate_key, user_rate_key)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Invalid credentials')
 
     if user.two_factor_enabled:
         if not payload.otp_code:
-            _record_failed_login_attempt(rate_key)
+            _record_failed_login_attempt(rate_key, user_rate_key)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Two-factor code required')
         if not user.totp_secret or not auth_service.verify_totp_code(user.totp_secret, payload.otp_code):
-            _record_failed_login_attempt(rate_key)
+            _record_failed_login_attempt(rate_key, user_rate_key)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Invalid two-factor code')
 
     _clear_login_attempts(rate_key)
+    _clear_login_attempts(user_rate_key)
     token, _session = auth_service.create_session(db, user)
     _set_session_cookie(response, token, request)
     _set_csrf_cookie_for_request(response, request)

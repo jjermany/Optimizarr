@@ -524,6 +524,31 @@ def test_auth_login_requires_totp_when_enabled():
     _clear_auth_state()
 
 
+def test_login_per_user_limit_spans_client_addresses(monkeypatch):
+    _clear_auth_state()
+    routes._login_attempts_by_key.clear()
+    counter = {'n': 0}
+
+    def rotating_ip_key(_request, username):
+        counter['n'] += 1
+        return f'10.0.0.{counter["n"]}:{username}'
+
+    monkeypatch.setattr(routes, '_login_rate_limit_key', rotating_ip_key)
+    monkeypatch.setattr(routes, 'LOGIN_RATE_LIMIT_MAX_ATTEMPTS_PER_USER', 3)
+    with TestClient(app) as client:
+        client.post('/auth/bootstrap', json={
+            'username': 'admin', 'bootstrap_token': BOOTSTRAP_TOKEN,
+            'password': 'VeryStrongPassword123', 'enable_two_factor': False,
+        })
+        for _ in range(3):
+            assert client.post('/auth/login', json={'username': 'admin', 'password': 'wrong-password-123'}).status_code == 401
+        blocked = client.post('/auth/login', json={'username': 'admin', 'password': 'VeryStrongPassword123'})
+        assert blocked.status_code == 429
+        assert int(blocked.headers['Retry-After']) >= 1
+    routes._login_attempts_by_key.clear()
+    _clear_auth_state()
+
+
 def test_password_change_revokes_other_sessions():
     _clear_auth_state()
 

@@ -54,6 +54,13 @@ COPY icon.png /app/media/Logo/icon.png
 COPY icon.png /app/media/Logo/logo.png
 COPY media/Logo/pushover-icon.jpg /app/media/Logo/pushover-icon.jpg
 
+COPY docker/entrypoint.sh /usr/local/bin/optimizarr-entrypoint
+RUN sed -i 's/\r$//' /usr/local/bin/optimizarr-entrypoint && chmod 0755 /usr/local/bin/optimizarr-entrypoint
+
 EXPOSE 8080
 
+# Optional: PUID/PGID drop root privileges (see docker/entrypoint.sh).
+# Behind a reverse proxy, set FORWARDED_ALLOW_IPS to the proxy address so the
+# real client IP (login rate limiting) and https scheme (Secure cookies) are used.
+ENTRYPOINT ["/usr/local/bin/optimizarr-entrypoint"]
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
