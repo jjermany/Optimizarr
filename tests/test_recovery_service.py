@@ -143,31 +143,54 @@ def test_startup_recovery_caps_encode_runtime_at_last_activity(monkeypatch, tmp_
 
 
 
-def test_startup_recovery_requeues_paused_jobs(monkeypatch, tmp_path):
+def test_startup_recovery_keeps_user_paused_jobs_paused(monkeypatch, tmp_path):
+    workspace_root = tmp_path / 'workspaces'
     with SessionLocal() as db:
         db.query(Job).delete()
         db.commit()
 
-        _configure_settings(db, tmp_path / 'workspaces', requeue=True)
+        _configure_settings(db, workspace_root, requeue=True)
 
-        job = Job(input_path='/media/restart-paused.mkv', status='paused', progress_percent=47)
+        job = Job(input_path='/media/restart-paused.mkv', status='paused', progress_percent=47,
+                  resume_position_seconds=100.0)
         db.add(job)
         db.commit()
         db.refresh(job)
+        workspace = workspace_root / str(job.id)
+        workspace.mkdir(parents=True, exist_ok=True)
+        (workspace / 'output.partial.mkv').write_text('partial')
 
-        monkeypatch.setattr(recovery_service, '_probe_partial_duration', lambda *_: None)
+        monkeypatch.setattr(recovery_service, '_probe_partial_duration', lambda *_: 98.5)
 
         summary = recovery_service.run_startup_recovery(db)
         db.refresh(job)
 
-        assert summary['recovered_jobs'] == 1
-        assert summary['requeued_jobs'] == 1
-        assert summary['interrupted_job_ids'] == [job.id]
-        assert job.status == 'queued'
-        assert job.progress_percent == 0
-        assert job.resume_position_seconds is None
-        assert job.error_message == 'Interrupted by application restart'
+        assert summary['requeued_jobs'] == 0
+        assert job.id not in summary['interrupted_job_ids']
+        assert job.status == 'paused'
+        assert job.progress_percent == 47
+        # Resume from what is actually on disk.
+        assert job.resume_position_seconds == 98.5
+        assert workspace.exists()
 
+
+def test_startup_recovery_paused_job_without_partial_restarts_from_zero(monkeypatch, tmp_path):
+    with SessionLocal() as db:
+        db.query(Job).delete()
+        db.commit()
+        _configure_settings(db, tmp_path / 'workspaces', requeue=True)
+        job = Job(input_path='/media/restart-paused-nopartial.mkv', status='paused', progress_percent=47,
+                  resume_position_seconds=100.0)
+        db.add(job)
+        db.commit()
+        monkeypatch.setattr(recovery_service, '_probe_partial_duration', lambda *_: None)
+
+        recovery_service.run_startup_recovery(db)
+        db.refresh(job)
+
+        assert job.status == 'paused'
+        assert job.resume_position_seconds is None
+        assert job.progress_percent == 0
 
 
 def test_startup_recovery_pins_resumed_job_to_last_working_encoder(monkeypatch, tmp_path):

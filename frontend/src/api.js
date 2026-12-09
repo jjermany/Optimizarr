@@ -7,18 +7,39 @@ function getCookie(name) {
   return match ? decodeURIComponent(match[1]) : null;
 }
 
+export function formatErrorDetail(detail) {
+  if (typeof detail === 'string') return detail.trim() || undefined;
+  if (Array.isArray(detail)) {
+    const parts = detail.map((item) => {
+      if (typeof item === 'string') return item;
+      if (!item || typeof item !== 'object') return '';
+      const msg = item.msg ?? item.message ?? '';
+      const loc = Array.isArray(item.loc)
+        ? item.loc.filter((part) => part !== 'body' && part !== 'query').join('.')
+        : '';
+      return loc && msg ? `${loc}: ${msg}` : String(msg || loc);
+    }).filter(Boolean);
+    return parts.length ? parts.join('; ') : undefined;
+  }
+  if (detail && typeof detail === 'object' && typeof detail.message === 'string' && detail.message.trim()) {
+    return detail.message.trim();
+  }
+  return undefined;
+}
+
 async function request(path, options) {
-  const method = String(options?.method || 'GET').toUpperCase();
-  const headers = { 'Content-Type': 'application/json', ...(options?.headers || {}) };
+  const { headers: extraHeaders, ...restOptions } = options || {};
+  const method = String(restOptions.method || 'GET').toUpperCase();
+  const headers = { 'Content-Type': 'application/json', ...(extraHeaders || {}) };
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
     const csrfToken = getCookie('optimizarr_csrf');
     if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
   }
 
   const response = await fetch(`${API_BASE}${path}`, {
-    headers,
     credentials: 'include',
-    ...options,
+    ...restOptions,
+    headers,
   });
 
   if (!response.ok) {
@@ -28,9 +49,7 @@ async function request(path, options) {
     if (contentType.includes('application/json')) {
       try {
         const payload = JSON.parse(bodyText);
-        if (typeof payload?.detail === 'string' && payload.detail.trim()) {
-          detail = payload.detail.trim();
-        }
+        detail = formatErrorDetail(payload?.detail);
       } catch {
         // not valid JSON, fall through to raw text
       }

@@ -901,8 +901,32 @@ export function sortJobsByOption(jobs, sortOption, fallbackSort) {
   return [...jobs].sort((a, b) => comparatorWithPinnedInProgress(a, b, fallbackSort));
 }
 
+// Parse a numeric <input> value. Empty/invalid input yields '' (kept editable, rejected on save)
+// instead of silently becoming 0 or NaN.
+export function parseNumberInput(raw) {
+  if (raw === '' || raw == null) return '';
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : '';
+}
+
+// Returns the label of the first [key, label] field whose value is present but not a finite number, or null.
+export function findInvalidNumberField(values, fields) {
+  for (const [key, label] of fields) {
+    const value = values?.[key];
+    if (value == null) continue;
+    if (typeof value !== 'number' || !Number.isFinite(value)) return label;
+  }
+  return null;
+}
+
 export function validateLibraryDraft(draft, libraryEnabled) {
   const errors = {};
+  for (const key of ['target_resolution', 'minimum_source_resolution', 'max_workers']) {
+    if (draft[key] === '') errors[key] = 'Enter a number.';
+  }
+  if (draft.bitrate_mode === 'vbr_crf' && draft.crf === '') errors.crf = 'Enter a number.';
+  if (draft.bitrate_mode === 'cbr' && draft.bitrate_mbps === '') errors.bitrate_mbps = 'Enter a number.';
+  if (draft.download_timeout_minutes === '') errors.download_timeout_minutes = 'Enter a number.';
   if (!libraryEnabled) return errors;
 
   if (!Number.isInteger(draft.target_resolution) || draft.target_resolution < 1) {

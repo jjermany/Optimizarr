@@ -23,6 +23,8 @@ import {
   SETTINGS_SECTIONS_DEFAULT,
   SETTINGS_UI_PREFS_KEY,
   loadSettingsUiPrefs,
+  findInvalidNumberField,
+  parseNumberInput,
   settingsValuesEqual,
 } from '../lib/appUtils';
 import {
@@ -68,6 +70,19 @@ function NotificationAgentPanel({ name, description, enabled, onToggleEnabled, o
   );
 }
 
+const GENERAL_NUMBER_FIELDS = [
+  ['history_retention_days', 'History retention days'],
+  ['discovery_interval_minutes', 'Discovery interval'],
+  ['scan_probe_workers', 'Scan probe workers'],
+  ['min_free_gb', 'Minimum free GB'],
+  ['duplicate_cleanup_interval_hours', 'Duplicate cleanup interval'],
+  ['qbt_strike_check_interval_seconds', 'Strike check interval'],
+  ['qbt_metadata_max_strikes', 'Metadata max strikes'],
+  ['qbt_stalled_max_strikes', 'Stalled max strikes'],
+  ['qbt_slow_min_speed_bps', 'Slow minimum speed'],
+  ['qbt_slow_max_strikes', 'Slow max strikes'],
+];
+
 function SettingsPage({
   settings,
   setSettings,
@@ -94,6 +109,7 @@ function SettingsPage({
   onOptimizedCleanupRun,
   onDuplicateOptimizedCleanupRun,
   onDirtyChange,
+  baselinesRef,
 }) {
   const [settingsSectionsOpen, setSettingsSectionsOpen] = useState(() => ({
     ...SETTINGS_SECTIONS_DEFAULT,
@@ -101,6 +117,8 @@ function SettingsPage({
   }));
   const [openNotificationAgents, setOpenNotificationAgents] = useState({ email: false, pushover: false });
   const [savingSettings, setSavingSettings] = useState(false);
+  const [savingNotifications, setSavingNotifications] = useState(false);
+  const [testingNotificationAgent, setTestingNotificationAgent] = useState(null);
   const [accountForm, setAccountForm] = useState({
     username: '',
     currentPassword: '',
@@ -130,7 +148,15 @@ function SettingsPage({
   const [testingQbtConnection, setTestingQbtConnection] = useState(false);
   const [savingSabSettings, setSavingSabSettings] = useState(false);
   const [testingSabConnection, setTestingSabConnection] = useState(false);
-  const [savedBaselines, setSavedBaselines] = useState({});
+  const [savedBaselines, setSavedBaselinesState] = useState(() => baselinesRef?.current ?? {});
+  // Baselines live in an App-owned ref so they survive this page unmounting.
+  function setSavedBaselines(updater) {
+    setSavedBaselinesState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      if (baselinesRef) baselinesRef.current = next;
+      return next;
+    });
+  }
 
   useEffect(() => {
     window.localStorage.setItem(SETTINGS_UI_PREFS_KEY, JSON.stringify({ sectionsOpen: settingsSectionsOpen }));
@@ -204,8 +230,15 @@ function SettingsPage({
     setSettingsSectionsOpen((prev) => ({ ...prev, [sectionKey]: !prev[sectionKey] }));
   }
 
+  function numbersValid(values, fields) {
+    const bad = findInvalidNumberField(values, fields);
+    if (bad) pushToast(`${bad} must be a number.`, 'error');
+    return !bad;
+  }
+
   async function saveSettings() {
     if (!settings) return;
+    if (!numbersValid(settings, GENERAL_NUMBER_FIELDS)) return;
     setSavingSettings(true);
     try {
       const updated = await updateSettings(settings);
@@ -362,7 +395,8 @@ function SettingsPage({
 
   async function saveNotificationSettings() {
     if (!notificationSettings) return;
-    setSavingSettings(true);
+    if (!numbersValid(notificationSettings, [['smtp_port', 'SMTP port']])) return;
+    setSavingNotifications(true);
     try {
       const updated = await updateNotificationSettings(notificationSettings);
       setNotificationSettings(updated);
@@ -371,23 +405,27 @@ function SettingsPage({
     } catch (saveError) {
       pushToast(saveError.message || 'Could not save notification settings.', 'error');
     } finally {
-      setSavingSettings(false);
+      setSavingNotifications(false);
     }
   }
 
   async function sendNotificationTest(agent) {
     const labels = { email: 'test email', pushover: 'Pushover test notification' };
     const label = labels[agent] || 'test notification';
+    setTestingNotificationAgent(agent);
     try {
       await sendTestNotification(agent);
       pushToast(`Queued a ${label}.`, 'success');
     } catch (saveError) {
       pushToast(saveError.message || `Could not queue ${label}.`, 'error');
+    } finally {
+      setTestingNotificationAgent(null);
     }
   }
 
   async function savePlexSettings() {
     if (!plexSettings) return;
+    if (!numbersValid(plexSettings, [['port', 'Plex port']])) return;
     setSavingPlexSettings(true);
     try {
       const updated = await updatePlexSettings(plexSettings);
@@ -463,6 +501,7 @@ function SettingsPage({
 
   async function saveQbtSettings() {
     if (!qbtSettings) return;
+    if (!numbersValid(qbtSettings, [['port', 'qBittorrent port'], ['max_download_retries', 'qBittorrent max download retries']])) return;
     setSavingQbtSettings(true);
     try {
       const updated = await updateQBittorrentSettings(qbtSettings);
@@ -494,6 +533,7 @@ function SettingsPage({
 
   async function saveSabSettings() {
     if (!sabSettings) return;
+    if (!numbersValid(sabSettings, [['port', 'SABnzbd port'], ['max_download_retries', 'SABnzbd max download retries']])) return;
     setSavingSabSettings(true);
     try {
       const updated = await updateSabnzbdSettings(sabSettings);
@@ -666,11 +706,11 @@ function SettingsPage({
       <SettingsSectionCard dirty={dirtySections.general} title="General Settings" open={settingsSectionsOpen.general} onToggle={() => toggleSettingsSection('general')}>
         <div className="grid gap-4 md:grid-cols-2">
           <FormField label="History Retention (Days)" hint="How long to keep completed job history.">
-            <TextInput type="number" min={1} value={settings.history_retention_days} onChange={(e) => setSettings((prev) => ({ ...prev, history_retention_days: Number(e.target.value) }))} />
+            <TextInput type="number" min={1} value={settings.history_retention_days} onChange={(e) => setSettings((prev) => ({ ...prev, history_retention_days: parseNumberInput(e.target.value) }))} />
           </FormField>
 
           <FormField label="Discovery Interval (Minutes)" hint="How often to scan libraries when using interval discovery.">
-            <TextInput type="number" min={1} value={settings.discovery_interval_minutes} onChange={(e) => setSettings((prev) => ({ ...prev, discovery_interval_minutes: Number(e.target.value) }))} />
+            <TextInput type="number" min={1} value={settings.discovery_interval_minutes} onChange={(e) => setSettings((prev) => ({ ...prev, discovery_interval_minutes: parseNumberInput(e.target.value) }))} />
           </FormField>
 
           <FormField label="Discovery Method" hint="How Optimizarr discovers new media files. Watcher mode avoids repeated full-library rescans.">
@@ -691,7 +731,7 @@ function SettingsPage({
               value={settings.scan_probe_workers}
               disabled={settings.discovery_method === 'watcher'}
               className={settings.discovery_method === 'watcher' ? 'cursor-not-allowed border-slate-700/70 bg-slate-900/40 text-slate-500' : ''}
-              onChange={(e) => setSettings((prev) => ({ ...prev, scan_probe_workers: Number(e.target.value) }))}
+              onChange={(e) => setSettings((prev) => ({ ...prev, scan_probe_workers: parseNumberInput(e.target.value) }))}
             />
             {settings.discovery_method === 'watcher' && (
               <p className="text-xs text-slate-500">Watcher mode probes new files one at a time, so probe workers are not used.</p>
@@ -699,7 +739,7 @@ function SettingsPage({
           </FormField>
 
           <FormField label="Minimum Free Disk (GB)" hint="Pause the queue when free disk drops below this threshold.">
-            <TextInput type="number" min={1} value={settings.min_free_gb} onChange={(e) => setSettings((prev) => ({ ...prev, min_free_gb: Number(e.target.value) }))} />
+            <TextInput type="number" min={1} value={settings.min_free_gb} onChange={(e) => setSettings((prev) => ({ ...prev, min_free_gb: parseNumberInput(e.target.value) }))} />
           </FormField>
 
           <FormField label="Duplicate Cleanup Interval (Hours)" hint="How often scheduled duplicate optimized cleanup runs when enabled.">
@@ -709,7 +749,7 @@ function SettingsPage({
               value={settings.duplicate_cleanup_interval_hours}
               disabled={!settings.duplicate_cleanup_enabled}
               className={!settings.duplicate_cleanup_enabled ? 'cursor-not-allowed border-slate-700/70 bg-slate-900/40 text-slate-500' : ''}
-              onChange={(e) => setSettings((prev) => ({ ...prev, duplicate_cleanup_interval_hours: Number(e.target.value) }))}
+              onChange={(e) => setSettings((prev) => ({ ...prev, duplicate_cleanup_interval_hours: parseNumberInput(e.target.value) }))}
             />
           </FormField>
         </div>
@@ -803,7 +843,7 @@ function SettingsPage({
                 <TextInput type="text" value={notificationSettings.smtp_host} onChange={(e) => setNotificationSettings((prev) => ({ ...prev, smtp_host: e.target.value }))} placeholder="smtp.example.com" />
               </FormField>
               <FormField label="SMTP Port">
-                <TextInput type="number" min={1} max={65535} value={notificationSettings.smtp_port} onChange={(e) => setNotificationSettings((prev) => ({ ...prev, smtp_port: Number(e.target.value) }))} />
+                <TextInput type="number" min={1} max={65535} value={notificationSettings.smtp_port} onChange={(e) => setNotificationSettings((prev) => ({ ...prev, smtp_port: parseNumberInput(e.target.value) }))} />
               </FormField>
               <FormField label="SMTP Username">
                 <TextInput type="text" value={notificationSettings.smtp_user} onChange={(e) => setNotificationSettings((prev) => ({ ...prev, smtp_user: e.target.value }))} />
@@ -835,8 +875,8 @@ function SettingsPage({
               </FormField>
             </div>
             <div className="mt-4">
-              <Btn variant="secondary" size="sm" onClick={() => sendNotificationTest('email')}>
-                Send Test Email
+              <Btn variant="secondary" size="sm" title={dirtySections.notifications ? 'Save notification settings before sending a test.' : undefined} disabled={dirtySections.notifications || testingNotificationAgent !== null} onClick={() => sendNotificationTest('email')}>
+                {dirtySections.notifications ? 'Save Before Testing' : testingNotificationAgent === 'email' ? 'Sending…' : 'Send Test Email'}
               </Btn>
             </div>
           </NotificationAgentPanel>
@@ -872,8 +912,8 @@ function SettingsPage({
               </a>
             </div>
             <div className="mt-4">
-              <Btn variant="secondary" size="sm" onClick={() => sendNotificationTest('pushover')}>
-                Send Test Push
+              <Btn variant="secondary" size="sm" title={dirtySections.notifications ? 'Save notification settings before sending a test.' : undefined} disabled={dirtySections.notifications || testingNotificationAgent !== null} onClick={() => sendNotificationTest('pushover')}>
+                {dirtySections.notifications ? 'Save Before Testing' : testingNotificationAgent === 'pushover' ? 'Sending…' : 'Send Test Push'}
               </Btn>
             </div>
           </NotificationAgentPanel>
@@ -904,8 +944,8 @@ function SettingsPage({
         </div>
 
         <div className="mt-5 flex flex-wrap gap-3">
-          <Btn variant="violet" disabled={savingSettings || !dirtySections.notifications} onClick={saveNotificationSettings}>
-            Save Notification Settings
+          <Btn variant="violet" disabled={savingNotifications || !dirtySections.notifications} onClick={saveNotificationSettings}>
+            {savingNotifications ? 'Saving…' : 'Save Notification Settings'}
           </Btn>
         </div>
       </SettingsSectionCard>
@@ -951,7 +991,7 @@ function SettingsPage({
                     type="number"
                     min={1}
                     value={settings.qbt_strike_check_interval_seconds}
-                    onChange={(e) => setSettings((prev) => ({ ...prev, qbt_strike_check_interval_seconds: Number(e.target.value) }))}
+                    onChange={(e) => setSettings((prev) => ({ ...prev, qbt_strike_check_interval_seconds: parseNumberInput(e.target.value) }))}
                   />
                 </FormField>
                 <FormField label="Metadata Strikes" hint="Applies to public and private torrents stuck downloading metadata.">
@@ -959,7 +999,7 @@ function SettingsPage({
                     type="number"
                     min={0}
                     value={settings.qbt_metadata_max_strikes}
-                    onChange={(e) => setSettings((prev) => ({ ...prev, qbt_metadata_max_strikes: Number(e.target.value) }))}
+                    onChange={(e) => setSettings((prev) => ({ ...prev, qbt_metadata_max_strikes: parseNumberInput(e.target.value) }))}
                   />
                 </FormField>
                 <FormField label="Stalled Strikes" hint="Removes owned torrents in stalled or error states after this many strikes.">
@@ -967,7 +1007,7 @@ function SettingsPage({
                     type="number"
                     min={0}
                     value={settings.qbt_stalled_max_strikes}
-                    onChange={(e) => setSettings((prev) => ({ ...prev, qbt_stalled_max_strikes: Number(e.target.value) }))}
+                    onChange={(e) => setSettings((prev) => ({ ...prev, qbt_stalled_max_strikes: parseNumberInput(e.target.value) }))}
                   />
                 </FormField>
                 <FormField label="Slow Speed (B/s)" hint="Owned torrents below this speed receive slow-download strikes. Set 0 to disable.">
@@ -975,7 +1015,7 @@ function SettingsPage({
                     type="number"
                     min={0}
                     value={settings.qbt_slow_min_speed_bps}
-                    onChange={(e) => setSettings((prev) => ({ ...prev, qbt_slow_min_speed_bps: Number(e.target.value) }))}
+                    onChange={(e) => setSettings((prev) => ({ ...prev, qbt_slow_min_speed_bps: parseNumberInput(e.target.value) }))}
                   />
                 </FormField>
                 <FormField label="Slow Strikes" hint="Removes owned slow torrents after this many strikes.">
@@ -983,7 +1023,7 @@ function SettingsPage({
                     type="number"
                     min={0}
                     value={settings.qbt_slow_max_strikes}
-                    onChange={(e) => setSettings((prev) => ({ ...prev, qbt_slow_max_strikes: Number(e.target.value) }))}
+                    onChange={(e) => setSettings((prev) => ({ ...prev, qbt_slow_max_strikes: parseNumberInput(e.target.value) }))}
                   />
                 </FormField>
                 <div className="flex items-end">
@@ -1047,7 +1087,7 @@ function SettingsPage({
                 min={1}
                 max={65535}
                 value={qbtSettings.port}
-                onChange={(e) => setQbtSettings((prev) => ({ ...prev, port: Number(e.target.value) }))}
+                onChange={(e) => setQbtSettings((prev) => ({ ...prev, port: parseNumberInput(e.target.value) }))}
               />
             </FormField>
             <FormField label="Username">
@@ -1077,7 +1117,7 @@ function SettingsPage({
                 value={qbtSettings.max_download_retries ?? 1}
                 onChange={(e) => setQbtSettings((prev) => ({
                   ...prev,
-                  max_download_retries: Number(e.target.value),
+                  max_download_retries: parseNumberInput(e.target.value),
                 }))}
               />
             </FormField>
@@ -1122,7 +1162,7 @@ function SettingsPage({
                 min={1}
                 max={65535}
                 value={sabSettings.port}
-                onChange={(e) => setSabSettings((prev) => ({ ...prev, port: Number(e.target.value) }))}
+                onChange={(e) => setSabSettings((prev) => ({ ...prev, port: parseNumberInput(e.target.value) }))}
               />
             </FormField>
             <FormField label="API Key" span2>
@@ -1144,7 +1184,7 @@ function SettingsPage({
                 value={sabSettings.max_download_retries ?? 10}
                 onChange={(e) => setSabSettings((prev) => ({
                   ...prev,
-                  max_download_retries: Number(e.target.value),
+                  max_download_retries: parseNumberInput(e.target.value),
                 }))}
               />
             </FormField>
@@ -1188,7 +1228,7 @@ function SettingsPage({
               min={1}
               max={65535}
               value={plexSettings.port}
-              onChange={(e) => setPlexSettings((prev) => ({ ...prev, port: Number(e.target.value) }))}
+              onChange={(e) => setPlexSettings((prev) => ({ ...prev, port: parseNumberInput(e.target.value) }))}
             />
           </FormField>
           <FormField label="Plex Token" hint="Found in Plex account settings under Authorized Devices." span2>

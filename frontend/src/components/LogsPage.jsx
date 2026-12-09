@@ -52,6 +52,7 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
 
   async function handleClearLogs() {
     if (clearingLogs) return;
+    if (!window.confirm('Clear all logged events? This cannot be undone.')) return;
     setClearingLogs(true);
     try {
       const result = await clearLogs();
@@ -106,7 +107,7 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
         </div>
 
         <div className="overflow-hidden rounded-lg border border-slate-800/80 bg-slate-950/55 shadow-inner shadow-black/30">
-          <div className="grid grid-cols-[9rem_5.5rem_minmax(8rem,12rem)_minmax(0,1fr)] items-center border-b border-slate-800/80 bg-slate-950/80 px-3 py-2 font-mono text-[11px] uppercase text-slate-500 max-lg:hidden">
+          <div className="grid grid-cols-[9rem_5.5rem_minmax(8rem,12rem)_minmax(0,1fr)] items-center border-b border-slate-800/80 bg-slate-950/80 px-3 py-2 font-mono text-[11px] uppercase text-slate-400 max-lg:hidden">
             <span>Time</span>
             <span>Level</span>
             <span>Event</span>
@@ -114,10 +115,10 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
           </div>
 
           {logs.length === 0 && (
-            <p className="px-4 py-5 text-sm text-slate-500">No logged events yet.</p>
+            <p className="px-4 py-5 text-sm text-slate-400">No logged events yet.</p>
           )}
           {logs.length > 0 && filteredLogs.length === 0 && (
-            <p className="px-4 py-5 text-sm text-slate-500">No events match the current filters.</p>
+            <p className="px-4 py-5 text-sm text-slate-400">No events match the current filters.</p>
           )}
 
           {pagedLogs.length > 0 && (
@@ -132,7 +133,7 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
                     className={`border-l-2 border-b border-slate-900/90 px-3 py-2.5 last:border-b-0 ${logSeverityRowClass(log.severity)}`}
                   >
                     <div className="grid gap-2 lg:grid-cols-[9rem_5.5rem_minmax(8rem,12rem)_minmax(0,1fr)] lg:items-start">
-                      <time className="font-mono text-[12px] leading-5 text-slate-500">
+                      <time className="font-mono text-[12px] leading-5 text-slate-400">
                         {formatLogCreatedAt(log.created_at)}
                       </time>
                       <span className={`font-mono text-[12px] font-semibold uppercase leading-5 ${logSeverityTextClass(log.severity)}`}>
@@ -144,10 +145,10 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
                       <div className="min-w-0">
                         <p className="break-words text-sm leading-5 text-slate-100">{log.message}</p>
                         {detailEntries.length > 0 && (
-                          <dl className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] leading-5 text-slate-500">
+                          <dl className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] leading-5 text-slate-400">
                             {detailEntries.map(([key, value]) => (
                               <div key={key} className="min-w-0 max-w-full">
-                                <dt className="inline text-slate-600">{key}=</dt>
+                                <dt className="inline text-slate-400">{key}=</dt>
                                 <dd className="inline break-all text-slate-400" title={formatLogDetailValue(value)}>
                                   {formatLogDetailValue(value)}
                                 </dd>
@@ -164,7 +165,7 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
           )}
         </div>
 
-        <p className="mt-3 text-xs text-slate-500">
+        <p className="mt-3 text-xs text-slate-400">
           Showing {pagedLogs.length} of {filteredLogs.length} matching events ({logs.length} total)
         </p>
 

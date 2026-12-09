@@ -127,6 +127,17 @@ def run_startup_recovery(db: Session) -> dict[str, int | list[int]]:
                 shutil.rmtree(workspace, ignore_errors=True)
                 cleaned_workspaces += 1
             continue
+        if job.status == 'paused':
+            # A user pause is intentional: keep the job paused across restarts
+            # and resume from what is actually in the workspace.
+            workspace = _workspace_path(settings, job.id)
+            partial_duration = _probe_partial_duration(workspace) if workspace.exists() else None
+            job.cancel_requested = False
+            job.eta_seconds = None
+            job.fps = None
+            _apply_partial_resume_if_available(job, workspace, partial_duration)
+            _pin_resume_encoder(job)
+            continue
         recovered_jobs += 1
         interrupted_job_ids.append(job.id)
         job.status = 'interrupted'

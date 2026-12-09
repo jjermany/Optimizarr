@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { clearLogs, startJob } from './api';
+import { clearLogs, formatErrorDetail, startJob } from './api';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -47,5 +47,31 @@ describe('api request error handling', () => {
       status: 503,
       message: 'backend unavailable',
     });
+  });
+});
+
+describe('formatErrorDetail', () => {
+  it('formats FastAPI validation arrays', () => {
+    expect(formatErrorDetail([
+      { loc: ['body', 'port'], msg: 'Input should be valid' },
+      { loc: ['body', 'name'], msg: 'Field required' },
+    ])).toBe('port: Input should be valid; name: Field required');
+  });
+
+  it('uses message on object details and trims strings', () => {
+    expect(formatErrorDetail({ message: 'Nope' })).toBe('Nope');
+    expect(formatErrorDetail('  hi ')).toBe('hi');
+    expect(formatErrorDetail({})).toBeUndefined();
+  });
+
+  it('surfaces 422 arrays and keeps CSRF/Content-Type when caller supplies headers', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ detail: [{ loc: ['body', 'port'], msg: 'bad' }] }), {
+        status: 422,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await expect(clearLogs()).rejects.toMatchObject({ status: 422, message: 'port: bad' });
+    expect(fetchMock.mock.calls[0][1].headers['Content-Type']).toBe('application/json');
   });
 });

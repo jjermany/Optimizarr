@@ -200,7 +200,8 @@ def _apply_output_conflict_policy(job: Job, snapshot: dict) -> bool:
         return True
 
     if policy == 'overwrite':
-        output_path.unlink(missing_ok=True)
+        # Don't delete the existing output up front: if the encode fails it
+        # would be lost. The commit step replaces it atomically.
         return True
 
     if policy == 'rename':

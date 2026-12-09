@@ -79,7 +79,7 @@ export function FormField({ label, hint, error, children, span2 = false }) {
   return (
     <label className={`flex flex-col gap-1.5 ${span2 ? 'md:col-span-2' : ''}`}>
       <span className="text-sm font-medium text-slate-200">{label}</span>
-      {hint && <p className="break-words text-xs text-slate-500">{hint}</p>}
+      {hint && <p className="break-words text-xs text-slate-400">{hint}</p>}
       {children}
       {error && <p className="text-xs text-red-400">{error}</p>}
     </label>
@@ -357,8 +357,8 @@ export function Toggle({ checked, onChange, label, ariaLabel }) {
   return (
     <label className="flex cursor-pointer items-center gap-3">
       <div className="relative">
-        <input type="checkbox" aria-label={ariaLabel || label} className="sr-only" checked={checked} onChange={onChange} />
-        <div className={`h-6 w-11 rounded-full border transition-colors duration-200 ${checked ? 'border-cyan-400/70 bg-cyan-500/40' : 'border-slate-600 bg-slate-700/80'}`} />
+        <input type="checkbox" aria-label={ariaLabel || label} className="peer sr-only" checked={checked} onChange={onChange} />
+        <div className={`h-6 w-11 rounded-full border transition-colors duration-200 peer-focus-visible:ring-2 peer-focus-visible:ring-cyan-400 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-slate-900 ${checked ? 'border-cyan-400/70 bg-cyan-500/40' : 'border-slate-600 bg-slate-700/80'}`} />
         <div className={`absolute top-1 left-1 h-4 w-4 rounded-full bg-white shadow transition-transform duration-200 ${checked ? 'translate-x-5' : 'translate-x-0'}`} />
       </div>
       {label && <span className="text-sm text-slate-200">{label}</span>}
@@ -389,6 +389,7 @@ export function StatusDot({ status }) {
 
 export function DirBrowserModal({ open, initialPath, onSelect, onClose }) {
   const titleId = useId();
+  const requestIdRef = useRef(0);
   const dialogRef = useRef(null);
   const closeRef = useRef(onClose);
   const [current, setCurrent] = useState(null);
@@ -436,15 +437,18 @@ export function DirBrowserModal({ open, initialPath, onSelect, onClose }) {
   }, [open]);
 
   async function navigate(path) {
+    const requestId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
     try {
       const data = await fetchDirs(path ?? undefined);
+      if (requestId !== requestIdRef.current) return;
       setCurrent(data);
     } catch (err) {
+      if (requestId !== requestIdRef.current) return;
       setError(err.message);
     } finally {
-      setLoading(false);
+      if (requestId === requestIdRef.current) setLoading(false);
     }
   }
 
@@ -452,9 +456,16 @@ export function DirBrowserModal({ open, initialPath, onSelect, onClose }) {
     if (!open) return;
     // Try the saved path first; if it's outside MEDIA_ROOT or doesn't exist, fall back to root
     if (initialPath) {
+      const requestId = ++requestIdRef.current;
       fetchDirs(initialPath)
-        .then((data) => { setCurrent(data); setError(null); })
-        .catch(() => navigate(null));
+        .then((data) => {
+          if (requestId !== requestIdRef.current) return;
+          setCurrent(data);
+          setError(null);
+        })
+        .catch(() => {
+          if (requestId === requestIdRef.current) navigate(null);
+        });
     } else {
       navigate(null);
     }
@@ -512,7 +523,7 @@ export function DirBrowserModal({ open, initialPath, onSelect, onClose }) {
         {/* Footer */}
         <div className="flex items-center justify-end gap-2 border-t border-slate-800 px-4 py-3">
           <Btn variant="secondary" size="sm" onClick={onClose}>Cancel</Btn>
-          <Btn variant="primary" size="sm" disabled={!current} onClick={() => { onSelect(current.path); onClose(); }}>
+          <Btn variant="primary" size="sm" disabled={!current || Boolean(error) || loading} onClick={() => { onSelect(current.path); onClose(); }}>
             Select This Folder
           </Btn>
         </div>

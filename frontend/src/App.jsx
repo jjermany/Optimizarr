@@ -95,6 +95,7 @@ import {
   loadJobsUiPrefs,
   loadLibrariesUiPrefs,
   validateLibraryDraft,
+  parseNumberInput,
   getAvailableDownloadFallbackCodecs,
   validateLibraryForm,
   libraryDetailsHaveChanges,
@@ -332,6 +333,10 @@ export default function App() {
   );
   const unsavedLibraryChangesRef = useRef(false);
   const unsavedSettingsRef = useRef(false);
+  const settingsBaselinesRef = useRef({});
+  const activePageRef = useRef(activePage);
+  activePageRef.current = activePage;
+  const discardSelectedLibraryChangesRef = useRef(() => {});
   const selectedLibraryIdRef = useRef(null);
 
   useEffect(() => {
@@ -373,8 +378,13 @@ export default function App() {
         setLoginForm((prev) => ({ ...prev, username: statusPayload.username }));
       }
       return statusPayload;
-    } catch {
-      setAuthStatus({ loading: false, setup_required: false, authenticated: false, username: null, two_factor_enabled: false });
+    } catch (error) {
+      if (error?.status === 401) {
+        setAuthStatus({ loading: false, setup_required: false, authenticated: false, username: null, two_factor_enabled: false });
+      } else {
+        setAuthStatus((prev) => ({ ...prev, loading: false }));
+        pushToast("Can't reach server. Check your connection and try again.", 'error');
+      }
       return null;
     }
   }
@@ -703,7 +713,11 @@ export default function App() {
   async function persistQueueSort(nextSort) {
     try {
       const updated = await updateSettings({ queue_sort: nextSort });
-      setSettings(updated);
+      setSettings((prev) => (prev ? { ...prev, queue_sort: updated.queue_sort } : updated));
+      const baselines = settingsBaselinesRef.current;
+      if (baselines.general) {
+        settingsBaselinesRef.current = { ...baselines, general: { ...baselines.general, queue_sort: updated.queue_sort } };
+      }
     } catch (err) {
       pushToast(err.message || 'Failed to update queue sort order.', 'error');
     }
@@ -761,6 +775,7 @@ export default function App() {
       && !window.confirm('Discard unsaved changes to this library?')
     ) return;
     if (page !== activePage && unsavedLibraryChangesRef.current) discardSelectedLibraryChanges();
+    activePageRef.current = page;
     window.location.hash = page;
     setActivePage(page);
   }
@@ -776,6 +791,7 @@ export default function App() {
     setProfileErrors({});
     setLibraryFormErrors({});
   }
+  discardSelectedLibraryChangesRef.current = discardSelectedLibraryChanges;
 
   function selectLibrary(libraryId) {
     if (libraryId === selectedLibraryId) return;
@@ -800,6 +816,12 @@ export default function App() {
       delete toastTimersRef.current[id];
     }, durationMs);
     toastTimersRef.current[id] = timer;
+  }
+
+  function dismissToast(id) {
+    window.clearTimeout(toastTimersRef.current[id]);
+    delete toastTimersRef.current[id];
+    setToasts((prev) => prev.filter((toast) => toast.id !== id));
   }
 
   function clearPinnedOperationTimer() {
@@ -1009,7 +1031,28 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    function onHashChange() { setActivePage(pageFromHash()); }
+    function onHashChange() {
+      const nextPage = pageFromHash();
+      const currentPage = activePageRef.current;
+      if (nextPage === currentPage) return;
+      if (
+        currentPage === 'settings'
+        && unsavedSettingsRef.current
+        && !window.confirm('Leave Settings with unsaved changes? Your edits will remain available until you reload Optimizarr.')
+      ) {
+        window.history.replaceState(null, '', `#${currentPage}`);
+        return;
+      }
+      if (unsavedLibraryChangesRef.current) {
+        if (!window.confirm('Discard unsaved changes to this library?')) {
+          window.history.replaceState(null, '', `#${currentPage}`);
+          return;
+        }
+        discardSelectedLibraryChangesRef.current();
+      }
+      activePageRef.current = nextPage;
+      setActivePage(nextPage);
+    }
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
@@ -1847,11 +1890,12 @@ export default function App() {
                       value={setupForm.totpCode}
                       onChange={(event) => setSetupForm((prev) => ({ ...prev, totpCode: event.target.value }))}
                       inputMode="numeric"
+                      autoComplete="one-time-code"
                     />
                   </FormField>
                 </div>
               )}
-              {setupError && <p className="text-sm text-red-400">{setupError}</p>}
+              {setupError && <p role="alert" className="text-sm text-red-400">{setupError}</p>}
               <Btn variant="primary" size="lg" className="w-full" disabled={setupBusy} type="submit">
                 {setupBusy ? 'Creating Admin…' : 'Create Admin Account'}
               </Btn>
@@ -1913,7 +1957,7 @@ export default function App() {
                   </p>
                 </>
               )}
-              {loginError && <p className="text-sm text-red-400">{loginError}</p>}
+              {loginError && <p role="alert" className="text-sm text-red-400">{loginError}</p>}
               <Btn variant="primary" size="lg" className="w-full" disabled={loginBusy} type="submit">
                 {loginBusy ? 'Signing In…' : 'Sign In'}
               </Btn>
@@ -2033,7 +2077,7 @@ export default function App() {
             <div
               key={toast.id}
               role={toast.tone === 'error' ? 'alert' : 'status'}
-              className={`animate-slide-in-right rounded-xl border px-4 py-2.5 text-sm shadow-xl backdrop-blur-sm ${
+              className={`animate-slide-in-right pointer-events-auto flex items-start gap-3 rounded-xl border px-4 py-2.5 text-sm shadow-xl backdrop-blur-sm ${
                 toast.tone === 'error'
                   ? 'border-red-700/60 bg-red-950/90 text-red-200'
                   : toast.tone === 'warn'
@@ -2043,7 +2087,15 @@ export default function App() {
                       : 'border-cyan-700/60 bg-slate-900/95 text-cyan-200'
               }`}
             >
-              {toast.message}
+              <span className="min-w-0 flex-1 break-words">{toast.message}</span>
+              <button
+                type="button"
+                aria-label="Dismiss notification"
+                className="shrink-0 rounded px-1 leading-5 opacity-70 hover:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                onClick={() => dismissToast(toast.id)}
+              >
+                ✕
+              </button>
             </div>
           ))}
         </div>
@@ -2421,7 +2473,7 @@ export default function App() {
                         <option value="custom">Custom</option>
                       </SelectInput>
                       {targetResolutionCustom && (
-                        <TextInput type="number" min={1} value={profileDraft.target_resolution} onChange={(e) => setProfileDraft((prev) => ({ ...prev, target_resolution: Number(e.target.value) }))} className="mt-2" />
+                        <TextInput type="number" min={1} value={profileDraft.target_resolution} onChange={(e) => setProfileDraft((prev) => ({ ...prev, target_resolution: parseNumberInput(e.target.value) }))} className="mt-2" />
                       )}
                     </FormField>
 
@@ -2445,7 +2497,7 @@ export default function App() {
                         <option value="custom">Custom</option>
                       </SelectInput>
                       {minimumResolutionCustom && (
-                        <TextInput type="number" min={1} value={profileDraft.minimum_source_resolution} onChange={(e) => setProfileDraft((prev) => ({ ...prev, minimum_source_resolution: Number(e.target.value) }))} className="mt-2" />
+                        <TextInput type="number" min={1} value={profileDraft.minimum_source_resolution} onChange={(e) => setProfileDraft((prev) => ({ ...prev, minimum_source_resolution: parseNumberInput(e.target.value) }))} className="mt-2" />
                       )}
                     </FormField>
 
@@ -2525,16 +2577,16 @@ export default function App() {
                     {/* CRF */}
                     {profileDraft.bitrate_mode === 'vbr_crf' && (
                       <FormField label={`CRF (${profileDraft.crf ?? 23})`} hint="Range 18–30. Lower = better quality / larger files." error={profileErrors.crf} span2>
-                        <input type="range" min={18} max={30} value={profileDraft.crf ?? 23} onChange={(e) => setProfileDraft((prev) => ({ ...prev, crf: Number(e.target.value) }))} className="w-full" />
-                        <TextInput type="number" min={18} max={30} value={profileDraft.crf ?? 23} onChange={(e) => setProfileDraft((prev) => ({ ...prev, crf: Number(e.target.value) }))} className="mt-2" />
+                        <input type="range" min={18} max={30} value={profileDraft.crf ?? 23} onChange={(e) => setProfileDraft((prev) => ({ ...prev, crf: parseNumberInput(e.target.value) }))} className="w-full" />
+                        <TextInput type="number" min={18} max={30} value={profileDraft.crf ?? 23} onChange={(e) => setProfileDraft((prev) => ({ ...prev, crf: parseNumberInput(e.target.value) }))} className="mt-2" />
                       </FormField>
                     )}
 
                     {/* CBR bitrate */}
                     {profileDraft.bitrate_mode === 'cbr' && (
                       <FormField label={`Bitrate (${profileDraft.bitrate_mbps ?? 1} Mbps)`} error={profileErrors.bitrate_mbps} span2>
-                        <input type="range" min={1} max={40} value={profileDraft.bitrate_mbps ?? 1} onChange={(e) => setProfileDraft((prev) => ({ ...prev, bitrate_mbps: Number(e.target.value) }))} className="w-full" />
-                        <TextInput type="number" min={1} value={profileDraft.bitrate_mbps ?? ''} onChange={(e) => setProfileDraft((prev) => ({ ...prev, bitrate_mbps: Number(e.target.value) }))} className="mt-2" />
+                        <input type="range" min={1} max={40} value={profileDraft.bitrate_mbps ?? 1} onChange={(e) => setProfileDraft((prev) => ({ ...prev, bitrate_mbps: parseNumberInput(e.target.value) }))} className="w-full" />
+                        <TextInput type="number" min={1} value={profileDraft.bitrate_mbps ?? ''} onChange={(e) => setProfileDraft((prev) => ({ ...prev, bitrate_mbps: parseNumberInput(e.target.value) }))} className="mt-2" />
                       </FormField>
                     )}
 
@@ -2567,7 +2619,7 @@ export default function App() {
 
                     {/* Max workers */}
                     <FormField label={`Max Workers (${profileDraft.max_workers})`} hint="Per-library concurrent encoding worker cap." error={profileErrors.max_workers}>
-                      <input type="range" min={1} max={10} value={profileDraft.max_workers} onChange={(e) => setProfileDraft((prev) => ({ ...prev, max_workers: Number(e.target.value) }))} className="w-full" />
+                      <input type="range" min={1} max={10} value={profileDraft.max_workers} onChange={(e) => setProfileDraft((prev) => ({ ...prev, max_workers: parseNumberInput(e.target.value) }))} className="w-full" />
                     </FormField>
 
                     {/* Schedule */}
@@ -2702,12 +2754,12 @@ export default function App() {
                             <option value="hdtv">HDTV</option>
                           </SelectInput>
                         </FormField>
-                        <FormField label="Download Timeout (minutes)" hint="If no completed download is found after this many minutes, the job falls back to encoding.">
+                        <FormField label="Download Timeout (minutes)" error={profileErrors.download_timeout_minutes} hint="If no completed download is found after this many minutes, the job falls back to encoding.">
                           <TextInput
                             type="number"
                             min={1}
                             value={profileDraft.download_timeout_minutes ?? 60}
-                            onChange={(e) => setProfileDraft((prev) => ({ ...prev, download_timeout_minutes: Number(e.target.value) }))}
+                            onChange={(e) => setProfileDraft((prev) => ({ ...prev, download_timeout_minutes: parseNumberInput(e.target.value) }))}
                           />
                         </FormField>
                       </>
@@ -2790,6 +2842,7 @@ export default function App() {
             onOptimizedCleanupRun={onOptimizedCleanupRun}
             onDuplicateOptimizedCleanupRun={onDuplicateOptimizedCleanupRun}
             onDirtyChange={onSettingsDirtyChange}
+            baselinesRef={settingsBaselinesRef}
           />
         </div>
 
