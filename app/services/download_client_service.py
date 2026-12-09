@@ -321,6 +321,7 @@ def get_qbt_status(s: QBittorrentSettings, torrent_hash: str) -> dict:
             'qbt_state': None,
             'save_path': None,
             'not_found': False,
+            'status_unavailable': True,
         }
 
 

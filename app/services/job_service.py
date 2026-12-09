@@ -549,12 +549,36 @@ def _keep_path_is_cleanup_safe(
     return False
 
 
+def _all_job_input_paths(db: Session) -> set[str]:
+    """Resolved input paths of every job: these are library sources, never outputs."""
+    paths: set[str] = set()
+    for (input_path,) in db.query(Job.input_path).all():
+        value = str(input_path or '').strip()
+        if not value:
+            continue
+        try:
+            paths.add(str(Path(value).resolve()))
+        except OSError:
+            paths.add(value)
+    return paths
+
+
+def _is_job_input_path(path: Path, input_paths: set[str]) -> bool:
+    try:
+        return str(path.resolve()) in input_paths
+    except OSError:
+        return str(path) in input_paths
+
+
 def cleanup_optimized_outputs(db: Session) -> tuple[int, list[int]]:
-    terminal_jobs = db.query(Job).filter(Job.status.in_(
-        TERMINAL_STATUSES), Job.output_path.is_not(None)).all()
+    # Only completed jobs wrote their output_path. Skipped ("output exists") and
+    # failed jobs can record a pre-existing user file there.
+    completed_jobs = db.query(Job).filter(
+        Job.status == 'complete', Job.output_path.is_not(None)).all()
+    job_input_paths = _all_job_input_paths(db)
 
     artifact_groups: dict[tuple[int | None, str], list[dict]] = {}
-    for job in terminal_jobs:
+    for job in completed_jobs:
         identity_key = media_identity_key(job.input_path)
         if not identity_key:
             continue
@@ -567,6 +591,16 @@ def cleanup_optimized_outputs(db: Session) -> tuple[int, list[int]]:
         if not candidate.exists() or not candidate.is_file():
             continue
         if _same_resolved_path(candidate, Path(str(job.input_path or '').strip())):
+            continue
+        if _is_job_input_path(candidate, job_input_paths):
+            continue
+        target_resolution, output_suffix = _cleanup_profile_values(db, job.library_id)
+        if not _is_optimized_cleanup_artifact(
+            candidate,
+            kind='encode',
+            target_resolution=target_resolution,
+            output_suffix=output_suffix,
+        ):
             continue
 
         artifact_groups.setdefault((job.library_id, identity_key), []).append({
@@ -877,6 +911,7 @@ def cleanup_duplicate_optimized_outputs(
     removed_files = 0
     affected_library_ids: list[int] = []
     affected_library_ids_seen: set[int] = set()
+    job_input_paths = _all_job_input_paths(db)
 
     if progress_callback is not None:
         progress_callback(1, 'Starting duplicate optimized output cleanup')
@@ -926,6 +961,8 @@ def cleanup_duplicate_optimized_outputs(
                 continue
             if _same_resolved_path(output_path, Path(str(job.input_path or '').strip())):
                 continue
+            if _is_job_input_path(output_path, job_input_paths):
+                continue
             identity_key = media_identity_key(job.input_path)
             if not identity_key:
                 continue
@@ -951,6 +988,8 @@ def cleanup_duplicate_optimized_outputs(
             if not imported_path.exists() or not imported_path.is_file():
                 continue
             if _same_resolved_path(imported_path, Path(str(download_job.source_file_path or '').strip())):
+                continue
+            if _is_job_input_path(imported_path, job_input_paths):
                 continue
             # Use the original source path for identity, not the imported path,
             # so downloaded artifacts can be grouped with encoded ones from the

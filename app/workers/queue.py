@@ -41,6 +41,7 @@ _active_workers: dict[int, Thread] = {}
 _manager_thread: Thread | None = None
 _workers_allowed = True
 _queue_paused = False
+_queue_pause_reason: str | None = None
 _last_prune_at = 0.0
 _last_schedule_check_at = 0.0
 _last_workers_allowed: bool | None = None
@@ -265,8 +266,10 @@ def preflight_job(job: Job, settings: Settings) -> bool:
     free_bytes = _cache_free_bytes(settings)
     if free_bytes < _required_cache_free_bytes(settings):
         _pause_queue_for_low_disk_space(settings, free_bytes, job)
-        job.status = 'failed'
-        job.error_message = 'Insufficient cache space'
+        # Transient condition: put the job back in the queue; it starts again
+        # automatically once space is freed.
+        job.status = 'queued'
+        job.error_message = 'Waiting for cache space'
         return False
 
     _clear_low_disk_alert()
@@ -307,6 +310,10 @@ def _process_job(job_id: int) -> None:
         _publish_job(job, throttle_progress=False)
 
         if not preflight_job(job, settings):
+            if job.status == 'queued':
+                db.commit()
+                _publish_job(job, throttle_progress=False)
+                return
             _mark_finished(job)
             db.commit()
             _publish_job(job, throttle_progress=False)
@@ -1124,20 +1131,30 @@ def _persist_queue_paused(paused: bool) -> None:
 
 
 def pause_queue(reason: str = 'manual') -> None:
-    global _queue_paused
+    global _queue_paused, _queue_pause_reason
     if _queue_paused:
+        # A manual pause takes precedence over an automatic one.
+        if reason == 'manual' and _queue_pause_reason != 'manual':
+            _queue_pause_reason = 'manual'
+            _persist_queue_paused(True)
         return
     _queue_paused = True
+    _queue_pause_reason = reason
     if reason == 'manual':
         _persist_queue_paused(True)
     broker.publish_system_event('queue_paused', reason=reason)
 
 
 def resume_queue(reason: str = 'manual') -> None:
-    global _queue_paused
+    global _queue_paused, _queue_pause_reason
     if not _queue_paused:
         return
+    # Automatic resumes (scan, low disk) only lift the pause they created;
+    # only a manual resume lifts any pause.
+    if reason != 'manual' and _queue_pause_reason != reason:
+        return
     _queue_paused = False
+    _queue_pause_reason = None
     if reason == 'manual':
         _persist_queue_paused(False)
     broker.publish_system_event('queue_resumed', reason=reason)
@@ -1145,6 +1162,17 @@ def resume_queue(reason: str = 'manual') -> None:
 
 def is_queue_paused() -> bool:
     return _queue_paused
+
+
+def _maybe_resume_after_low_disk(settings: Settings) -> None:
+    if not _queue_paused or _queue_pause_reason != 'low_disk':
+        return
+    free_bytes = _cache_free_bytes(settings)
+    if free_bytes < _required_cache_free_bytes(settings):
+        return
+    logger.info('Cache space recovered (%.2f GB free); resuming queue', free_bytes / BYTES_PER_GB)
+    _clear_low_disk_alert()
+    resume_queue(reason='low_disk')
 
 
 def start_queued_job(job_id: int, *, manual: bool = False) -> tuple[bool, str | None]:
@@ -1283,6 +1311,10 @@ def _manager_loop() -> None:
             if now_monotonic - _last_schedule_check_at >= 60:
                 _last_schedule_check_at = now_monotonic
                 _enforce_library_schedule_policies(db, settings, datetime.now())
+                try:
+                    _maybe_resume_after_low_disk(settings)
+                except Exception:
+                    logger.exception('Low-disk auto-resume check failed')
                 try:
                     from app.services.download_monitor_service import reconcile_waiting_encode_downloads
                     repaired = reconcile_waiting_encode_downloads(db)

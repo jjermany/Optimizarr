@@ -1162,6 +1162,119 @@ def test_cancel_download_job_removes_active_qbit_torrent_when_enabled(monkeypatc
     assert removed_calls == [{'hash': 'abc123', 'delete_files': True}]
 
 
+def _seed_download_job_for_route(status, **fields):
+    from app.models.download_job import DownloadJob
+    from app.models.qbittorrent_settings import QBittorrentSettings
+
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.query(QBittorrentSettings).delete()
+        db.commit()
+        db.add(QBittorrentSettings(id=1, enabled=True, host='http://qbit', port=8080, username='u', password='p'))
+        library = Library(name='Download Library', path='/media/downloads', enabled=True)
+        db.add(library)
+        db.commit()
+        db.refresh(library)
+        db.add(LibraryProfile(library_id=library.id))
+        db.commit()
+        dj = DownloadJob(library_id=library.id, source_file_path='/media/route-job.mkv', status=status, **fields)
+        db.add(dj)
+        db.commit()
+        db.refresh(dj)
+        return dj.id
+
+
+def test_cancel_download_job_detaches_completed_seeding_torrent(monkeypatch):
+    from app.models.download_job import DownloadJob, DownloadJobStatus
+
+    monkeypatch.setattr(routes.download_client_service, 'remove_qbt_torrent', lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        routes.download_client_service,
+        'get_qbt_status',
+        lambda *_a, **_k: {'is_complete': True, 'progress_percent': 100, 'not_found': False},
+    )
+
+    with TestClient(app) as client:
+        job_id = _seed_download_job_for_route(
+            DownloadJobStatus.downloading.value, download_hash='seedhash', client_type='qbittorrent',
+        )
+        response = client.post(f'/download-jobs/{job_id}/cancel')
+
+    assert response.status_code == 200
+    with SessionLocal() as db:
+        dj = db.query(DownloadJob).filter(DownloadJob.id == job_id).one()
+        assert dj.status == DownloadJobStatus.pending.value
+        assert dj.download_hash is None
+
+
+def test_cancel_download_job_still_fails_when_incomplete_torrent_removal_fails(monkeypatch):
+    from app.models.download_job import DownloadJobStatus
+
+    monkeypatch.setattr(routes.download_client_service, 'remove_qbt_torrent', lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        routes.download_client_service,
+        'get_qbt_status',
+        lambda *_a, **_k: {'is_complete': False, 'progress_percent': 40, 'not_found': False},
+    )
+
+    with TestClient(app) as client:
+        job_id = _seed_download_job_for_route(
+            DownloadJobStatus.downloading.value, download_hash='activehash', client_type='qbittorrent',
+        )
+        response = client.post(f'/download-jobs/{job_id}/cancel')
+
+    assert response.status_code == 502
+
+
+def test_retry_download_job_cleans_up_previous_client_attempt(monkeypatch):
+    from app.models.download_job import DownloadJobStatus
+    from app.services import download_monitor_service
+
+    cleaned = []
+    monkeypatch.setattr(
+        download_monitor_service,
+        '_cleanup_download_attempt_before_reset',
+        lambda _db, dj: cleaned.append((dj.client_type, dj.download_hash)),
+    )
+
+    with TestClient(app) as client:
+        job_id = _seed_download_job_for_route(
+            DownloadJobStatus.stalled.value, download_hash='stalledhash', client_type='qbittorrent',
+        )
+        response = client.post(f'/download-jobs/{job_id}/retry')
+
+    assert response.status_code == 200
+    assert cleaned == [('qbittorrent', 'stalledhash')]
+    assert response.json()['status'] == DownloadJobStatus.pending.value
+
+
+def test_review_import_unexpected_error_returns_clean_error(monkeypatch):
+    from app.models.download_job import DownloadJobStatus
+    from app.services import download_monitor_service
+
+    def _boom(*_a, **_k):
+        raise RuntimeError('disk exploded')
+
+    monkeypatch.setattr(download_monitor_service, '_import_file', _boom)
+
+    with TestClient(app) as client:
+        job_id = _seed_download_job_for_route(
+            DownloadJobStatus.needs_review.value,
+            client_type='qbittorrent',
+            download_hash='reviewhash',
+            review_data=json.dumps({'save_path': '/downloads/x', 'candidates': []}),
+        )
+        response = client.post(
+            f'/download-jobs/{job_id}/review/import',
+            json={'selected_file_path': '/downloads/x/movie.mkv'},
+        )
+
+    assert response.status_code == 500
+    assert 'disk exploded' in response.json()['detail']
+
+
 def test_scan_uses_enabled_libraries(monkeypatch, tmp_path):
     media_root = tmp_path / 'media'
     media_root.mkdir()

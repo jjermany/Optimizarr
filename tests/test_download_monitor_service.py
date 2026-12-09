@@ -3,6 +3,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 
 import pytest
@@ -1905,6 +1906,88 @@ def test_check_download_progress_sab_failed_removes_orphaned_client_job(monkeypa
         assert retry_calls == [True]
 
 
+def _stub_process_downloading_reconcilers(monkeypatch):
+    qbt = SimpleNamespace(enabled=True)
+    sab = SimpleNamespace(enabled=False)
+    monkeypatch.setattr(download_client_service, 'get_or_create_qbt_settings', lambda _db: qbt)
+    monkeypatch.setattr(download_client_service, 'get_or_create_sab_settings', lambda _db: sab)
+    for name in (
+        '_cleanup_stale_qbt_torrents',
+        '_reconcile_duplicate_qbt_downloads',
+        '_reconcile_duplicate_sab_downloads',
+    ):
+        monkeypatch.setattr(f'app.services.download_monitor_service.{name}', lambda *_a, **_k: 0)
+
+
+def test_process_downloading_jobs_polls_stalled_jobs(monkeypatch):
+    """Startup recovery parks qBit stalledDL/error rows as 'stalled'; they
+    must still be polled so the timeout/retry/fallback path can run."""
+    from app.services import download_monitor_service as dms
+
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+        library = _seed_library_with_profile(db)
+        dj = DownloadJob(
+            library_id=library.id,
+            source_file_path='/media/Stalled.Movie.2024.mkv',
+            download_hash='a' * 40,
+            client_type='qbittorrent',
+            status=DownloadJobStatus.stalled.value,
+        )
+        db.add(dj)
+        db.commit()
+
+        _stub_process_downloading_reconcilers(monkeypatch)
+        checked = []
+        monkeypatch.setattr(dms, '_check_download_progress', lambda _db, job, *_a, **_k: checked.append(job.id))
+
+        _process_downloading_jobs(db)
+
+        assert checked == [dj.id]
+        assert DownloadJobStatus.stalled.value in dms._ACTIVE_DOWNLOAD_POLL_STATUSES
+
+
+def test_process_downloading_jobs_continues_after_one_job_raises(monkeypatch):
+    from app.services import download_monitor_service as dms
+
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+        library = _seed_library_with_profile(db)
+        jobs = []
+        for i in range(2):
+            job = DownloadJob(
+                library_id=library.id,
+                source_file_path=f'/media/Movie.{i}.2024.mkv',
+                download_hash=str(i) * 40,
+                client_type='qbittorrent',
+                status=DownloadJobStatus.downloading.value,
+            )
+            db.add(job)
+            jobs.append(job)
+        db.commit()
+        first_id, second_id = sorted(job.id for job in jobs)
+
+        _stub_process_downloading_reconcilers(monkeypatch)
+        checked = []
+
+        def _check(_db, job, *_a, **_k):
+            checked.append(job.id)
+            if job.id == first_id:
+                raise RuntimeError('boom')
+
+        monkeypatch.setattr(dms, '_check_download_progress', _check)
+
+        _process_downloading_jobs(db)
+
+        assert sorted(checked) == [first_id, second_id]
+
+
 def test_process_downloading_jobs_fetches_sab_snapshot_once_for_many_jobs(monkeypatch):
     """Checking N tracked SAB jobs must cost one queue/history fetch, not N.
 
@@ -3515,6 +3598,60 @@ def test_process_searching_jobs_uses_newest_sort_for_pending(monkeypatch):
         assert calls == [newer.id]
         assert newer.status == DownloadJobStatus.searching.value
         assert older.status == DownloadJobStatus.pending.value
+
+
+def test_process_searching_jobs_prowlarr_outage_sets_error_and_rotates(monkeypatch, tmp_path):
+    from app.services import download_monitor_service as dms
+
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+        library = _seed_library_with_profile(db)
+        older = DownloadJob(
+            library_id=library.id,
+            source_file_path=str(tmp_path / 'Older.Movie.2010.mkv'),
+            status=DownloadJobStatus.searching.value,
+            created_at=datetime(2026, 1, 1, 0, 0, tzinfo=UTC),
+        )
+        newer = DownloadJob(
+            library_id=library.id,
+            source_file_path=str(tmp_path / 'Newer.Movie.2024.mkv'),
+            status=DownloadJobStatus.searching.value,
+            created_at=datetime(2026, 1, 2, 0, 0, tzinfo=UTC),
+        )
+        db.add_all([older, newer])
+        db.commit()
+        db.refresh(older)
+        db.refresh(newer)
+
+        monkeypatch.setattr('app.services.download_monitor_service.prowlarr_service.get_or_create_prowlarr_settings', lambda _db: SimpleNamespace(enabled=True))
+        monkeypatch.setattr('app.services.download_monitor_service.download_client_service.get_or_create_qbt_settings', lambda _db: SimpleNamespace(enabled=True))
+        monkeypatch.setattr('app.services.download_monitor_service.download_client_service.get_or_create_sab_settings', lambda _db: SimpleNamespace(enabled=False))
+        monkeypatch.setattr('app.services.download_monitor_service._startup_grace_until', None)
+        monkeypatch.setattr('app.workers.queue.is_queue_paused', lambda: False)
+        monkeypatch.setattr('app.services.download_monitor_service.prowlarr_service.get_indexers', lambda _s: [])
+        monkeypatch.setattr('app.services.download_monitor_service.prowlarr_service.search', lambda *_a, **_k: None)
+
+        real_do_search = dms._do_search
+        calls = []
+
+        def _spy(_db, job, *args):
+            calls.append(job.id)
+            return real_do_search(_db, job, *args)
+
+        monkeypatch.setattr(dms, '_do_search', _spy)
+
+        _process_searching_jobs(db)
+        _process_searching_jobs(db)
+        db.refresh(older)
+        db.refresh(newer)
+
+        assert calls == [older.id, newer.id]
+        assert older.status == DownloadJobStatus.searching.value
+        assert older.error_message == 'Prowlarr unreachable; will retry'
+        assert newer.error_message == 'Prowlarr unreachable; will retry'
 
 
 def test_process_searching_jobs_uses_year_sort_for_pending(monkeypatch):
@@ -5200,6 +5337,45 @@ def test_do_search_requires_the_source_movie_edition(
         assert fallbacks == ([] if matching_release_available else [dj.id])
 
 
+@pytest.mark.parametrize(
+    ('release_title', 'expect_grab'),
+    [
+        ('The.Gorge.1080p.WEB-DL', False),
+        ('The.Gorge.2025.1080p.WEB-DL', True),
+    ],
+)
+def test_do_search_usenet_requires_source_year_or_min_confidence(monkeypatch, release_title, expect_grab):
+    from app.services import download_monitor_service, prowlarr_service
+
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        library = _seed_library_with_profile(db)
+        dj = DownloadJob(
+            library_id=library.id,
+            source_file_path='/media/The Gorge (2025)/The Gorge (2025).mkv',
+            status=DownloadJobStatus.searching.value,
+        )
+        db.add(dj)
+        db.commit()
+
+        release = {'title': release_title, 'protocol': 'usenet', 'seeders': 99, 'guid': 'gorge', 'indexerId': 1}
+        grabs = []
+        fallbacks = []
+        monkeypatch.setattr(prowlarr_service, 'search', lambda *_a, **_k: [release])
+        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args: [{'id': 1, 'name': 'Indexer'}])
+        monkeypatch.setattr(prowlarr_service, 'grab', lambda _settings, guid, *args, **kwargs: grabs.append(guid) or {'downloadId': 'NZO'})
+        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda *_args: '')
+        monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
+        monkeypatch.setattr(download_monitor_service, '_fallback_to_encode', lambda _db, job, *_args: fallbacks.append(job.id))
+
+        _do_search(db, dj, SimpleNamespace(enabled=True), SimpleNamespace(enabled=False), SimpleNamespace(enabled=True))
+
+        assert grabs == (['gorge'] if expect_grab else [])
+        assert fallbacks == ([] if expect_grab else [dj.id])
+
+
 def test_do_search_uses_tv_category_when_source_looks_like_episode(monkeypatch):
     from app.services import prowlarr_service
     from app.services.download_monitor_service import _do_search
@@ -5872,6 +6048,133 @@ def test_import_file_sab_removes_source_video_from_completed_directory(monkeypat
         assert removed_sab == [('SABNZBD_NZO_abc123', True)]
 
 
+def _seed_sab_import_job(db, tmp_path):
+    library = _seed_library_with_profile(db)
+    source = tmp_path / 'library' / 'The Gorge (2025).mkv'
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b'source')
+    completed_dir = tmp_path / 'complete' / 'usenet' / 'The.Gorge.2025.1080p.WEB-DL'
+    completed_dir.mkdir(parents=True)
+    completed_video = completed_dir / 'The.Gorge.2025.1080p.WEB-DL.mkv'
+    completed_video.write_bytes(b'downloaded-video')
+    dj = DownloadJob(
+        library_id=library.id,
+        source_file_path=str(source),
+        release_name='The.Gorge.2025.1080p.WEB-DL',
+        download_hash='SABNZBD_NZO_import',
+        client_type='sabnzbd',
+        status=DownloadJobStatus.downloading.value,
+    )
+    db.add(dj)
+    db.commit()
+    db.refresh(dj)
+    return library, source, completed_dir, completed_video, dj
+
+
+def test_import_file_overwrite_keeps_existing_dest_when_placement_fails(monkeypatch, tmp_path):
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+
+        library, source, completed_dir, _completed_video, dj = _seed_sab_import_job(db, tmp_path)
+        library.profile.output_conflict_policy = 'overwrite'
+        db.commit()
+        dest = source.with_name('The Gorge (2025)-optimized.mkv')
+        dest.write_bytes(b'old-optimized')
+        monkeypatch.setattr(
+            'app.services.download_monitor_service._download_import_destination',
+            lambda _source_path, _profile: dest,
+        )
+
+        def _failing_replace(_src, _dst):
+            raise OSError(errno.EACCES, 'Permission denied')
+
+        monkeypatch.setattr(os, 'replace', _failing_replace)
+        monkeypatch.setattr(shutil, 'copy2', lambda *_a, **_k: (_ for _ in ()).throw(OSError('copy failed')))
+        monkeypatch.setattr(download_client_service, 'remove_sab_job', lambda *_a, **_k: True)
+        monkeypatch.setattr(notification_service, 'enqueue_download_job_failed', lambda *_a, **_k: None)
+        fallbacks = []
+        monkeypatch.setattr(
+            'app.services.download_monitor_service._fallback_to_encode',
+            lambda _db, job, *_a: fallbacks.append(job.id),
+        )
+
+        _import_file(
+            db, dj, str(completed_dir), library, library.profile,
+            SimpleNamespace(enabled=False), SimpleNamespace(enabled=True),
+        )
+        db.refresh(dj)
+
+        assert dest.read_bytes() == b'old-optimized'
+        assert dj.status == DownloadJobStatus.failed.value
+        assert fallbacks == [dj.id]
+
+
+def test_import_file_overwrite_replaces_existing_dest(monkeypatch, tmp_path):
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+
+        library, source, completed_dir, _completed_video, dj = _seed_sab_import_job(db, tmp_path)
+        library.profile.output_conflict_policy = 'overwrite'
+        db.commit()
+        dest = source.with_name('The Gorge (2025)-optimized.mkv')
+        dest.write_bytes(b'old-optimized')
+        monkeypatch.setattr(
+            'app.services.download_monitor_service._download_import_destination',
+            lambda _source_path, _profile: dest,
+        )
+        monkeypatch.setattr(download_client_service, 'remove_sab_job', lambda *_a, **_k: True)
+
+        _import_file(
+            db, dj, str(completed_dir), library, library.profile,
+            SimpleNamespace(enabled=False), SimpleNamespace(enabled=True),
+        )
+        db.refresh(dj)
+
+        assert dj.status == DownloadJobStatus.complete.value
+        assert dest.read_bytes() == b'downloaded-video'
+
+
+def test_import_file_unexpected_error_does_not_leave_job_importing(monkeypatch, tmp_path):
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+
+        library, _source, completed_dir, _completed_video, dj = _seed_sab_import_job(db, tmp_path)
+
+        def _boom(_source_path, _profile):
+            raise RuntimeError('unexpected destination failure')
+
+        monkeypatch.setattr('app.services.download_monitor_service._download_import_destination', _boom)
+        monkeypatch.setattr(download_client_service, 'remove_sab_job', lambda *_a, **_k: True)
+        monkeypatch.setattr(notification_service, 'enqueue_download_job_failed', lambda *_a, **_k: None)
+        fallbacks = []
+        monkeypatch.setattr(
+            'app.services.download_monitor_service._fallback_to_encode',
+            lambda _db, job, *_a: fallbacks.append(job.id),
+        )
+
+        _import_file(
+            db, dj, str(completed_dir), library, library.profile,
+            SimpleNamespace(enabled=False), SimpleNamespace(enabled=True),
+        )
+        db.refresh(dj)
+
+        assert dj.status == DownloadJobStatus.failed.value
+        assert 'unexpected destination failure' in (dj.error_message or '')
+        assert fallbacks == [dj.id]
+
+
 def test_import_file_refuses_destination_matching_source(monkeypatch, tmp_path):
     monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
     with SessionLocal() as db:
@@ -6351,3 +6654,53 @@ def test_reconcile_waiting_encode_leaves_healthy_rows(tmp_path):
     with SessionLocal() as db:
         assert dms.reconcile_waiting_encode_downloads(db) == 0
         assert db.get(DownloadJob, dj_id).status == DownloadJobStatus.waiting_encode.value
+
+
+def test_place_downloaded_file_same_hardlink_leaves_no_temp(tmp_path):
+    from app.services.download_monitor_service import _place_downloaded_file
+    video = tmp_path / 'downloads' / 'Movie.2020.mkv'
+    video.parent.mkdir()
+    video.write_bytes(b'video')
+    dest = tmp_path / 'library' / 'Movie (2020).mkv'
+    dest.parent.mkdir()
+    os.link(video, dest)  # a previous import already linked this exact file
+
+    dj = SimpleNamespace(id=7, client_type='qbittorrent')
+    _place_downloaded_file(dj, video, dest, str(video.parent))
+
+    assert dest.read_bytes() == b'video'
+    assert [p.name for p in dest.parent.iterdir()] == ['Movie (2020).mkv']
+
+
+def test_import_file_post_placement_error_still_completes(monkeypatch, tmp_path):
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+
+        library, source, completed_dir, _completed_video, dj = _seed_sab_import_job(db, tmp_path)
+        monkeypatch.setattr(download_client_service, 'remove_sab_job', lambda *_a, **_k: True)
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError('cleanup exploded')
+
+        monkeypatch.setattr('app.services.download_monitor_service._cleanup_replaced_after_download_import', _boom)
+        fallbacks = []
+        monkeypatch.setattr(
+            'app.services.download_monitor_service._fallback_to_encode',
+            lambda *_a, **_k: fallbacks.append(True),
+        )
+
+        _import_file(
+            db, dj, str(completed_dir), library, library.profile,
+            SimpleNamespace(enabled=False), SimpleNamespace(enabled=True),
+        )
+        db.refresh(dj)
+
+        # The file is already in the library: don't strand the row in 'importing'
+        # and don't trigger an encode fallback.
+        assert dj.status == DownloadJobStatus.complete.value
+        assert dj.imported_file_path
+        assert fallbacks == []

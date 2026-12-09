@@ -917,3 +917,111 @@ def test_refresh_queued_job_snapshots_updates_queued_only():
         db.delete(profile)
         db.delete(library)
         db.commit()
+
+
+def test_cleanup_optimized_outputs_ignores_skipped_and_failed_job_outputs(tmp_path):
+    """Skipped ('output exists') / failed jobs point at files Optimizarr never wrote."""
+    with SessionLocal() as db:
+        db.query(Job).delete()
+        db.query(Library).delete()
+        db.commit()
+
+        library = Library(name='Movies', path=str(tmp_path), enabled=True)
+        db.add(library)
+        db.commit()
+        db.refresh(library)
+
+        source_file = tmp_path / 'Movie Title (2024) 2160p HDR.mkv'
+        optimized_file = tmp_path / 'Movie Title (2024)-1080p-v2.mkv'
+        user_copy = tmp_path / 'Movie Title (2024)-1080p.mkv'
+        source_file.write_text('radarr-original')
+        optimized_file.write_text('optimized output larger')
+        user_copy.write_text('user')
+        db.add_all([
+            Job(input_path=str(source_file), output_path=str(optimized_file), status='complete',
+                library_id=library.id, completed_at=datetime.now(UTC)),
+            Job(input_path=str(source_file), output_path=str(user_copy), status='skipped',
+                library_id=library.id, completed_at=datetime.now(UTC)),
+            Job(input_path=str(source_file), output_path=str(user_copy), status='failed',
+                library_id=library.id, completed_at=datetime.now(UTC)),
+        ])
+        db.commit()
+
+        removed_files, affected_job_ids = cleanup_optimized_outputs(db)
+
+        assert removed_files == 0
+        assert affected_job_ids == []
+        assert user_copy.exists()
+        assert optimized_file.exists()
+
+
+def test_cleanup_optimized_outputs_never_deletes_any_jobs_input_path(tmp_path):
+    with SessionLocal() as db:
+        db.query(Job).delete()
+        db.query(Library).delete()
+        db.commit()
+
+        library = Library(name='Movies', path=str(tmp_path), enabled=True)
+        db.add(library)
+        db.commit()
+        db.refresh(library)
+
+        source_file = tmp_path / 'Movie Title (2024) 2160p HDR.mkv'
+        smaller_output = tmp_path / 'Movie Title (2024)-1080p-v2.mkv'
+        larger_output = tmp_path / 'Movie Title (2024)-1080p.mkv'
+        source_file.write_text('radarr-original')
+        smaller_output.write_text('small')
+        larger_output.write_text('larger optimized')
+        db.add_all([
+            Job(input_path=str(source_file), output_path=str(smaller_output), status='complete',
+                library_id=library.id, completed_at=datetime.now(UTC) - timedelta(days=1)),
+            Job(input_path=str(source_file), output_path=str(larger_output), status='complete',
+                library_id=library.id, completed_at=datetime.now(UTC)),
+            # Another job treats the smaller file as a library source.
+            Job(input_path=str(smaller_output), status='queued', library_id=library.id),
+        ])
+        db.commit()
+
+        removed_files, _ = cleanup_optimized_outputs(db)
+
+        assert removed_files == 0
+        assert smaller_output.exists()
+        assert larger_output.exists()
+
+
+def test_cleanup_duplicate_optimized_outputs_never_deletes_any_jobs_input_path(tmp_path):
+    library_path = tmp_path / 'movies'
+    library_path.mkdir()
+    source_file = library_path / 'Movie Title (2024) 2160p HDR.mkv'
+    smaller_output = library_path / 'Movie Title (2024)-1080p-v2.mkv'
+    larger_output = library_path / 'Movie Title (2024)-1080p.mkv'
+    source_file.write_text('radarr-original')
+    smaller_output.write_text('small')
+    larger_output.write_text('larger optimized')
+
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(Job).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+
+        library = Library(name='Movies', path=str(library_path), enabled=True)
+        db.add(library)
+        db.commit()
+        db.refresh(library)
+        db.add(LibraryProfile(library_id=library.id, target_resolution=1080))
+        db.add_all([
+            Job(input_path=str(source_file), output_path=str(smaller_output), status='complete',
+                library_id=library.id, completed_at=datetime.now(UTC) - timedelta(days=1)),
+            Job(input_path=str(source_file), output_path=str(larger_output), status='complete',
+                library_id=library.id, completed_at=datetime.now(UTC)),
+            Job(input_path=str(smaller_output), status='queued', library_id=library.id),
+        ])
+        db.commit()
+
+        deleted_files, _ = cleanup_duplicate_optimized_outputs(db)
+
+    assert deleted_files == 0
+    assert smaller_output.exists()
+    assert larger_output.exists()

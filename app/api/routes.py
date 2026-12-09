@@ -2692,6 +2692,12 @@ def import_reviewed_download(
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception('Manual review import failed for download job %s', job_id)
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f'Import failed: {exc}') from exc
     return DownloadJobResponse.from_orm(dj)
 
 
@@ -2807,7 +2813,20 @@ def cancel_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Ses
     if dj.download_hash and dj.client_type == 'qbittorrent':
         qbt = download_client_service.get_or_create_qbt_settings(db)
         if qbt.enabled and not download_client_service.remove_qbt_torrent(qbt, dj.download_hash, delete_files=True):
-            raise HTTPException(status_code=502, detail='Failed to remove torrent from qBittorrent')
+            # remove_qbt_torrent deliberately refuses completed/seeding torrents;
+            # detach from those (qBit keeps seeding) instead of failing the reset.
+            qbt_status = download_client_service.get_qbt_status(qbt, dj.download_hash)
+            completed = (
+                not qbt_status.get('status_unavailable')
+                and (qbt_status.get('is_complete') or int(qbt_status.get('progress_percent') or 0) >= 100)
+            )
+            if not completed:
+                raise HTTPException(status_code=502, detail='Failed to remove torrent from qBittorrent')
+            logger.info(
+                'Download job %s: qBittorrent torrent %s is complete/seeding; detaching instead of removing',
+                dj.id,
+                dj.download_hash,
+            )
     elif dj.download_hash and dj.client_type == 'sabnzbd':
         sab = download_client_service.get_or_create_sab_settings(db)
         if sab.enabled and not download_client_service.remove_sab_job(sab, dj.download_hash, delete_files=True):
@@ -2893,6 +2912,10 @@ def retry_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Sess
     if dj.status not in retryable:
         raise HTTPException(status_code=409, detail='Only failed, timed_out, or stalled download jobs can be retried')
     from datetime import datetime as _dt
+    from app.services import download_monitor_service as _dms
+    # Remove the abandoned client item before forgetting its hash, otherwise it
+    # is orphaned in qBit/SAB (completed qBit seeds are left untouched).
+    _dms._cleanup_download_attempt_before_reset(db, dj)
     dj.status = DownloadJobStatus.pending.value
     dj.error_message = None
     dj.search_query = None

@@ -378,8 +378,9 @@ def test_preflight_job_sets_output_from_snapshot_and_checks_cache(monkeypatch, t
 
     assert passed is False
     assert job.output_path.endswith('-opt.mp4')
-    assert job.status == 'failed'
-    assert job.error_message == 'Insufficient cache space'
+    # Low disk is transient: keep the job queued instead of failing it.
+    assert job.status == 'queued'
+    assert 'cache space' in job.error_message
 
 
 def test_preflight_job_applies_output_conflict_policy_rename(monkeypatch, tmp_path):
@@ -1412,7 +1413,7 @@ def test_preflight_job_low_disk_pauses_queue_and_alerts(monkeypatch, tmp_path):
     passed = queue.preflight_job(job, settings)
 
     assert passed is False
-    assert job.status == 'failed'
+    assert job.status == 'queued'
     assert queue.is_queue_paused() is True
     assert alerts and alerts[0]['min_free_gb'] == 25
     assert notifications == ['queue_paused_low_disk']
@@ -1469,7 +1470,7 @@ def test_preflight_job_low_space_uses_workspace_root_path(monkeypatch, tmp_path)
     passed = queue.preflight_job(job, settings)
 
     assert passed is False
-    assert job.status == 'failed'
+    assert job.status == 'queued'
     assert str(workspace_root) in checked_paths
 
 
@@ -1789,3 +1790,51 @@ def test_process_job_cancels_job_aborted_during_preflight(monkeypatch):
     with SessionLocal() as db:
         assert db.get(Job, job_id).status == 'cancelled'
     assert terminal == ['cancelled']
+
+
+def test_low_disk_pause_auto_resumes_when_space_returns(monkeypatch):
+    settings = queue.Settings(min_free_gb=25)
+    monkeypatch.setattr(queue, 'enqueue_low_disk_space_alert', lambda **_: None)
+    monkeypatch.setattr(queue.broker, 'publish_notification', lambda *_: None)
+    queue.resume_queue()
+    queue._clear_low_disk_alert()
+    queue._pause_queue_for_low_disk_space(settings, 1)
+    assert queue.is_queue_paused() is True
+
+    monkeypatch.setattr(queue, '_cache_free_bytes', lambda _: 10 * queue.BYTES_PER_GB)
+    queue._maybe_resume_after_low_disk(settings)
+    assert queue.is_queue_paused() is True  # still below 25 GB
+
+    monkeypatch.setattr(queue, '_cache_free_bytes', lambda _: 100 * queue.BYTES_PER_GB)
+    queue._maybe_resume_after_low_disk(settings)
+    assert queue.is_queue_paused() is False
+
+
+def test_low_disk_auto_resume_never_overrides_manual_pause(monkeypatch):
+    settings = queue.Settings(min_free_gb=25)
+    monkeypatch.setattr(queue, '_persist_queue_paused', lambda _paused: None)
+    monkeypatch.setattr(queue, '_cache_free_bytes', lambda _: 100 * queue.BYTES_PER_GB)
+    queue.resume_queue()
+    queue.pause_queue(reason='manual')
+    queue._maybe_resume_after_low_disk(settings)
+    assert queue.is_queue_paused() is True
+    queue.resume_queue()
+
+
+def test_automatic_resume_does_not_lift_a_manual_pause(monkeypatch):
+    monkeypatch.setattr(queue, '_persist_queue_paused', lambda _paused: None)
+    queue.resume_queue()
+    queue.pause_queue(reason='manual')
+    # A library scan pauses/resumes around its work; it must not undo the user's pause.
+    queue.pause_queue(reason='manual_scan')
+    queue.resume_queue(reason='manual_scan')
+    assert queue.is_queue_paused() is True
+    queue.resume_queue()
+    assert queue.is_queue_paused() is False
+
+
+def test_scan_pause_is_lifted_by_scan_resume():
+    queue.resume_queue()
+    queue.pause_queue(reason='manual_scan')
+    queue.resume_queue(reason='manual_scan')
+    assert queue.is_queue_paused() is False

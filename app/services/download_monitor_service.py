@@ -67,6 +67,20 @@ _tagged_job_ids: set[int] = set()
 _categorized_sab_job_ids: set[int] = set()
 _DEFAULT_DOWNLOAD_MAX_RETRIES = 5
 _QBT_MIN_AUTOMATIC_CONFIDENCE = 75
+
+# Download-job statuses polled against the download client each monitor tick.
+# 'stalled' is included so rows parked by startup recovery (qBit stalledDL /
+# error / missingFiles) still reach the timeout/retry/fallback path.
+_ACTIVE_DOWNLOAD_POLL_STATUSES = (
+    DownloadJobStatus.checking.value,
+    DownloadJobStatus.queued.value,
+    DownloadJobStatus.paused.value,
+    DownloadJobStatus.downloading.value,
+    DownloadJobStatus.repairing.value,
+    DownloadJobStatus.unpacking.value,
+    DownloadJobStatus.moving.value,
+    DownloadJobStatus.stalled.value,
+)
 _CLIENT_TRACKING_GRACE_SECONDS = 10
 _QBT_STRIKE_CHECK_INTERVAL_SECONDS = 60
 _QBT_METADATA_MAX_STRIKES = 3
@@ -221,15 +235,7 @@ def _monitor_loop() -> None:
         try:
             has_downloading = (
                 db.query(DownloadJob)
-                .filter(DownloadJob.status.in_([
-                    DownloadJobStatus.checking.value,
-                    DownloadJobStatus.queued.value,
-                    DownloadJobStatus.paused.value,
-                    DownloadJobStatus.downloading.value,
-                    DownloadJobStatus.repairing.value,
-                    DownloadJobStatus.unpacking.value,
-                    DownloadJobStatus.moving.value,
-                ]))
+                .filter(DownloadJob.status.in_(_ACTIVE_DOWNLOAD_POLL_STATUSES))
                 .count()
             ) > 0
             has_searching = (
@@ -2542,6 +2548,21 @@ def _release_matches_source_title(release_title: str, source_path: str) -> bool:
     return match.start() <= 12
 
 
+def _release_lacks_source_movie_year(release_title: str, source_path: str) -> bool:
+    """True when a movie source has a year but the release title carries none.
+
+    TV episodes are excluded: their season/episode match is the identity
+    check and episode releases routinely omit the series year.
+    """
+    source_season, source_episode = _extract_season_episode(source_path)
+    if source_season is not None and source_episode is not None:
+        return False
+    _source_title, source_year = _extract_source_title_and_year(source_path)
+    if source_year is None:
+        return False
+    return not re.search(r'\b(?:19|20)\d{2}\b', release_title)
+
+
 def _is_hdr_release(title_lower: str) -> bool:
     """Return True if the release title indicates HDR content."""
     # 'hdr' catches hdr, hdr10, hdr10+; 'dolby vision' catches full name
@@ -3373,6 +3394,15 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
             break
 
     if successful_passes == 0:
+        # Prowlarr unreachable on every pass: keep 'searching' so it retries,
+        # surface the reason in the UI, and requeue behind other searching
+        # jobs (same created_at convention as the retry routes) so one job
+        # can't monopolize the search slot.
+        dj.error_message = 'Prowlarr unreachable; will retry'
+        dj.created_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(dj)
+        _publish_download_job(dj)
         return
 
     best = _select_best_release(
@@ -3397,6 +3427,21 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
             'Download job %s: best qBit candidate confidence=%s is below automatic threshold=%s; '
             'skipping torrent grab and falling back to encode',
             dj.id,
+            best_confidence,
+            _QBT_MIN_AUTOMATIC_CONFIDENCE,
+        )
+        _fallback_to_encode(db, dj, library, profile)
+        return
+    if (
+        best_protocol == 'usenet'
+        and best_confidence < _QBT_MIN_AUTOMATIC_CONFIDENCE
+        and _release_lacks_source_movie_year(str(best.get('title') or ''), dj.source_file_path)
+    ):
+        logger.warning(
+            'Download job %s: best SAB candidate %r has no year while the source movie does '
+            '(confidence=%s < %s); skipping usenet grab and falling back to encode',
+            dj.id,
+            best.get('title'),
             best_confidence,
             _QBT_MIN_AUTOMATIC_CONFIDENCE,
         )
@@ -3631,15 +3676,7 @@ def _process_downloading_jobs(db: Session) -> None:
 
     jobs = (
         db.query(DownloadJob)
-        .filter(DownloadJob.status.in_([
-            DownloadJobStatus.checking.value,
-            DownloadJobStatus.queued.value,
-            DownloadJobStatus.paused.value,
-            DownloadJobStatus.downloading.value,
-            DownloadJobStatus.repairing.value,
-            DownloadJobStatus.unpacking.value,
-            DownloadJobStatus.moving.value,
-        ]))
+        .filter(DownloadJob.status.in_(_ACTIVE_DOWNLOAD_POLL_STATUSES))
         .all()
     )
 
@@ -3654,7 +3691,13 @@ def _process_downloading_jobs(db: Session) -> None:
             sab_snapshot = (queue_data, history_data)
 
     for dj in jobs:
-        _check_download_progress(db, dj, qbt, sab, sab_snapshot=sab_snapshot)
+        # Isolate each job: one failing row must not starve the rest every tick.
+        job_id = dj.id
+        try:
+            _check_download_progress(db, dj, qbt, sab, sab_snapshot=sab_snapshot)
+        except Exception:
+            logger.exception('Download job %s: progress check failed; continuing with remaining jobs', job_id)
+            db.rollback()
 
 
 def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snapshot: tuple[dict, dict] | None = None) -> None:
@@ -4307,6 +4350,85 @@ def _hold_download_for_review(db: Session, dj: DownloadJob, review: dict) -> Non
         notification_service.enqueue_download_needs_review(dj, review)
 
 
+def _import_temp_path(dj: DownloadJob, dest: Path) -> Path:
+    return dest.parent / f'.optimizarr-import-{dj.id}-{int(time.time() * 1000)}{dest.suffix}'
+
+
+def _place_downloaded_file(dj: DownloadJob, video_file: Path, dest: Path, save_path: str) -> None:
+    """Place the downloaded file at dest, atomically replacing any existing file.
+
+    Strategy differs by download client:
+      qBittorrent — hard-link so both the library and the seed directory
+                    reference the same inode; the original is never removed,
+                    allowing qBit to keep seeding.  Falls back to a copy
+                    (without deleting the source) if the library and the seed
+                    dir are on different filesystems.
+      SABnzbd     — move (rename on same fs, copy+delete across filesystems);
+                    SABnzbd manages its own files so removing the original
+                    is correct here.
+    New content is always staged at a temp path in dest's directory (or
+    renamed directly) and then os.replace()d over dest, so an existing dest
+    is never removed before its replacement is in place.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    def _copy_then_replace() -> None:
+        temp_dest = _import_temp_path(dj, dest)
+        try:
+            shutil.copy2(video_file, temp_dest)
+            os.replace(temp_dest, dest)
+        except BaseException:
+            temp_dest.unlink(missing_ok=True)
+            raise
+
+    if dj.client_type == 'qbittorrent':
+        try:
+            already_linked = dest.exists() and os.path.samefile(video_file, dest)
+        except OSError:
+            already_linked = False
+        if already_linked:
+            # A previous import already hard-linked this exact file. POSIX
+            # rename() onto the same inode is a no-op that would leave the temp
+            # link behind in the library.
+            logger.info('Download job %s: %r is already linked at %r', dj.id, str(video_file), str(dest))
+            return
+        temp_dest = _import_temp_path(dj, dest)
+        try:
+            os.link(video_file, temp_dest)
+        except OSError:
+            # Cross-device or unsupported fs — copy without deleting source
+            _copy_then_replace()
+            logger.info('Download job %s: copied %r → %r (cross-device, original kept for seeding)',
+                        dj.id, str(video_file), str(dest))
+            return
+        try:
+            os.replace(temp_dest, dest)
+        except BaseException:
+            temp_dest.unlink(missing_ok=True)
+            raise
+        logger.info('Download job %s: hard linked %r → %r', dj.id, str(video_file), str(dest))
+        return
+
+    if _is_same_filesystem(video_file, dest.parent):
+        try:
+            os.replace(video_file, dest)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            _copy_then_replace()
+            video_file.unlink(missing_ok=True)
+            logger.info(
+                'Download job %s: copied %r → %r after cross-device rename failure',
+                dj.id,
+                str(video_file),
+                str(dest),
+            )
+    else:
+        _copy_then_replace()
+        video_file.unlink(missing_ok=True)
+    _cleanup_sab_import_source(save_path, video_file)
+
+
 def _import_file(
     db: Session,
     dj: DownloadJob,
@@ -4402,100 +4524,64 @@ def _import_file(
     db.commit()
     _publish_download_job(dj)
 
-    dj.downloaded_file_path = str(video_file)
-    db.commit()
+    outcome = 'placed'
+    dest: Path | None = None
+    try:
+        dj.downloaded_file_path = str(video_file)
+        db.commit()
 
-    # Build destination path mirroring encoding output naming
-    dest = _download_import_destination(dj.source_file_path, profile)
+        # Build destination path mirroring encoding output naming
+        dest = _download_import_destination(dj.source_file_path, profile)
 
-    # Apply output conflict policy
-    policy = str(profile.output_conflict_policy.value if hasattr(profile.output_conflict_policy, 'value') else profile.output_conflict_policy).lower()
-    if _same_resolved_path(dest, Path(dj.source_file_path)):
+        # Apply output conflict policy
+        policy = str(profile.output_conflict_policy.value if hasattr(profile.output_conflict_policy, 'value') else profile.output_conflict_policy).lower()
+        if _same_resolved_path(dest, Path(dj.source_file_path)):
+            outcome = 'unsafe'
+        elif dest.exists() and policy not in ('overwrite', 'rename'):
+            outcome = 'skip'
+        else:
+            if dest.exists() and policy == 'rename':
+                source = Path(dj.source_file_path)
+                container = str(_profile_value(getattr(profile, 'container', None), 'mkv') or 'mkv').lower().strip('.')
+                version = 2
+                while dest.exists():
+                    dest = source.with_name(f'{source.stem}{profile.output_suffix}-v{version}.{container}')
+                    version += 1
+            # policy=overwrite: the new file is os.replace()d over dest, so the
+            # existing output survives intact if placement fails part-way.
+            _place_downloaded_file(dj, video_file, dest, save_path)
+    except Exception as exc:
+        # Any failure after entering 'importing' must leave that state:
+        # 'importing' is not polled, so the row would otherwise be stuck.
+        logger.error('Download job %s: failed to import %r → %r: %s', dj.id, video_file, dest, exc)
+        db.rollback()
+        _cleanup_download_client(dj, qbt, sab, save_path=save_path, delete_files=True)
+        _mark_failed(db, dj, f'File import failed: {exc}')
+        _stop_download_queue(f'Import error for job {dj.id}: {exc}')
+        _fallback_to_encode(db, dj, library, profile)
+        return
+
+    if outcome == 'unsafe':
         logger.error('Download job %s: refusing import because destination matches source path: %r', dj.id, str(dest))
         _cleanup_download_client(dj, qbt, sab, save_path=save_path, delete_files=False)
         _mark_failed(db, dj, 'Import destination matches source path')
         _stop_download_queue(f'Unsafe import destination for job {dj.id}')
         return
-    if dest.exists():
-        if policy == 'overwrite':
-            dest.unlink(missing_ok=True)
-        elif policy == 'rename':
-            source = Path(dj.source_file_path)
-            container = str(_profile_value(getattr(profile, 'container', None), 'mkv') or 'mkv').lower().strip('.')
-            version = 2
-            while dest.exists():
-                dest = source.with_name(f'{source.stem}{profile.output_suffix}-v{version}.{container}')
-                version += 1
-        else:  # skip
-            logger.info('Download job %s: output already exists and policy=skip; marking complete without import', dj.id)
-            dj.status = DownloadJobStatus.complete.value
-            dj.imported_file_path = str(dest)
-            dj.eta_seconds = None
-            dj.download_speed_bps = None
-            dj.completed_at = datetime.now(timezone.utc)
-            _, affected_download_job_ids = _cleanup_replaced_after_download_import(db, dj)
-            db.commit()
-            db.refresh(dj)
-            _publish_download_job(dj)
-            for affected_download_job in db.query(DownloadJob).filter(DownloadJob.id.in_(affected_download_job_ids)).all():
-                _publish_download_job(affected_download_job)
-            notification_service.enqueue_download_job_complete(dj)
-            _cleanup_download_client(dj, qbt, sab, save_path=save_path, delete_files=True)
-            return
-
-    # Place the downloaded file into the library.
-    # Strategy differs by download client:
-    #   qBittorrent — hard-link so both the library and the seed directory
-    #                 reference the same inode; the original is never removed,
-    #                 allowing qBit to keep seeding.  Falls back to a copy
-    #                 (without deleting the source) if the library and the seed
-    #                 dir are on different filesystems.
-    #   SABnzbd     — move (rename on same fs, copy+delete across filesystems);
-    #                 SABnzbd manages its own files so removing the original
-    #                 is correct here.
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    is_qbt = dj.client_type == 'qbittorrent'
-    try:
-        if is_qbt:
-            try:
-                os.link(video_file, dest)
-                logger.info('Download job %s: hard linked %r → %r', dj.id, str(video_file), str(dest))
-            except OSError:
-                # Cross-device or unsupported fs — copy without deleting source
-                temp_dest = dest.parent / f'.optimizarr-import-{dj.id}-{int(time.time() * 1000)}{dest.suffix}'
-                shutil.copy2(video_file, temp_dest)
-                os.replace(temp_dest, dest)
-                logger.info('Download job %s: copied %r → %r (cross-device, original kept for seeding)',
-                            dj.id, str(video_file), str(dest))
-        else:
-            if _is_same_filesystem(video_file, dest.parent):
-                try:
-                    os.replace(video_file, dest)
-                except OSError as exc:
-                    if exc.errno != errno.EXDEV:
-                        raise
-                    temp_dest = dest.parent / f'.optimizarr-import-{dj.id}-{int(time.time() * 1000)}{dest.suffix}'
-                    shutil.copy2(video_file, temp_dest)
-                    os.replace(temp_dest, dest)
-                    video_file.unlink(missing_ok=True)
-                    logger.info(
-                        'Download job %s: copied %r → %r after cross-device rename failure',
-                        dj.id,
-                        str(video_file),
-                        str(dest),
-                    )
-            else:
-                temp_dest = dest.parent / f'.optimizarr-import-{dj.id}-{int(time.time() * 1000)}{dest.suffix}'
-                shutil.copy2(video_file, temp_dest)
-                os.replace(temp_dest, dest)
-                video_file.unlink(missing_ok=True)
-            _cleanup_sab_import_source(save_path, video_file)
-    except OSError as exc:
-        logger.error('Download job %s: failed to import %r → %r: %s', dj.id, video_file, dest, exc)
+    if outcome == 'skip':
+        logger.info('Download job %s: output already exists and policy=skip; marking complete without import', dj.id)
+        dj.status = DownloadJobStatus.complete.value
+        dj.imported_file_path = str(dest)
+        dj.eta_seconds = None
+        dj.download_speed_bps = None
+        dj.completed_at = datetime.now(timezone.utc)
+        _, affected_download_job_ids = _cleanup_replaced_after_download_import(db, dj)
+        db.commit()
+        db.refresh(dj)
+        _publish_download_job(dj)
+        for affected_download_job in db.query(DownloadJob).filter(DownloadJob.id.in_(affected_download_job_ids)).all():
+            _publish_download_job(affected_download_job)
+        notification_service.enqueue_download_job_complete(dj)
         _cleanup_download_client(dj, qbt, sab, save_path=save_path, delete_files=True)
-        _mark_failed(db, dj, f'File import failed: {exc}')
-        _stop_download_queue(f'Import error for job {dj.id}: {exc}')
-        _fallback_to_encode(db, dj, library, profile)
         return
 
     logger.info('Download job %s: imported %r → %r', dj.id, str(video_file), str(dest))
@@ -4522,14 +4608,33 @@ def _import_file(
     dj.eta_seconds = None
     dj.download_speed_bps = None
     dj.completed_at = datetime.now(timezone.utc)
-    _, affected_download_job_ids = _cleanup_replaced_after_download_import(db, dj)
-    db.commit()
-    db.refresh(dj)
-    _publish_download_job(dj)
-    for affected_download_job in db.query(DownloadJob).filter(DownloadJob.id.in_(affected_download_job_ids)).all():
-        _publish_download_job(affected_download_job)
-    notification_service.enqueue_download_job_complete(dj)
-    _link_completed_downloads_to_waiting_jobs(db)
+    try:
+        _, affected_download_job_ids = _cleanup_replaced_after_download_import(db, dj)
+        db.commit()
+        db.refresh(dj)
+        _publish_download_job(dj)
+        for affected_download_job in db.query(DownloadJob).filter(DownloadJob.id.in_(affected_download_job_ids)).all():
+            _publish_download_job(affected_download_job)
+        notification_service.enqueue_download_job_complete(dj)
+        _link_completed_downloads_to_waiting_jobs(db)
+    except Exception:
+        # The file is already placed in the library. Record the import as
+        # complete rather than stranding the row in 'importing' (which is not
+        # polled); never fall back to encode here.
+        logger.exception('Download job %s: post-import bookkeeping failed; recording import as complete', dj.id)
+        imported_path = str(dest)
+        encode_job_id = dj.encode_job_id
+        db.rollback()
+        db.refresh(dj)
+        dj.status = DownloadJobStatus.complete.value
+        dj.imported_file_path = imported_path
+        dj.encode_job_id = encode_job_id
+        dj.eta_seconds = None
+        dj.download_speed_bps = None
+        dj.completed_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(dj)
+        _publish_download_job(dj)
 
     # Clean up the download client entry after a successful import
     _cleanup_download_client(dj, qbt, sab, save_path=save_path, delete_files=True)

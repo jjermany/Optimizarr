@@ -700,6 +700,16 @@ def _discovery_signature(profile: LibraryProfile) -> str:
     return json.dumps(payload, sort_keys=True, separators=(',', ':'))
 
 
+# Temporary name used by optimization_service._commit_output_file while copying
+# a finished encode across filesystems into the library folder.
+# Temp files Optimizarr writes into library folders (encode commits, imports).
+_COMMIT_TEMP_PREFIX = '.optimizarr-'
+
+
+def _is_commit_temp_file(path: Path) -> bool:
+    return path.name.startswith(_COMMIT_TEMP_PREFIX)
+
+
 def _iter_media_file_states(library_path: Path):
     if not library_path.exists():
         return
@@ -718,6 +728,8 @@ def _iter_media_file_states(library_path: Path):
                             continue
                         path = Path(entry.path)
                         if path.suffix.lower() not in MEDIA_SUFFIXES:
+                            continue
+                        if _is_commit_temp_file(path):
                             continue
                         stat = entry.stat(follow_symlinks=False)
                     except OSError:
@@ -820,7 +832,10 @@ def _prepare_probe_candidate(
     library: Library,
     profile: LibraryProfile,
 ) -> DiscoveryProbeCandidate | None:
-    if media_file.stem.endswith(profile.output_suffix):
+    if _is_commit_temp_file(media_file):
+        return None
+    output_suffix = str(getattr(profile, 'output_suffix', '') or '')
+    if output_suffix and media_file.stem.endswith(output_suffix):
         return None
 
     container = str(profile.container.value if hasattr(profile.container, 'value') else profile.container).lower().strip('.')
@@ -842,7 +857,8 @@ def _prepare_probe_candidate(
             for sibling in media_file.parent.iterdir():
                 if (sibling != media_file
                         and sibling.stem.startswith(title_prefix)
-                        and sibling.stem.endswith(profile.output_suffix)
+                        and output_suffix
+                        and sibling.stem.endswith(output_suffix)
                         and sibling.suffix.lower() == f'.{container}'
                         and movie_path_edition(str(sibling)) == edition):
                     return None

@@ -199,6 +199,19 @@ def test_get_sab_status_failure_reports_status_unavailable(monkeypatch):
     assert status['is_waiting'] is False
 
 
+def test_get_qbt_status_failure_reports_status_unavailable(monkeypatch):
+    def failing_session(_settings):
+        raise RuntimeError('connection refused')
+
+    monkeypatch.setattr(download_client_service, '_qbt_session', failing_session)
+
+    status = download_client_service.get_qbt_status(SimpleNamespace(), 'abc123')
+
+    assert status['status_unavailable'] is True
+    assert status['not_found'] is False
+    assert status['progress_percent'] == 0
+
+
 def test_get_sab_status_head_slot_without_real_speed_is_waiting(monkeypatch):
     # A slot can occupy array position 0 and carry partial percentage (e.g.
     # from a brief article/par2 pre-check) without actually being the item

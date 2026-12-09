@@ -2,7 +2,19 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import MagicMock
 
+import subprocess
+
+import pytest
+
 from app.services import optimization_service
+
+_REAL_ENCODED_OUTPUT_DURATION_OK = optimization_service._encoded_output_duration_ok
+
+
+@pytest.fixture(autouse=True)
+def _skip_output_duration_probe(monkeypatch):
+    """Most tests fake ffmpeg and never write a real output to probe."""
+    monkeypatch.setattr(optimization_service, '_encoded_output_duration_ok', lambda *_a, **_k: (True, None))
 
 
 class DummySettings:
@@ -351,7 +363,7 @@ def test_build_encoder_command_software_hevc_vbr_crf(monkeypatch):
 
     command = optimization_service.build_encoder_command('/media/in.mkv', '/media/out.mp4', profile)
 
-    assert command[:3] == ['ffmpeg', '-i', '/media/in.mkv']
+    assert command[:5] == ['ffmpeg', '-nostdin', '-y', '-i', '/media/in.mkv']
     assert 'scale=' not in ' '.join(command)
     assert '-c:v' in command and 'libx265' in command
     assert '-preset' in command and 'slow' in command
@@ -1595,3 +1607,217 @@ def test_watchdog_does_not_kill_advancing_process(monkeypatch):
         t.join(timeout=2)
 
     process.terminate.assert_not_called()
+
+
+def _sw_encode_mocks(monkeypatch, duration=100.0):
+    monkeypatch.setattr(optimization_service, '_probe_height', lambda _: 2160)
+    monkeypatch.setattr(optimization_service, '_probe_width', lambda _: 3840)
+    monkeypatch.setattr(optimization_service, '_probe_duration_seconds', lambda _: duration)
+    monkeypatch.setattr(optimization_service, '_encoder_available', lambda _: False)
+    monkeypatch.setattr(optimization_service, 'is_hdr_video', lambda _: False)
+    monkeypatch.setattr(optimization_service, '_probe_audio_streams', lambda _: [])
+    monkeypatch.setattr(optimization_service, '_probe_subtitle_codecs', lambda _: [])
+
+
+def test_overwrite_policy_keeps_existing_target_when_encode_fails(monkeypatch, tmp_path):
+    input_path = tmp_path / 'movie.mkv'
+    input_path.write_text('source')
+    existing = tmp_path / 'movie-1080p.mkv'
+    existing.write_text('previous output')
+
+    class OverwriteSettings:
+        bitrate_mbps = 8
+        workspace_root = str(tmp_path / 'ws')
+        profile_snapshot_json = (
+            '{"output_suffix":"-1080p","container":"mkv","output_conflict_policy":"overwrite",'
+            '"target_resolution":1080,"codec":"h264"}'
+        )
+
+    _sw_encode_mocks(monkeypatch)
+    monkeypatch.setattr(optimization_service, '_run_ffmpeg', lambda *_a, **_k: (1, 10.0, None, False, ['boom']))
+
+    metrics = optimization_service.optimize_video(str(input_path), OverwriteSettings(), job_id=901)
+
+    assert metrics.status == 'failed'
+    assert existing.read_text() == 'previous output'
+
+
+def test_encode_commands_disable_stdin_and_force_overwrite(monkeypatch):
+    _sw_encode_mocks(monkeypatch)
+    profile = {'codec': 'h264', 'container': 'mkv', 'target_resolution': 1080}
+    selection = optimization_service.EncoderSelection(codec='h264', encoder='libx264', use_qsv=False)
+
+    fresh = optimization_service._build_command_with_selection('/media/in.mkv', '/ws/out.mkv', profile, selection)
+    resume = optimization_service._build_resume_command('/media/in.mkv', 42.0, '/ws/resume.mkv', profile, selection)
+
+    for command in (fresh, resume):
+        assert command[0] == 'ffmpeg'
+        assert '-nostdin' in command
+        assert '-y' in command
+        assert command.index('-y') < command.index('-i')
+
+
+def test_vaapi_buffer_retry_on_fresh_run_concats_workspace_partial(monkeypatch, tmp_path):
+    input_path = tmp_path / 'movie.mkv'
+    input_path.write_text('source')
+    settings = DummySettings()
+    settings.workspace_root = str(tmp_path / 'ws')
+    _sw_encode_mocks(monkeypatch)
+    monkeypatch.setattr(optimization_service, '_VAAPI_BUFFER_RETRY_WAITS', (0,))
+    monkeypatch.setattr(optimization_service, '_probe_partial_duration', lambda _ws: 40.0)
+
+    calls = []
+
+    def fake_run_ffmpeg(job_id, command, *args, **kwargs):
+        calls.append(command)
+        Path(command[-1]).write_text('encoded')
+        if len(calls) == 1:
+            return 1, 40.0, 20.0, False, ['Failed to map output buffers']
+        return 0, 60.0, 20.0, False, []
+
+    concat_calls = []
+
+    def fake_concat(workspace, partial, resume, combined, job_id):
+        concat_calls.append((partial, resume))
+        return True
+
+    monkeypatch.setattr(optimization_service, '_run_ffmpeg', fake_run_ffmpeg)
+    monkeypatch.setattr(optimization_service, '_concat_partial_and_resume', fake_concat)
+    monkeypatch.setattr(optimization_service, '_commit_output_file', lambda *a, **kw: True)
+
+    metrics = optimization_service.optimize_video(str(input_path), settings, job_id=902)
+
+    assert metrics.status == 'complete'
+    assert len(concat_calls) == 1
+    partial, resume = concat_calls[0]
+    assert partial is not None and partial.name.startswith('output.partial.')
+    assert resume is not None and resume.name.startswith('output.resume.')
+    assert metrics.processed_seconds == pytest.approx(100.0)
+
+
+def test_resume_success_without_vaapi_retry_still_concats(monkeypatch, tmp_path):
+    input_path = tmp_path / 'movie.mkv'
+    input_path.write_text('source')
+    settings = DummySettings()
+    settings.workspace_root = str(tmp_path / 'ws')
+    workspace = tmp_path / 'ws' / 'job-903'
+    _sw_encode_mocks(monkeypatch)
+    monkeypatch.setattr(optimization_service, '_job_workspace_path', lambda _s, _j: workspace)
+    workspace.mkdir(parents=True)
+    existing_partial = workspace / 'output.partial.mkv'
+    existing_partial.write_text('first half')
+
+    monkeypatch.setattr(optimization_service, '_run_ffmpeg', lambda *_a, **_k: (0, 60.0, 20.0, False, []))
+    concat_calls = []
+    monkeypatch.setattr(
+        optimization_service,
+        '_concat_partial_and_resume',
+        lambda ws, partial, resume, combined, job_id: concat_calls.append((partial, resume)) or True,
+    )
+    monkeypatch.setattr(optimization_service, '_commit_output_file', lambda *a, **kw: True)
+
+    metrics = optimization_service.optimize_video(
+        str(input_path), settings, job_id=903, resume_position_seconds=40.0,
+    )
+
+    assert metrics.status == 'complete'
+    assert concat_calls == [(existing_partial, workspace / 'output.resume.mkv')]
+
+
+def _raise_timeout(*args, **kwargs):
+    assert kwargs.get('timeout'), 'helper subprocess calls must pass a timeout'
+    raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs['timeout'])
+
+
+def test_ffprobe_helpers_time_out_instead_of_hanging(monkeypatch, tmp_path):
+    monkeypatch.setattr(optimization_service.subprocess, 'run', _raise_timeout)
+
+    assert optimization_service._run_ffprobe_value('/media/in.mkv', 'stream=height') is None
+    assert optimization_service._probe_media_duration('/media/in.mkv') is None
+    assert optimization_service._probe_audio_streams('/media/in.mkv') == []
+    assert optimization_service._probe_subtitle_codecs('/media/in.mkv') is None
+    assert optimization_service._run_ffprobe_stream_json('/media/in.mkv') is None
+    assert optimization_service._concat_partial_and_resume(
+        tmp_path, tmp_path / 'a.mkv', tmp_path / 'b.mkv', tmp_path / 'c.mkv', 1,
+    ) is False
+    optimization_service.refresh_encoder_cache()
+
+
+class _HangingPopen:
+    def __init__(self):
+        self.stdout = iter(['out_time_ms=1000000\n', 'progress=continue\n'])
+        self.returncode = None
+        self.terminated = False
+
+    def wait(self, timeout=None):
+        self.returncode = -15 if self.terminated else 0
+        return self.returncode
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.terminated = True
+
+
+def test_run_ffmpeg_cleans_up_when_progress_callback_raises(monkeypatch):
+    process = _HangingPopen()
+    monkeypatch.setattr(optimization_service.subprocess, 'Popen', lambda *a, **k: process)
+
+    def bad_callback(_update):
+        raise RuntimeError('db went away')
+
+    with pytest.raises(RuntimeError):
+        optimization_service._run_ffmpeg(904, ['ffmpeg'], 100.0, bad_callback, None)
+
+    assert process.terminated is True
+    assert 904 not in optimization_service._ACTIVE_FFMPEG_PROCESSES
+    assert 904 not in optimization_service._ACTIVE_FFMPEG_POSITIONS
+
+
+def test_optimize_video_rejects_output_with_truncated_duration(monkeypatch, tmp_path):
+    input_path = tmp_path / 'movie.mkv'
+    input_path.write_text('source')
+    settings = DummySettings()
+    settings.workspace_root = str(tmp_path / 'ws')
+    _sw_encode_mocks(monkeypatch, duration=100.0)
+    monkeypatch.setattr(optimization_service, '_encoded_output_duration_ok', _REAL_ENCODED_OUTPUT_DURATION_OK)
+    monkeypatch.setattr(optimization_service, '_probe_media_duration', lambda _p: 50.0)
+    monkeypatch.setattr(optimization_service, '_run_ffmpeg', lambda *_a, **_k: (0, 100.0, 20.0, False, []))
+    committed = []
+    monkeypatch.setattr(optimization_service, '_commit_output_file', lambda *a, **kw: committed.append(a) or True)
+
+    metrics = optimization_service.optimize_video(str(input_path), settings, job_id=905)
+
+    assert metrics.status == 'failed'
+    assert metrics.skipped_reason == 'output_duration_mismatch'
+    assert committed == []
+
+
+def test_encoded_output_duration_check(monkeypatch, tmp_path):
+    output = tmp_path / 'out.mkv'
+    monkeypatch.setattr(optimization_service, '_probe_media_duration', lambda _p: 99.5)
+    assert _REAL_ENCODED_OUTPUT_DURATION_OK(output, 100.0) == (True, None)
+    assert _REAL_ENCODED_OUTPUT_DURATION_OK(output, None) == (True, None)
+    ok, _ = _REAL_ENCODED_OUTPUT_DURATION_OK(output, 200.0)
+    assert ok is False
+    monkeypatch.setattr(optimization_service, '_probe_media_duration', lambda _p: None)
+    ok, _ = _REAL_ENCODED_OUTPUT_DURATION_OK(output, 100.0)
+    assert ok is False
+
+
+def test_commit_output_file_same_filesystem_replace_failure_returns_false(monkeypatch, tmp_path):
+    partial = tmp_path / 'output.partial.mkv'
+    partial.write_text('data')
+    final = tmp_path / 'movie-1080p.mkv'
+    monkeypatch.setattr(optimization_service, '_is_same_filesystem', lambda *_a, **_k: True)
+
+    def fail_replace(*_a, **_k):
+        raise PermissionError('denied')
+
+    monkeypatch.setattr(optimization_service.os, 'replace', fail_replace)
+
+    assert optimization_service._commit_output_file(partial, final, 6) is False

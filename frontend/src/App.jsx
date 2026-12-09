@@ -64,6 +64,7 @@ import { isWithinWindow } from './scheduleWindow';
 import {
   WS_PATH,
   FALLBACK_AFTER_MS,
+  SOCKET_STALE_AFTER_MS,
   REALTIME_BATCH_MS,
   FALLBACK_POLL_MS,
   ACTIVE_QUEUE_POLL_MS,
@@ -1161,6 +1162,7 @@ export default function App() {
   useEffect(() => {
     if (authStatus.loading || authStatus.setup_required || !authStatus.authenticated) return undefined;
     intentionallyClosedRef.current = false;
+    let lastSocketMessageAt = Date.now();
 
     function clearTimers() {
       if (reconnectTimerRef.current) { clearTimeout(reconnectTimerRef.current); reconnectTimerRef.current = undefined; }
@@ -1177,6 +1179,7 @@ export default function App() {
 
     function scheduleReconnect(connectFn) {
       if (intentionallyClosedRef.current) return;
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       reconnectAttemptsRef.current += 1;
       const delay = Math.min(RECONNECT_BASE_DELAY_MS * (2 ** (reconnectAttemptsRef.current - 1)), RECONNECT_MAX_DELAY_MS);
       setConnectionStatus('reconnecting');
@@ -1189,6 +1192,7 @@ export default function App() {
         wsRef.current = websocket;
 
         websocket.onopen = () => {
+          lastSocketMessageAt = Date.now();
           reconnectAttemptsRef.current = 0;
           setConnectionStatus('online');
           setFallbackPollingEnabled(false);
@@ -1198,6 +1202,7 @@ export default function App() {
         };
 
         websocket.onmessage = (event) => {
+          lastSocketMessageAt = Date.now();
           let payload;
           try {
             payload = JSON.parse(event.data);
@@ -1321,8 +1326,23 @@ export default function App() {
 
     connectWebSocket();
 
+    // The server sends a keepalive every ~15s. A half-open socket never fires
+    // onclose, so treat prolonged silence as a dead connection and reconnect
+    // instead of showing stale data as "online".
+    const staleSocketWatchdog = setInterval(() => {
+      const socket = wsRef.current;
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - lastSocketMessageAt <= SOCKET_STALE_AFTER_MS) return;
+      // Detach first: a half-open socket may never deliver onclose.
+      wsRef.current = undefined;
+      try { socket.close(); } catch { /* already closing */ }
+      scheduleFallbackPolling();
+      scheduleReconnect(connectWebSocket);
+    }, 10000);
+
     return () => {
       intentionallyClosedRef.current = true;
+      clearInterval(staleSocketWatchdog);
       clearTimers();
       if (queueSnapshotTimerRef.current) {
         window.clearTimeout(queueSnapshotTimerRef.current);

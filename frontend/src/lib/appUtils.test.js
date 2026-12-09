@@ -17,3 +17,15 @@ describe('numeric input helpers', () => {
     expect(findInvalidNumberField({ port: 80 }, fields)).toBeNull();
   });
 });
+
+import { formatJobError } from './appUtils';
+
+describe('formatJobError', () => {
+  it('maps known reason codes to readable text', () => {
+    expect(formatJobError('output_duration_mismatch')).toMatch(/protect the original/);
+  });
+  it('passes free-form messages through', () => {
+    expect(formatJobError('Input missing')).toBe('Input missing');
+    expect(formatJobError(null)).toBe('');
+  });
+});

@@ -70,6 +70,10 @@ ENCODER_OPTIONS_BY_CODEC = {
     'av1': ['av1_vaapi', 'av1_qsv', 'libsvtav1'],
 }
 _ACTIVE_FFMPEG_LOCK = Lock()
+# Helper subprocess timeouts: a stalled network mount must not hang discovery,
+# preflight or commit forever.
+_FFPROBE_TIMEOUT_SECS = 60
+_FFMPEG_CONCAT_TIMEOUT_SECS = 3600
 _ACTIVE_FFMPEG_PROCESSES: dict[int, subprocess.Popen] = {}
 _ACTIVE_FFMPEG_POSITIONS: dict[int, float] = {}
 # When QSV fails at runtime (MFX session error), try the VAAPI equivalent before
@@ -230,7 +234,10 @@ def _commit_output_file(partial_output_path: Path, final_output_path: Path, job_
     final_output_path.parent.mkdir(parents=True, exist_ok=True)
 
     if _is_same_filesystem(partial_output_path, final_output_path.parent):
-        os.replace(partial_output_path, final_output_path)
+        try:
+            os.replace(partial_output_path, final_output_path)
+        except OSError:
+            return False
         return True
 
     temp_target_name = f'.optimizarr-commit-{job_id or "job"}-{int(time.time() * 1000)}{final_output_path.suffix}'
@@ -283,13 +290,37 @@ def _encoded_output_passes_size_floor(
     return True, None
 
 
+def _encoded_output_duration_ok(output_path: Path, source_duration: float | None) -> tuple[bool, str | None]:
+    """Reject outputs whose duration does not match the source (truncated encodes).
+
+    FFmpeg can exit 0 after writing a short file (e.g. input read errors on a
+    flaky mount). Skipped only when the source duration is unknown.
+    """
+    if not source_duration or source_duration <= 0:
+        return True, None
+    output_duration = _probe_media_duration(output_path)
+    if output_duration is None:
+        return False, 'could not read encoded output duration'
+    tolerance = max(1.0, float(source_duration) * 0.02)
+    if abs(output_duration - float(source_duration)) > tolerance:
+        return (
+            False,
+            f'encoded output duration {output_duration:.1f}s does not match '
+            f'source duration {float(source_duration):.1f}s',
+        )
+    return True, None
+
+
 def refresh_encoder_cache() -> None:
     for name in _SUPPORTED_ENCODERS:
         _ENCODER_CACHE.setdefault(name, False)
 
     try:
-        result = subprocess.run(['ffmpeg', '-hide_banner', '-encoders'], capture_output=True, text=True, check=False)
-    except OSError:
+        result = subprocess.run(
+            ['ffmpeg', '-hide_banner', '-encoders'],
+            capture_output=True, text=True, check=False, timeout=_FFPROBE_TIMEOUT_SECS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
         logger.error('ffmpeg not found or not executable — encoder cache could not be populated')
         return
 
@@ -395,8 +426,8 @@ def _probe_audio_streams(input_path: str) -> list[dict[str, Any]]:
         input_path,
     ]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
-    except OSError:
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=_FFPROBE_TIMEOUT_SECS)
+    except (OSError, subprocess.TimeoutExpired):
         return []
     if result.returncode != 0:
         return []
@@ -460,8 +491,8 @@ def _probe_subtitle_codecs(input_path: str) -> list[str] | None:
         input_path,
     ]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
-    except OSError:
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=_FFPROBE_TIMEOUT_SECS)
+    except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:
         return None
@@ -723,6 +754,9 @@ def _build_command_with_selection(
     command.extend(_video_rate_args(selection.encoder, bitrate_mode, bitrate_mbps, crf, target_height))
     command.extend(_audio_args(audio_mode))
     command.extend(['-progress', 'pipe:1', '-nostats', output_path])
+    # Never prompt: fallbacks can re-run into an existing workspace file, and
+    # FFmpeg would otherwise wait on stdin or refuse ("Not overwriting").
+    command[1:1] = ['-nostdin', '-y']
     return command
 
 
@@ -839,57 +873,73 @@ def _run_ffmpeg(
     output_lines: list[str] = []
 
     assert process.stdout is not None
-    for raw_line in process.stdout:
-        if should_cancel and should_cancel():
-            was_cancelled = True
-            process.terminate()
-            break
+    finished_reading = False
+    try:
+        for raw_line in process.stdout:
+            if should_cancel and should_cancel():
+                was_cancelled = True
+                process.terminate()
+                break
 
-        line = raw_line.strip()
-        if not line:
-            continue
-        output_lines.append(line)
+            line = raw_line.strip()
+            if not line:
+                continue
+            output_lines.append(line)
 
-        if line.startswith('fps='):
-            try:
-                current_fps = float(line.split('=', maxsplit=1)[1].strip())
-            except ValueError:
-                current_fps = current_fps
+            if line.startswith('fps='):
+                try:
+                    current_fps = float(line.split('=', maxsplit=1)[1].strip())
+                except ValueError:
+                    current_fps = current_fps
+            else:
+                fps_match = FPS_REGEX.search(line)
+                if fps_match:
+                    current_fps = float(fps_match.group('fps'))
+
+            if line.startswith('out_time_ms='):
+                try:
+                    out_time_ms = int(line.split('=', maxsplit=1)[1].strip())
+                    processed_seconds = out_time_ms / 1_000_000
+                    if job_id is not None:
+                        with _ACTIVE_FFMPEG_LOCK:
+                            _ACTIVE_FFMPEG_POSITIONS[job_id] = processed_seconds + max(0.0, active_position_offset)
+                except ValueError:
+                    processed_seconds = processed_seconds
+
+            if progress_callback:
+                progress_percent = 0
+                eta_seconds: int | None = None
+                if duration and duration > 0:
+                    progress_percent = max(0, min(99, int((processed_seconds / duration) * 100)))
+                    remaining = max(0.0, duration - processed_seconds)
+                    elapsed = max(0.1, time.monotonic() - started_at)
+                    processing_rate = processed_seconds / elapsed
+                    eta_seconds = int(remaining / processing_rate) if processing_rate > 0 else int(remaining)
+
+                progress_callback({'progress_percent': progress_percent, 'fps': current_fps, 'eta_seconds': eta_seconds})
+        finished_reading = True
+    finally:
+        if _watchdog_stop is not None:
+            _watchdog_stop.set()
+        if finished_reading:
+            process.wait()
         else:
-            fps_match = FPS_REGEX.search(line)
-            if fps_match:
-                current_fps = float(fps_match.group('fps'))
-
-        if line.startswith('out_time_ms='):
+            # A callback raised mid-encode: never leave FFmpeg running orphaned.
             try:
-                out_time_ms = int(line.split('=', maxsplit=1)[1].strip())
-                processed_seconds = out_time_ms / 1_000_000
-                if job_id is not None:
-                    with _ACTIVE_FFMPEG_LOCK:
-                        _ACTIVE_FFMPEG_POSITIONS[job_id] = processed_seconds + max(0.0, active_position_offset)
-            except ValueError:
-                processed_seconds = processed_seconds
-
-        if progress_callback:
-            progress_percent = 0
-            eta_seconds: int | None = None
-            if duration and duration > 0:
-                progress_percent = max(0, min(99, int((processed_seconds / duration) * 100)))
-                remaining = max(0.0, duration - processed_seconds)
-                elapsed = max(0.1, time.monotonic() - started_at)
-                processing_rate = processed_seconds / elapsed
-                eta_seconds = int(remaining / processing_rate) if processing_rate > 0 else int(remaining)
-
-            progress_callback({'progress_percent': progress_percent, 'fps': current_fps, 'eta_seconds': eta_seconds})
-
-    if _watchdog_stop is not None:
-        _watchdog_stop.set()
-
-    process.wait()
-    if job_id is not None:
-        with _ACTIVE_FFMPEG_LOCK:
-            _ACTIVE_FFMPEG_PROCESSES.pop(job_id, None)
-            _ACTIVE_FFMPEG_POSITIONS.pop(job_id, None)
+                process.terminate()
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                    process.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            except OSError:
+                pass
+        if job_id is not None:
+            with _ACTIVE_FFMPEG_LOCK:
+                _ACTIVE_FFMPEG_PROCESSES.pop(job_id, None)
+                _ACTIVE_FFMPEG_POSITIONS.pop(job_id, None)
 
     rc = process.returncode
     if rc != 0 and not was_cancelled:
@@ -920,8 +970,8 @@ def _run_ffprobe_value(input_path: str, entry: str) -> str | None:
         input_path,
     ]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
-    except OSError:
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=_FFPROBE_TIMEOUT_SECS)
+    except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:
         return None
@@ -1053,8 +1103,8 @@ def _probe_media_duration(path: str | Path) -> float | None:
         str(path),
     ]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
-    except OSError:
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=_FFPROBE_TIMEOUT_SECS)
+    except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:
         return None
@@ -1124,8 +1174,8 @@ def _run_ffprobe_stream_json(input_path: str) -> dict[str, Any] | None:
         input_path,
     ]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
-    except OSError:
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=_FFPROBE_TIMEOUT_SECS)
+    except (OSError, subprocess.TimeoutExpired):
         return None
 
     if result.returncode != 0:
@@ -1478,6 +1528,9 @@ def _build_resume_command(
     command.extend(_video_rate_args(selection.encoder, bitrate_mode, bitrate_mbps, crf, target_height))
     command.extend(_audio_args(audio_mode))
     command.extend(['-progress', 'pipe:1', '-nostats', output_path])
+    # Never prompt: fallbacks can re-run into an existing workspace file, and
+    # FFmpeg would otherwise wait on stdin or refuse ("Not overwriting").
+    command[1:1] = ['-nostdin', '-y']
     return command
 
 
@@ -1499,7 +1552,7 @@ def _concat_partial_and_resume(
         return False
 
     concat_cmd = [
-        'ffmpeg', '-y',
+        'ffmpeg', '-nostdin', '-y',
         '-f', 'concat',
         '-safe', '0',
         '-i', str(concat_list_path),
@@ -1509,8 +1562,10 @@ def _concat_partial_and_resume(
     job_tag = f'job {job_id}' if job_id is not None else 'adhoc'
     logger.info('[%s] Concatenating partial and resume segments', job_tag)
     try:
-        result = subprocess.run(concat_cmd, capture_output=True, text=True, check=False)
-    except OSError as exc:
+        result = subprocess.run(
+            concat_cmd, capture_output=True, text=True, check=False, timeout=_FFMPEG_CONCAT_TIMEOUT_SECS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
         logger.error('[%s] Failed to run FFmpeg concat: %s', job_tag, exc)
         return False
 
@@ -1538,10 +1593,17 @@ def _handle_vaapi_buffer_retry(
     duration: float | None,
     progress_callback: Callable[[dict[str, float | int | None]], None] | None,
     ffmpeg_command: list[str],
-) -> tuple[int, bool, list[str], bool, Path | None, float, float | None]:
-    """Handle VAAPI buffer exhaustion by waiting and retrying the encode."""
-    can_resume = False
-    resume_segment_path = None
+    can_resume: bool = False,
+    resume_segment_path: Path | None = None,
+    resume_partial_path: Path | None = None,
+    resume_offset_seconds: float = 0.0,
+) -> tuple[int, bool, list[str], bool, Path | None, float, float | None, Path | None, float]:
+    """Handle VAAPI buffer exhaustion by waiting and retrying the encode.
+
+    The incoming resume state is returned unchanged unless a retry from the
+    workspace partial succeeds; then the returned partial path and offset
+    describe the segments the caller must concatenate.
+    """
 
     for _wait_secs in _VAAPI_BUFFER_RETRY_WAITS:
         if return_code == 0 or was_cancelled:
@@ -1566,8 +1628,9 @@ def _handle_vaapi_buffer_retry(
         for _stale in workspace_path.glob('output.resume.*'):
             _stale.unlink(missing_ok=True)
         _partial_dur = _probe_partial_duration(workspace_path)
+        _partial_path = next(workspace_path.glob('output.partial.*'), None) if workspace_path.exists() else None
 
-        if _partial_dur and _partial_dur > 0:
+        if _partial_dur and _partial_dur > 0 and _partial_path is not None:
             container = _container_from_profile(profile)
             _retry_seg = workspace_path / f'output.resume.{container}'
             _retry_cmd = _build_resume_command(
@@ -1592,21 +1655,32 @@ def _handle_vaapi_buffer_retry(
                 '[%s] VAAPI buffer retry: resuming encode from %.1fs',
                 job_tag, _partial_dur,
             )
-            resume_offset_seconds = _partial_dur
             return_code, processed_seconds, current_fps, was_cancelled, output_lines = _run_ffmpeg(
                 job_id, _retry_cmd, _remaining, _retry_progress_cb, should_cancel,
-                active_position_offset=resume_offset_seconds,
+                active_position_offset=_partial_dur,
             )
             if return_code == 0:
                 can_resume = True
                 resume_segment_path = _retry_seg
+                resume_partial_path = _partial_path
+                resume_offset_seconds = _partial_dur
         else:
             logger.info('[%s] VAAPI buffer retry: no partial found, retrying from scratch', job_tag)
             return_code, processed_seconds, current_fps, was_cancelled, output_lines = _run_ffmpeg(
                 job_id, ffmpeg_command, duration, progress_callback, should_cancel,
             )
 
-    return return_code, was_cancelled, output_lines, can_resume, resume_segment_path, processed_seconds, current_fps
+    return (
+        return_code,
+        was_cancelled,
+        output_lines,
+        can_resume,
+        resume_segment_path,
+        processed_seconds,
+        current_fps,
+        resume_partial_path,
+        resume_offset_seconds,
+    )
 
 
 def _handle_qsv_to_vaapi_fallback(
@@ -1795,12 +1869,12 @@ def optimize_video(
             metrics.status = 'skipped'
             metrics.skipped_reason = 'output_matches_source'
             return metrics
-        if output_conflict_policy == 'overwrite':
-            final_output_path.unlink(missing_ok=True)
-        elif output_conflict_policy == 'rename':
+        # 'overwrite' keeps the existing file until the new encode commits:
+        # os.replace in _commit_output_file swaps it in atomically.
+        if output_conflict_policy == 'rename':
             final_output_path = _resolve_conflict_target(final_output_path)
             metrics.output_path = str(final_output_path)
-        else:
+        elif output_conflict_policy != 'overwrite':
             metrics.status = 'skipped'
             metrics.skipped_reason = 'output_exists'
             return metrics
@@ -1952,10 +2026,8 @@ def optimize_video(
         # Encode only the remaining portion into a separate segment file.
         container = _container_from_profile(profile)
         resume_segment_path = workspace_path / f'output.resume.{container}'
-        # Remove any stale resume segment left by a prior interrupted attempt.
-        # FFmpeg has no -y flag here, so an existing file causes an immediate
-        # failure (stdin EOF → "Not overwriting - exiting") that bypasses all
-        # fallback logic and permanently fails the job on the second interruption.
+        # Remove any stale resume segment left by a prior interrupted attempt
+        # (the command also passes -y, but don't rely on overwriting stale data).
         for _stale in workspace_path.glob('output.resume.*'):
             _stale.unlink(missing_ok=True)
         ffmpeg_command = _build_resume_command(
@@ -1999,6 +2071,8 @@ def optimize_video(
         resume_segment_path,
         processed_seconds,
         current_fps,
+        existing_partial,
+        resume_offset_seconds,
     ) = _handle_vaapi_buffer_retry(
         return_code,
         was_cancelled,
@@ -2015,6 +2089,10 @@ def optimize_video(
         duration,
         progress_callback,
         ffmpeg_command,
+        can_resume=can_resume,
+        resume_segment_path=resume_segment_path,
+        resume_partial_path=existing_partial,
+        resume_offset_seconds=resume_offset_seconds,
     )
 
     # If the QSV+HDR vpp_qsv path failed (driver too old, unsupported content, etc.)
@@ -2218,7 +2296,10 @@ def optimize_video(
                 metrics.error_message = 'concat_failed'
             else:
                 size_ok, size_error = _encoded_output_passes_size_floor(combined_path, duration, profile)
-                committed = size_ok and _commit_output_file(combined_path, final_output_path, job_id)
+                duration_ok, duration_error = (
+                    _encoded_output_duration_ok(combined_path, duration) if size_ok else (True, None)
+                )
+                committed = size_ok and duration_ok and _commit_output_file(combined_path, final_output_path, job_id)
                 if committed:
                     logger.info('[%s] Resume encode complete; output committed to %r', job_tag, str(final_output_path))
                     metrics.status = 'complete'
@@ -2228,6 +2309,11 @@ def optimize_video(
                     metrics.status = 'failed'
                     metrics.skipped_reason = 'output_bitrate_too_low'
                     metrics.error_message = size_error
+                elif not duration_ok:
+                    logger.error('[%s] Refusing encoded output with wrong duration: %s', job_tag, duration_error)
+                    metrics.status = 'failed'
+                    metrics.skipped_reason = 'output_duration_mismatch'
+                    metrics.error_message = duration_error
                 else:
                     logger.error('[%s] Failed to commit concat output %r -> %r', job_tag, str(combined_path), str(final_output_path))
                     metrics.status = 'failed'
@@ -2235,7 +2321,10 @@ def optimize_video(
                     metrics.error_message = 'commit_failed'
         else:
             size_ok, size_error = _encoded_output_passes_size_floor(partial_output_path, duration, profile)
-            committed = size_ok and _commit_output_file(partial_output_path, final_output_path, job_id)
+            duration_ok, duration_error = (
+                _encoded_output_duration_ok(partial_output_path, duration) if size_ok else (True, None)
+            )
+            committed = size_ok and duration_ok and _commit_output_file(partial_output_path, final_output_path, job_id)
             if committed:
                 logger.info('[%s] Encoding complete; output committed to %r', job_tag, str(final_output_path))
                 metrics.status = 'complete'
@@ -2245,6 +2334,11 @@ def optimize_video(
                 metrics.status = 'failed'
                 metrics.skipped_reason = 'output_bitrate_too_low'
                 metrics.error_message = size_error
+            elif not duration_ok:
+                logger.error('[%s] Refusing encoded output with wrong duration: %s', job_tag, duration_error)
+                metrics.status = 'failed'
+                metrics.skipped_reason = 'output_duration_mismatch'
+                metrics.error_message = duration_error
             else:
                 logger.error('[%s] Failed to commit output file %r -> %r', job_tag, str(partial_output_path), str(final_output_path))
                 metrics.status = 'failed'

@@ -32,6 +32,7 @@ import {
   progressFromJob,
   shouldShowDownloadElapsed,
   sortJobsByOption,
+  formatJobError,
 } from '../lib/appUtils';
 import { buildUnifiedQueueItems } from '../queueSorting';
 import {
@@ -303,7 +304,7 @@ const QueueEncodeCard = memo(function QueueEncodeCard({ job, libName, actionPend
         {isRunning && job.fps != null && <span>{job.fps.toFixed(1)} fps</span>}
         {isRunning && eta && <span>{eta}</span>}
       </div>
-      {job.status === 'failed' && job.error_message && <p className="mt-2.5 text-xs text-red-400">{job.error_message}</p>}
+      {job.status === 'failed' && job.error_message && <p className="mt-2.5 text-xs text-red-400">{formatJobError(job.error_message)}</p>}
       {queueWaitingForRoute && <p className="mt-2.5 text-xs text-sky-400">Auto-routing: download first, encode fallback.</p>}
       {djIsActive && activeDj.status === 'searching' && <p className="mt-2.5 text-xs text-sky-400">Searching…</p>}
       {djIsActive && activeDj.status === 'queued' && <p className="mt-2.5 text-xs text-amber-300">Queued in client</p>}
@@ -498,7 +499,7 @@ const QueueEncodeRow = memo(function QueueEncodeRow({ job, libName, actionPendin
           <p className="mt-0.5 text-xs normal-case text-amber-300">On hold: {holdReason}</p>
         )}
         {job.status === 'failed' && job.error_message && (
-          <p className="mt-0.5 text-xs text-red-400">{job.error_message}</p>
+          <p className="mt-0.5 text-xs normal-case text-red-400">{formatJobError(job.error_message)}</p>
         )}
         {djIsActive && activeDj.status === 'searching' && (
           <p className="mt-0.5 flex items-center gap-1 text-xs text-sky-400">
@@ -687,8 +688,8 @@ const HistoryEncodeCard = memo(function HistoryEncodeCard({ job, libName, action
         <span>Encode: {encodeDuration}</span>
       </div>
       <p className="mt-2.5 text-xs text-slate-500">{completedDate}</p>
-      {job.status === 'failed' && job.error_message && (
-        <p className="mt-2.5 text-xs text-red-400">{job.error_message}</p>
+      {['failed', 'skipped'].includes(job.status) && job.error_message && (
+        <p className={`mt-2.5 text-xs ${job.status === 'failed' ? 'text-red-400' : 'text-slate-400'}`}>{formatJobError(job.error_message)}</p>
       )}
       <MobileActionMenu>
         {['failed', 'cancelled'].includes(job.status) && (
@@ -774,8 +775,8 @@ const HistoryEncodeRow = memo(function HistoryEncodeRow({ job, libName, actionPe
       <td className="hidden px-4 py-2.5 align-top text-sm text-slate-400 lg:table-cell">{libName}</td>
       <td className="px-4 py-3 text-sm capitalize">
         <span className={`rounded-full border px-2 py-0.5 text-xs font-medium ${job.status === 'complete' ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300' : job.status === 'failed' ? 'border-red-500/40 bg-red-950/30 text-red-300' : 'border-slate-700 bg-slate-800/60 text-slate-300'}`}>{job.status}</span>
-        {job.status === 'failed' && job.error_message && (
-          <p className="mt-0.5 text-xs text-red-400">{job.error_message}</p>
+        {['failed', 'skipped'].includes(job.status) && job.error_message && (
+          <p className={`mt-0.5 text-xs normal-case ${job.status === 'failed' ? 'text-red-400' : 'text-slate-400'}`}>{formatJobError(job.error_message)}</p>
         )}
       </td>
       <td className="hidden px-4 py-2.5 align-top text-xs text-slate-400 2xl:table-cell">
@@ -1115,10 +1116,22 @@ function JobsPage({
           {jobsView === 'queue' && <WorkerStatusBanner workerStatus={workerStatus} queuedEncodeCount={queuedEncodeCount} />}
           <div className="flex flex-wrap items-center justify-between gap-3">
           {/* Tab switcher */}
-          <div role="tablist" aria-label="Job activity view" className="flex gap-1 rounded-xl border border-slate-700/70 bg-slate-950/60 p-1">
+          <div
+            role="tablist"
+            aria-label="Job activity view"
+            onKeyDown={(event) => {
+              if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+              event.preventDefault();
+              const next = jobsView === 'queue' ? 'history' : 'queue';
+              setJobsView(next);
+              document.getElementById(`jobs-tab-${next}`)?.focus();
+            }}
+            className="flex gap-1 rounded-xl border border-slate-700/70 bg-slate-950/60 p-1">
             <button
               type="button"
               role="tab"
+              id="jobs-tab-queue"
+              tabIndex={jobsView === 'queue' ? 0 : -1}
               aria-selected={jobsView === 'queue'}
               onClick={() => setJobsView('queue')}
               className={`flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-all duration-200 ${jobsView === 'queue' ? 'bg-gradient-to-r from-cyan-400 to-sky-400 text-slate-950 shadow-sm shadow-cyan-500/30' : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'}`}
@@ -1129,6 +1142,8 @@ function JobsPage({
             <button
               type="button"
               role="tab"
+              id="jobs-tab-history"
+              tabIndex={jobsView === 'history' ? 0 : -1}
               aria-selected={jobsView === 'history'}
               onClick={() => setJobsView('history')}
               className={`flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-all duration-200 ${jobsView === 'history' ? 'bg-gradient-to-r from-cyan-400 to-sky-400 text-slate-950 shadow-sm shadow-cyan-500/30' : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'}`}
@@ -1161,7 +1176,7 @@ function JobsPage({
                     onClick={() => { setQueueSearch(''); setJobsPage(1); }}
                     className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-xs font-semibold text-slate-400 transition-colors hover:text-slate-100"
                   >
-                    x
+                    <span aria-hidden="true">×</span>
                   </button>
                 )}
               </div>
@@ -1176,13 +1191,30 @@ function JobsPage({
                 <option value="year_newest">Release Year (Newest)</option>
                 <option value="year_oldest">Release Year (Oldest)</option>
               </SelectInput>
-              <Btn size="sm" variant="secondary" disabled={queuedEncodeCount === 0} onClick={onCancelAllQueued}>Cancel Queued Encodes ({queuedEncodeCount})</Btn>
-              <Btn size="sm" variant="secondary" disabled={queueCount === 0} onClick={onClearQueue}>Clear Entire Queue ({queueCount})</Btn>
-              <Btn size="sm" variant="danger" disabled={allEncodeCount === 0} onClick={onAbortAllJobs}>Cancel All Encodes ({allEncodeCount})</Btn>
               <Btn size="sm" variant="warning" onClick={() => onQueueAction(queuePaused ? 'resume' : 'pause')}>
                 {queuePaused ? 'Resume New Jobs' : 'Pause New Jobs'}
               </Btn>
-              <p className={`basis-full text-xs ${queuePaused ? 'text-amber-300' : 'text-slate-500'}`}>
+              {/* Bulk actions are grouped and ordered from least to most destructive. */}
+              <details className="group relative">
+                <summary className="cursor-pointer list-none rounded-xl border border-slate-600/80 bg-slate-800/70 px-3 py-1.5 text-xs font-semibold text-slate-200 transition-colors hover:bg-slate-700/70 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400">
+                  Bulk actions <span aria-hidden="true" className="inline-block transition-transform group-open:rotate-180">▾</span>
+                </summary>
+                <div className="absolute left-0 z-20 mt-2 w-72 space-y-2 rounded-xl border border-slate-700 bg-slate-900/95 p-3 shadow-2xl shadow-black/50 backdrop-blur-sm">
+                  <div>
+                    <Btn size="sm" variant="secondary" className="w-full" disabled={queuedEncodeCount === 0} onClick={onCancelAllQueued}>Cancel queued encodes ({queuedEncodeCount})</Btn>
+                    <p className="mt-1 text-[11px] text-slate-400">Removes encodes that haven't started. Running encodes and downloads continue.</p>
+                  </div>
+                  <div>
+                    <Btn size="sm" variant="danger" className="w-full" disabled={allEncodeCount === 0} onClick={onAbortAllJobs}>Stop all encodes ({allEncodeCount})</Btn>
+                    <p className="mt-1 text-[11px] text-slate-400">Aborts running encodes and cancels queued ones.</p>
+                  </div>
+                  <div>
+                    <Btn size="sm" variant="danger" className="w-full" disabled={queueCount === 0} onClick={onClearQueue}>Clear entire queue ({queueCount})</Btn>
+                    <p className="mt-1 text-[11px] text-slate-400">Removes every queue item, including downloads.</p>
+                  </div>
+                </div>
+              </details>
+              <p className={`basis-full text-xs ${queuePaused ? 'text-amber-300' : 'text-slate-400'}`}>
                 {queuePaused
                   ? 'Paused: queued items remain in place, and current work may finish.'
                   : 'Pause New Jobs stops new queue starts without interrupting current work.'}

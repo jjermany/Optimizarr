@@ -4,6 +4,8 @@ import { buildUnifiedQueueItems } from '../queueSorting';
 
 export const WS_PATH = '/ws';
 export const FALLBACK_AFTER_MS = 5000;
+// Server keepalive is ~15s; three missed keepalives means the socket is dead.
+export const SOCKET_STALE_AFTER_MS = 45000;
 export const REALTIME_BATCH_MS = 250;
 export const FALLBACK_POLL_MS = 10000;
 export const ACTIVE_QUEUE_POLL_MS = 1000;
@@ -1121,4 +1123,28 @@ export function loadSettingsUiPrefs() {
   } catch {
     return {};
   }
+}
+
+
+const JOB_ERROR_MESSAGES = {
+  commit_failed: 'Could not move the finished encode into the library.',
+  concat_failed: 'Could not join the resumed encode segments.',
+  ffmpeg_unavailable: 'ffmpeg is not available in the container.',
+  ffprobe_failed: 'Could not read the source file (ffprobe failed).',
+  optimization_failed: 'Encode failed. Check the logs for ffmpeg output.',
+  output_bitrate_too_low: 'Output bitrate was implausibly low; the encode was discarded.',
+  output_duration_mismatch: "Output length didn't match the source; the encode was discarded to protect the original.",
+  output_exists: 'An optimized file already exists.',
+  output_matches_source: 'Output path is the same as the source file.',
+  qsv_encode_failed: 'Intel QSV hardware encode failed.',
+  source_height_below_target: 'Source is already at or below the target resolution.',
+  source_height_below_threshold: 'Source resolution is below the minimum to optimize.',
+  workspace_prepare_failed: 'Could not prepare the encode workspace (check cache disk).',
+};
+
+// Map backend reason codes to readable text; free-form messages pass through.
+export function formatJobError(message) {
+  if (!message) return '';
+  const key = String(message).trim();
+  return JOB_ERROR_MESSAGES[key] ?? key;
 }
