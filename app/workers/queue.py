@@ -34,7 +34,7 @@ from app.services.optimization_service import (
     stop_active_ffmpeg,
 )
 from app.services.realtime_service import broker
-from app.services.output_naming import output_path_for_source
+from app.services.output_naming import output_path_for_source, resolution_suffix, target_satisfying_suffixes
 
 stop_event = Event()
 _pool_lock = Lock()
@@ -131,7 +131,7 @@ def _profile_snapshot(job: Job) -> dict:
 
 def _preflight_output_path(job: Job, snapshot: dict) -> str:
     source = Path(job.input_path)
-    output_suffix = str(snapshot.get('output_suffix') or '-1080p')
+    output_suffix = resolution_suffix(snapshot.get('target_resolution'))
     container = str(snapshot.get('container') or '').strip().lstrip('.')
     extension = container or source.suffix.lstrip('.') or 'mkv'
     return str(output_path_for_source(source, output_suffix, extension, snapshot.get('output_naming')))
@@ -821,11 +821,12 @@ def _queued_job_still_matches_disk(db: Session, job: Job, profile: LibraryProfil
     )
     target_resolution = int(_coerce_profile_value(profile, snapshot, 'target_resolution', 1080) or 1080)
     if not hdr_required:
-        output_suffix = str(_coerce_profile_value(profile, snapshot, 'output_suffix', '') or '')
         existing_artifact = find_existing_target_artifact_for_identity(
             job.input_path,
             target_resolution,
-            output_suffix,
+            # Legacy custom suffix: from the profile, or the job's snapshot if the
+            # profile is gone (snapshots taken before the derived suffix carry it).
+            target_satisfying_suffixes(target_resolution, _coerce_profile_value(profile, snapshot, 'output_suffix', None)),
         )
         if existing_artifact is not None:
             logger.info(

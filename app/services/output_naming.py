@@ -93,3 +93,57 @@ def output_path_for_source(
         # back to the previous scheme rather than ever targeting the source.
         candidate = source_path.with_name(f'{source_path.stem}{output_suffix}.{extension}')
     return candidate
+
+
+# --- Output suffix -----------------------------------------------------------
+#
+# The suffix is derived from the profile's target resolution ("-1080p"), so it
+# always describes the output and can't be mistyped. Profiles keep their old
+# free-text ``output_suffix`` column only so outputs written under a custom
+# suffix (e.g. "-opt") are still recognised.
+
+_DEFAULT_TARGET_RESOLUTION = 1080
+_RESOLUTION_LABEL_RE = re.compile(r'^[\s._-]*\d{3,4}[pi]$', re.IGNORECASE)
+
+
+def _target_value(target_resolution: object) -> int:
+    try:
+        value = int(target_resolution)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return _DEFAULT_TARGET_RESOLUTION
+    return value if value > 0 else _DEFAULT_TARGET_RESOLUTION
+
+
+def resolution_suffix(target_resolution: object) -> str:
+    """The output suffix for a target resolution: 1080 -> ``-1080p``."""
+    return f'-{_target_value(target_resolution)}p'
+
+
+def _legacy(legacy_suffix: object) -> str:
+    return str(legacy_suffix or '').strip()
+
+
+def target_satisfying_suffixes(target_resolution: object, legacy_suffix: object = None) -> tuple[str, ...]:
+    """Suffixes that mark a file as an optimized output *meeting the target*.
+
+    A legacy suffix that is itself a resolution label ("-1080p") only counts
+    when it matches the current target; otherwise, after lowering the target
+    to 720, every old 1080p output would wrongly count as already done.
+    """
+    suffixes = [resolution_suffix(target_resolution)]
+    legacy = _legacy(legacy_suffix)
+    if legacy and legacy not in suffixes and not _RESOLUTION_LABEL_RE.match(legacy):
+        suffixes.append(legacy)
+    return tuple(suffixes)
+
+
+def output_marker_suffixes(target_resolution: object, legacy_suffix: object = None) -> tuple[str, ...]:
+    """Suffixes that mark a file as an Optimizarr output of *any* target.
+
+    Used to keep outputs from being picked up as new sources.
+    """
+    suffixes = [resolution_suffix(target_resolution)]
+    legacy = _legacy(legacy_suffix)
+    if legacy and legacy not in suffixes:
+        suffixes.append(legacy)
+    return tuple(suffixes)

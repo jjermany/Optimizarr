@@ -12,7 +12,7 @@ from app.models.library import Library, LibraryProfile
 from app.models.settings import Settings
 from app.services import optimization_service
 from app.services.job_timing_service import reset_encode_timing, stop_encode_timing
-from app.services.output_naming import normalize_output_naming
+from app.services.output_naming import normalize_output_naming, resolution_suffix, target_satisfying_suffixes
 from app.services.movie_edition import movie_path_edition, split_movie_edition
 
 TERMINAL_STATUSES = {'complete', 'failed', 'skipped', 'cancelled'}
@@ -40,7 +40,7 @@ def _profile_snapshot(profile: LibraryProfile | None) -> str | None:
             'schedule_start_hour': profile.schedule_start_hour,
             'schedule_end_hour': profile.schedule_end_hour,
             'schedule_policy': profile.schedule_policy.value,
-            'output_suffix': profile.output_suffix,
+            'output_suffix': resolution_suffix(profile.target_resolution),
             'output_naming': normalize_output_naming(getattr(profile, 'output_naming', None)),
             'output_conflict_policy': profile.output_conflict_policy.value,
             'av1_fallback_codec': profile.av1_fallback_codec.value,
@@ -514,15 +514,16 @@ def _same_resolved_path(left: Path, right: Path) -> bool:
         return left == right
 
 
-def _cleanup_profile_values(db: Session, library_id: int | None) -> tuple[int, str]:
+def _cleanup_profile_values(db: Session, library_id: int | None) -> tuple[int, tuple[str, ...]]:
     if library_id is None:
-        return 1080, ''
+        return 1080, target_satisfying_suffixes(1080)
     profile = db.query(LibraryProfile).filter(LibraryProfile.library_id == library_id).first()
     if profile is None:
-        return 1080, ''
+        return 1080, target_satisfying_suffixes(1080)
+    target_resolution = int(getattr(profile, 'target_resolution', 1080) or 1080)
     return (
-        int(getattr(profile, 'target_resolution', 1080) or 1080),
-        str(getattr(profile, 'output_suffix', '') or ''),
+        target_resolution,
+        target_satisfying_suffixes(target_resolution, getattr(profile, 'output_suffix', None)),
     )
 
 
@@ -533,7 +534,7 @@ def _keep_path_is_cleanup_safe(
     current_job_id: int | None,
     current_download_job_id: int | None,
     target_resolution: int,
-    output_suffix: str,
+    output_suffix: str | tuple[str, ...],
 ) -> bool:
     if not keep_path.exists() or not keep_path.is_file():
         return False
@@ -810,7 +811,7 @@ def _is_optimized_cleanup_artifact(
     *,
     kind: str,
     target_resolution: int,
-    output_suffix: str,
+    output_suffix: str | tuple[str, ...],
 ) -> bool:
     if kind == 'encode':
         return True
@@ -827,7 +828,7 @@ def _is_optimized_cleanup_artifact(
 def find_existing_target_artifact_for_identity(
     source_path: str,
     target_resolution: int,
-    output_suffix: str = '',
+    output_suffix: str | tuple[str, ...] = '',
 ) -> Path | None:
     """Find a same-folder artifact for the same media that satisfies the target."""
     identity_key = media_identity_key(source_path)
@@ -939,7 +940,7 @@ def cleanup_duplicate_optimized_outputs(
         library_span = max(1, library_end - library_start)
         records_progress = library_start + max(1, int(library_span * 0.42))
         target_resolution = int(getattr(profile, 'target_resolution', 1080) or 1080)
-        output_suffix = str(getattr(profile, 'output_suffix', '') or '')
+        output_suffix = target_satisfying_suffixes(target_resolution, getattr(profile, 'output_suffix', None))
 
         if progress_callback is not None:
             progress_callback(library_start, f'Checking cleanup records in {library_name}')

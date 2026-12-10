@@ -29,7 +29,8 @@ def test_create_job_stores_profile_snapshot():
         assert job.library_id == library.id
         assert job.profile_snapshot_json is not None
         assert '"codec": "av1"' in job.profile_snapshot_json
-        assert '"output_suffix": "-opt"' in job.profile_snapshot_json
+        # The suffix comes from the target resolution, not the legacy column.
+        assert '"output_suffix": "-1080p"' in job.profile_snapshot_json
     assert '"minimum_source_resolution"' in job.profile_snapshot_json
 
 

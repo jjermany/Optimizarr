@@ -377,7 +377,7 @@ def test_preflight_job_sets_output_from_snapshot_and_checks_cache(monkeypatch, t
     passed = queue.preflight_job(job, settings)
 
     assert passed is False
-    assert job.output_path.endswith('-opt.mp4')
+    assert job.output_path.endswith('movie-1080p.mp4')  # suffix from target resolution
     # Low disk is transient: keep the job queued instead of failing it.
     assert job.status == 'queued'
     assert 'cache space' in job.error_message
@@ -386,7 +386,7 @@ def test_preflight_job_sets_output_from_snapshot_and_checks_cache(monkeypatch, t
 def test_preflight_job_applies_output_conflict_policy_rename(monkeypatch, tmp_path):
     media = tmp_path / 'movie.mkv'
     media.write_text('x')
-    existing = tmp_path / 'movie-opt.mkv'
+    existing = tmp_path / 'movie-1080p.mkv'
     existing.write_text('output')
 
     job = Job(
@@ -401,7 +401,7 @@ def test_preflight_job_applies_output_conflict_policy_rename(monkeypatch, tmp_pa
     passed = queue.preflight_job(job, queue.Settings(min_free_gb=25))
 
     assert passed is True
-    assert job.output_path.endswith('-opt-v2.mkv')
+    assert job.output_path.endswith('movie-1080p-v2.mkv')
 
 
 def test_preflight_job_never_overwrites_source_when_output_matches_input(monkeypatch, tmp_path):

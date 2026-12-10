@@ -39,7 +39,7 @@ from app.services.optimization_service import (
     stop_active_ffmpeg,
 )
 from app.services.realtime_service import broker
-from app.services.output_naming import output_path_for_source
+from app.services.output_naming import output_path_for_source, resolution_suffix, target_satisfying_suffixes
 
 logger = logging.getLogger(__name__)
 
@@ -1155,7 +1155,7 @@ def _profile_value(value: object, default: object = None) -> object:
 def _download_import_destination(source_path: str, profile: LibraryProfile) -> Path:
     source = Path(source_path)
     container = str(_profile_value(getattr(profile, 'container', None), 'mkv') or 'mkv').lower().strip('.')
-    output_suffix = str(getattr(profile, 'output_suffix', '-1080p') or '-1080p')
+    output_suffix = resolution_suffix(getattr(profile, 'target_resolution', None))
     return output_path_for_source(source, output_suffix, container, getattr(profile, 'output_naming', None))
 
 
@@ -1168,10 +1168,11 @@ def _skip_policy_existing_output(source_path: str, profile: LibraryProfile) -> P
     if dest.exists():
         return dest
 
+    target_resolution = int(getattr(profile, 'target_resolution', 1080) or 1080)
     return find_existing_target_artifact_for_identity(
         source_path,
-        int(getattr(profile, 'target_resolution', 1080) or 1080),
-        str(getattr(profile, 'output_suffix', '') or ''),
+        target_resolution,
+        target_satisfying_suffixes(target_resolution, getattr(profile, 'output_suffix', None)),
     )
 
 

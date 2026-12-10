@@ -104,6 +104,7 @@ import {
   buildLibraryProfileOverview,
   buildDashboardOperationalStatus,
   mergeLibraryScanProgress,
+  resolutionSuffix,
 } from './lib/appUtils';
 export * from './lib/appUtils';
 
@@ -2685,8 +2686,8 @@ export default function App() {
                       <FormField
                         label="Output Naming"
                         hint={(profileDraft.output_naming ?? 'source') === 'clean'
-                          ? `Drops the source's release tags. Example: Movie (2025) {tmdb-123}${profileDraft.output_suffix ?? '-1080p'}.${profileDraft.container ?? 'mkv'}`
-                          : `Keeps the full source name. Example: Movie (2025) {tmdb-123} [WEBDL-2160p][DV HDR10]-GRP${profileDraft.output_suffix ?? '-1080p'}.${profileDraft.container ?? 'mkv'}`}
+                          ? `Drops the source's release tags. Example: Movie (2025) {tmdb-123}${resolutionSuffix(profileDraft.target_resolution)}.${profileDraft.container ?? 'mkv'}`
+                          : `Keeps the full source name. Example: Movie (2025) {tmdb-123} [WEBDL-2160p][DV HDR10]-GRP${resolutionSuffix(profileDraft.target_resolution)}.${profileDraft.container ?? 'mkv'}`}
                         span2
                       >
                         <SelectInput
@@ -2701,16 +2702,11 @@ export default function App() {
 
                       <FormField
                         label="Output Suffix"
-                        hint="Added to the end of every output name. Optimizarr uses it to recognise its own files, so keep it stable."
-                        error={profileErrors.output_suffix}
+                        hint="Set automatically from Target Resolution, so it always matches the output."
                       >
-                        <TextInput
-                          type="text"
-                          aria-label="Output suffix"
-                          maxLength={64}
-                          value={profileDraft.output_suffix ?? ''}
-                          onChange={(e) => setProfileDraft((prev) => ({ ...prev, output_suffix: e.target.value }))}
-                        />
+                        <p className="rounded-xl border border-slate-700/60 bg-slate-950/40 px-3 py-2 font-mono text-sm text-slate-200" aria-label="Output suffix">
+                          {resolutionSuffix(profileDraft.target_resolution)}
+                        </p>
                       </FormField>
 
                       <FormField label="If Output Already Exists" hint="Skip leaves the existing file alone. Rename adds -v2, -v3. Overwrite replaces it.">

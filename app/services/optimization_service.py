@@ -13,7 +13,7 @@ import time
 from typing import Any, Callable
 
 from app.core.security import coerce_workspace_root
-from app.services.output_naming import output_path_for_source
+from app.services.output_naming import output_path_for_source, resolution_suffix
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +158,7 @@ def _output_paths(input_path: str, profile: dict[str, Any], workspace_path: Path
         container = final_output_path.suffix.lstrip('.') or _container_from_profile(profile)
     else:
         container = _container_from_profile(profile)
-        output_suffix = str(profile.get('output_suffix') or '-1080p')
+        output_suffix = resolution_suffix(profile.get('target_resolution'))
         final_output_path = output_path_for_source(source, output_suffix, container, profile.get('output_naming'))
     partial_output_path = workspace_path / f'output.partial.{container}'
     return final_output_path, partial_output_path

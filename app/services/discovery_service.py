@@ -34,7 +34,13 @@ from app.services.optimization_service import (
 )
 from app.services.realtime_service import broker
 from app.workers.queue import is_queue_paused
-from app.services.output_naming import normalize_output_naming, output_path_for_source
+from app.services.output_naming import (
+    normalize_output_naming,
+    output_marker_suffixes,
+    output_path_for_source,
+    resolution_suffix,
+    target_satisfying_suffixes,
+)
 
 try:
     from watchdog.events import FileSystemEventHandler
@@ -691,7 +697,7 @@ def _build_probe_plan(profile: LibraryProfile) -> DiscoveryProbePlan:
 def _discovery_signature(profile: LibraryProfile) -> str:
     payload = {
         'download_enabled': bool(getattr(profile, 'download_enabled', False)),
-        'output_suffix': str(getattr(profile, 'output_suffix', '') or ''),
+        'output_suffix': resolution_suffix(getattr(profile, 'target_resolution', None)),
         'output_naming': normalize_output_naming(getattr(profile, 'output_naming', None)),
         'container': str(getattr(profile, 'container', '') or ''),
         'target_resolution': int(getattr(profile, 'target_resolution', 1080) or 1080),
@@ -857,14 +863,16 @@ def _prepare_probe_candidate(
 ) -> DiscoveryProbeCandidate | None:
     if _is_commit_temp_file(media_file):
         return None
-    output_suffix = str(getattr(profile, 'output_suffix', '') or '')
-    if output_suffix and media_file.stem.endswith(output_suffix):
+    target_resolution = int(getattr(profile, 'target_resolution', 1080) or 1080)
+    legacy_suffix = getattr(profile, 'output_suffix', None)
+    if media_file.stem.endswith(output_marker_suffixes(target_resolution, legacy_suffix)):
         return None
+    satisfying_suffixes = target_satisfying_suffixes(target_resolution, legacy_suffix)
 
     container = str(profile.container.value if hasattr(profile.container, 'value') else profile.container).lower().strip('.')
     output_path = output_path_for_source(
         media_file,
-        str(profile.output_suffix or ''),
+        resolution_suffix(target_resolution),
         container,
         getattr(profile, 'output_naming', None),
     )
@@ -872,8 +880,8 @@ def _prepare_probe_candidate(
         return None
     if find_existing_target_artifact_for_identity(
         str(media_file),
-        int(getattr(profile, 'target_resolution', 1080) or 1080),
-        str(getattr(profile, 'output_suffix', '') or ''),
+        target_resolution,
+        satisfying_suffixes,
     ):
         return None
 
@@ -885,8 +893,7 @@ def _prepare_probe_candidate(
             for sibling in media_file.parent.iterdir():
                 if (sibling != media_file
                         and sibling.stem.startswith(title_prefix)
-                        and output_suffix
-                        and sibling.stem.endswith(output_suffix)
+                        and sibling.stem.endswith(satisfying_suffixes)
                         and sibling.suffix.lower() == f'.{container}'
                         and movie_path_edition(str(sibling)) == edition):
                     return None

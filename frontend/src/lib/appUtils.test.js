@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { findInvalidNumberField, parseNumberInput, validateLibraryDraft, validateOutputSuffix } from './appUtils';
+import { findInvalidNumberField, parseNumberInput, resolutionSuffix } from './appUtils';
 
 describe('numeric input helpers', () => {
   it('parses empty and invalid input to an empty string', () => {
@@ -30,19 +30,12 @@ describe('formatJobError', () => {
   });
 });
 
-describe('validateOutputSuffix', () => {
-  it('accepts normal suffixes', () => {
-    expect(validateOutputSuffix('-1080p')).toBeNull();
-    expect(validateOutputSuffix(' - Optimized')).toBeNull();
-  });
-  it('rejects blank, reserved characters and a trailing dot', () => {
-    expect(validateOutputSuffix('')).toMatch(/Enter a suffix/);
-    expect(validateOutputSuffix('   ')).toMatch(/Enter a suffix/);
-    expect(validateOutputSuffix('-a/b')).toMatch(/can't contain/);
-    expect(validateOutputSuffix('-1080p.')).toMatch(/dot/);
-    expect(validateOutputSuffix('x'.repeat(65))).toMatch(/64/);
-  });
-  it('flags the suffix in validateLibraryDraft', () => {
-    expect(validateLibraryDraft({ output_suffix: '' }, false).output_suffix).toBeTruthy();
+describe('resolutionSuffix', () => {
+  it('derives the suffix from the target resolution', () => {
+    expect(resolutionSuffix(1080)).toBe('-1080p');
+    expect(resolutionSuffix(720)).toBe('-720p');
+    expect(resolutionSuffix('1440')).toBe('-1440p');
+    expect(resolutionSuffix('')).toBe('-1080p');
+    expect(resolutionSuffix(undefined)).toBe('-1080p');
   });
 });

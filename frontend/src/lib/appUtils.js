@@ -922,15 +922,11 @@ export function findInvalidNumberField(values, fields) {
   return null;
 }
 
-// Mirrors the backend rule: the suffix is how outputs are recognised, so it
-// can't be blank or contain characters that aren't valid in filenames.
-export function validateOutputSuffix(value) {
-  const suffix = String(value ?? '').trim();
-  if (!suffix) return 'Enter a suffix, e.g. -1080p.';
-  if (suffix.length > 64) return 'Keep the suffix to 64 characters or fewer.';
-  if (/[\\/:*?"<>|]/.test(suffix)) return 'The suffix can\'t contain \\ / : * ? " < > |.';
-  if (suffix.endsWith('.')) return 'The suffix can\'t end with a dot.';
-  return null;
+// Mirrors app/services/output_naming.resolution_suffix: the output suffix is
+// always derived from the target resolution (1080 -> "-1080p").
+export function resolutionSuffix(targetResolution) {
+  const value = Number.parseInt(targetResolution, 10);
+  return `-${Number.isInteger(value) && value > 0 ? value : 1080}p`;
 }
 
 export function validateLibraryDraft(draft, libraryEnabled) {
@@ -941,10 +937,6 @@ export function validateLibraryDraft(draft, libraryEnabled) {
   if (draft.bitrate_mode === 'vbr_crf' && draft.crf === '') errors.crf = 'Enter a number.';
   if (draft.bitrate_mode === 'cbr' && draft.bitrate_mbps === '') errors.bitrate_mbps = 'Enter a number.';
   if (draft.download_timeout_minutes === '') errors.download_timeout_minutes = 'Enter a number.';
-  if (typeof draft.output_suffix === 'string') {
-    const suffixError = validateOutputSuffix(draft.output_suffix);
-    if (suffixError) errors.output_suffix = suffixError;
-  }
   if (!libraryEnabled) return errors;
 
   if (!Number.isInteger(draft.target_resolution) || draft.target_resolution < 1) {

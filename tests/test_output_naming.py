@@ -178,3 +178,71 @@ def test_queue_sdr_sibling_check_finds_existing_output_of_either_style(tmp_path,
     monkeypatch.setattr(queue, 'probe_video_width', lambda _p: None)
     monkeypatch.setattr(queue, 'is_hdr_video', lambda _p: False)
     assert queue._has_existing_target_sdr_sibling(source, 1080) is True
+
+
+# --- Suffix derived from target resolution ------------------------------------
+
+from app.services.output_naming import (  # noqa: E402
+    output_marker_suffixes,
+    resolution_suffix,
+    target_satisfying_suffixes,
+)
+
+
+@pytest.mark.parametrize(('target', 'expected'), [(1080, '-1080p'), (720, '-720p'), (2160, '-2160p'), (1440, '-1440p'), ('720', '-720p'), (None, '-1080p'), (0, '-1080p'), ('bad', '-1080p')])
+def test_resolution_suffix(target, expected):
+    assert resolution_suffix(target) == expected
+
+
+def test_legacy_custom_suffix_still_recognised_but_resolution_labels_only_for_current_target():
+    assert target_satisfying_suffixes(1080, '-opt') == ('-1080p', '-opt')
+    assert target_satisfying_suffixes(1080, '-1080p') == ('-1080p',)
+    # Lowering the target must not count old 1080p outputs as done...
+    assert target_satisfying_suffixes(720, '-1080p') == ('-720p',)
+    # ...but they're still Optimizarr outputs, never new sources.
+    assert output_marker_suffixes(720, '-1080p') == ('-720p', '-1080p')
+
+
+def _profile_with(target: int, legacy_suffix: str, naming: str = 'clean') -> SimpleNamespace:
+    profile = _profile(naming)
+    profile.target_resolution = target
+    profile.output_suffix = legacy_suffix
+    return profile
+
+
+def test_new_outputs_use_the_target_resolution_not_the_legacy_suffix(tmp_path):
+    source = tmp_path / f'{ODESSA}.mkv'
+    dest = download_monitor_service._download_import_destination(str(source), _profile_with(720, '-opt'))
+    assert dest.name == "O'Dessa (2025) {tmdb-1075456}-720p.mkv"
+    snapshot = {'target_resolution': 720, 'container': 'mkv', 'output_naming': 'clean', 'output_suffix': '-opt'}
+    final, _ = optimization_service._output_paths(str(source), snapshot, tmp_path / 'ws')
+    assert final == dest
+    assert queue._preflight_output_path(SimpleNamespace(input_path=str(source)), snapshot) == str(dest)
+
+
+def test_output_with_legacy_custom_suffix_still_blocks_duplicates(tmp_path, no_probe):
+    source = tmp_path / f'{ODESSA}.mkv'
+    source.write_bytes(b'src')
+    legacy_output = tmp_path / f'{ODESSA}-opt.mkv'
+    legacy_output.write_bytes(b'out')
+    profile = _profile_with(1080, '-opt')
+    library = SimpleNamespace(id=1)
+
+    assert discovery_service._prepare_probe_candidate(None, source, library, profile) is None
+    assert discovery_service._prepare_probe_candidate(None, legacy_output, library, profile) is None
+    assert download_monitor_service._skip_policy_existing_output(str(source), profile) == legacy_output
+
+
+def test_lowering_target_does_not_treat_old_1080p_output_as_done(tmp_path, no_probe):
+    source = tmp_path / f'{ODESSA}.mkv'
+    source.write_bytes(b'src')
+    old_output = tmp_path / "O'Dessa (2025) {tmdb-1075456}-1080p.mkv"
+    old_output.write_bytes(b'out')
+
+    assert find_existing_target_artifact_for_identity(
+        str(source), 720, target_satisfying_suffixes(720, '-1080p'),
+    ) is None
+    assert download_monitor_service._skip_policy_existing_output(str(source), _profile_with(720, '-1080p')) is None
+    # The old output itself is never picked up as a new source.
+    library = SimpleNamespace(id=1)
+    assert discovery_service._prepare_probe_candidate(None, old_output, library, _profile_with(720, '-1080p')) is None
