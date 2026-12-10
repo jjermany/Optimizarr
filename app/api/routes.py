@@ -1,4 +1,5 @@
 from typing import Literal
+import re
 import os
 import logging
 import json
@@ -1312,6 +1313,24 @@ class LibraryProfileUpdateRequest(BaseModel):
     download_codec: CodecEnum | None = None
     download_fallback_codec: CodecEnum | None = None
     download_quality_profile: DownloadQualityProfileEnum | None = None
+
+    @field_validator('output_suffix')
+    @classmethod
+    def output_suffix_must_be_a_safe_filename_part(cls, value: str | None) -> str | None:
+        # The suffix is how Optimizarr recognises its own outputs (discovery
+        # skip, duplicate detection); blank would disable that.
+        if value is None:
+            return value
+        suffix = value.strip()
+        if not suffix:
+            raise ValueError('output_suffix must not be blank')
+        if len(suffix) > 64:
+            raise ValueError('output_suffix must be 64 characters or fewer')
+        if re.search(r'[\\/:*?"<>|\x00-\x1f]', suffix):
+            raise ValueError('output_suffix must not contain path or reserved filename characters')
+        if suffix.endswith('.'):
+            raise ValueError('output_suffix must not end with a dot')
+        return suffix
 
     @field_validator('av1_fallback_codec')
     @classmethod

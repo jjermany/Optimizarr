@@ -754,6 +754,13 @@ def test_create_update_delete_library_and_profile_endpoints(monkeypatch, tmp_pat
         assert client.put(f'/libraries/{library_id}/profile', json={'output_naming': 'fancy'}).status_code == 422
         assert client.put(f'/libraries/{library_id}/profile', json={'output_naming': 'clean'}).json()['output_naming'] == 'clean'
 
+        for bad_suffix in ['', '   ', '-a/b', 'x\\y', '-1080p.', 'x' * 65]:
+            bad = client.put(f'/libraries/{library_id}/profile', json={'output_suffix': bad_suffix})
+            assert bad.status_code == 422, bad_suffix
+        good = client.put(f'/libraries/{library_id}/profile', json={'output_suffix': ' -1080p '})
+        assert good.status_code == 200
+        assert good.json()['output_suffix'] == '-1080p'
+
         low_crf_response = client.put(f'/libraries/{library_id}/profile', json={'bitrate_mode': 'vbr_crf', 'crf': 17})
         assert low_crf_response.status_code == 422
 

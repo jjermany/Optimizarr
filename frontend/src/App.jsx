@@ -2558,24 +2558,6 @@ export default function App() {
                       </SelectInput>
                     </FormField>
 
-                    {/* Output naming */}
-                    <FormField
-                      label="Output Naming"
-                      hint={(profileDraft.output_naming ?? 'source') === 'clean'
-                        ? `Drops the source's release tags. Example: Movie (2025) {tmdb-123}${profileDraft.output_suffix ?? '-1080p'}.${profileDraft.container ?? 'mkv'}`
-                        : `Keeps the full source name. Example: Movie (2025) {tmdb-123} [WEBDL-2160p][DV HDR10]-GRP${profileDraft.output_suffix ?? '-1080p'}.${profileDraft.container ?? 'mkv'}`}
-                      span2
-                    >
-                      <SelectInput
-                        aria-label="Output naming"
-                        value={profileDraft.output_naming ?? 'source'}
-                        onChange={(e) => setProfileDraft((prev) => ({ ...prev, output_naming: e.target.value }))}
-                      >
-                        <option value="clean">Clean: title + suffix</option>
-                        <option value="source">Keep source name + suffix</option>
-                      </SelectInput>
-                    </FormField>
-
                     {/* AV1 fallback */}
                     <FormField label="AV1 Fallback Codec" hint="Used when AV1 is not available on your hardware." error={profileErrors.av1_fallback_codec}>
                       <SelectInput
@@ -2691,6 +2673,58 @@ export default function App() {
                       </>
                     )}
                   </div>
+                  </CollapsibleSection>
+
+                  <CollapsibleSection
+                    title="Output"
+                    open={profileSectionsOpen.output}
+                    onToggle={() => setProfileSectionsOpen((prev) => ({ ...prev, output: !prev.output }))}
+                    divider
+                  >
+                    <div className="grid gap-4 md:grid-cols-2">
+                      <FormField
+                        label="Output Naming"
+                        hint={(profileDraft.output_naming ?? 'source') === 'clean'
+                          ? `Drops the source's release tags. Example: Movie (2025) {tmdb-123}${profileDraft.output_suffix ?? '-1080p'}.${profileDraft.container ?? 'mkv'}`
+                          : `Keeps the full source name. Example: Movie (2025) {tmdb-123} [WEBDL-2160p][DV HDR10]-GRP${profileDraft.output_suffix ?? '-1080p'}.${profileDraft.container ?? 'mkv'}`}
+                        span2
+                      >
+                        <SelectInput
+                          aria-label="Output naming"
+                          value={profileDraft.output_naming ?? 'source'}
+                          onChange={(e) => setProfileDraft((prev) => ({ ...prev, output_naming: e.target.value }))}
+                        >
+                          <option value="clean">Clean: title + suffix</option>
+                          <option value="source">Keep source name + suffix</option>
+                        </SelectInput>
+                      </FormField>
+
+                      <FormField
+                        label="Output Suffix"
+                        hint="Added to the end of every output name. Optimizarr uses it to recognise its own files, so keep it stable."
+                        error={profileErrors.output_suffix}
+                      >
+                        <TextInput
+                          type="text"
+                          aria-label="Output suffix"
+                          maxLength={64}
+                          value={profileDraft.output_suffix ?? ''}
+                          onChange={(e) => setProfileDraft((prev) => ({ ...prev, output_suffix: e.target.value }))}
+                        />
+                      </FormField>
+
+                      <FormField label="If Output Already Exists" hint="Skip leaves the existing file alone. Rename adds -v2, -v3. Overwrite replaces it.">
+                        <SelectInput
+                          aria-label="If output already exists"
+                          value={profileDraft.output_conflict_policy ?? 'skip'}
+                          onChange={(e) => setProfileDraft((prev) => ({ ...prev, output_conflict_policy: e.target.value }))}
+                        >
+                          <option value="skip">Skip</option>
+                          <option value="rename">Rename</option>
+                          <option value="overwrite">Overwrite</option>
+                        </SelectInput>
+                      </FormField>
+                    </div>
                   </CollapsibleSection>
 
                   {plexSettings?.enabled && (

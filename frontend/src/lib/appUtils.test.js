@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { findInvalidNumberField, parseNumberInput } from './appUtils';
+import { findInvalidNumberField, parseNumberInput, validateLibraryDraft, validateOutputSuffix } from './appUtils';
 
 describe('numeric input helpers', () => {
   it('parses empty and invalid input to an empty string', () => {
@@ -27,5 +27,22 @@ describe('formatJobError', () => {
   it('passes free-form messages through', () => {
     expect(formatJobError('Input missing')).toBe('Input missing');
     expect(formatJobError(null)).toBe('');
+  });
+});
+
+describe('validateOutputSuffix', () => {
+  it('accepts normal suffixes', () => {
+    expect(validateOutputSuffix('-1080p')).toBeNull();
+    expect(validateOutputSuffix(' - Optimized')).toBeNull();
+  });
+  it('rejects blank, reserved characters and a trailing dot', () => {
+    expect(validateOutputSuffix('')).toMatch(/Enter a suffix/);
+    expect(validateOutputSuffix('   ')).toMatch(/Enter a suffix/);
+    expect(validateOutputSuffix('-a/b')).toMatch(/can't contain/);
+    expect(validateOutputSuffix('-1080p.')).toMatch(/dot/);
+    expect(validateOutputSuffix('x'.repeat(65))).toMatch(/64/);
+  });
+  it('flags the suffix in validateLibraryDraft', () => {
+    expect(validateLibraryDraft({ output_suffix: '' }, false).output_suffix).toBeTruthy();
   });
 });
