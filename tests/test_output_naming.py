@@ -246,3 +246,132 @@ def test_lowering_target_does_not_treat_old_1080p_output_as_done(tmp_path, no_pr
     # The old output itself is never picked up as a new source.
     library = SimpleNamespace(id=1)
     assert discovery_service._prepare_probe_candidate(None, old_output, library, _profile_with(720, '-1080p')) is None
+
+
+# --- Fix: outputs from earlier targets stay outputs ---------------------------
+
+from app.services.output_naming import (  # noqa: E402
+    existing_output_for_source,
+    parse_known_suffixes,
+    remember_output_suffix,
+)
+
+
+def test_remember_output_suffix_round_trip():
+    raw = remember_output_suffix('[]', '-1080p')
+    raw = remember_output_suffix(raw, '-1440p')
+    raw = remember_output_suffix(raw, '-1080p')
+    assert parse_known_suffixes(raw) == ['-1080p', '-1440p']
+    assert parse_known_suffixes('not json') == []
+    assert parse_known_suffixes(None) == []
+
+
+def test_output_from_an_earlier_target_is_never_a_new_source(tmp_path, no_probe):
+    # Reviewer scenario: target 1440 wrote "-1440p", then target went back to 1080.
+    source = tmp_path / 'Movie.mkv'
+    source.write_bytes(b'src')
+    old_output = tmp_path / 'Movie-1440p.mkv'
+    old_output.write_bytes(b'out')
+    profile = _profile_with(1080, '-1080p')
+    profile.known_output_suffixes = '["-1440p"]'
+    library = SimpleNamespace(id=1)
+    assert discovery_service._prepare_probe_candidate(None, old_output, library, profile) is None
+    # ...but it doesn't count as done for the 1080 target.
+    assert target_satisfying_suffixes(1080, '-1080p') == ('-1080p',)
+
+
+def test_api_remembers_the_old_suffix_when_target_changes(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.api import routes
+    from app.core.database import SessionLocal
+    from app.main import app
+    from app.models.library import LibraryProfile
+
+    media_root = tmp_path / 'media'
+    library_path = media_root / 'movies'
+    library_path.mkdir(parents=True)
+    monkeypatch.setattr(routes, 'MEDIA_ROOT', media_root)
+    with TestClient(app) as client:
+        library_id = client.post('/libraries', json={'name': 'M', 'path': str(library_path), 'enabled': True}).json()['id']
+        assert client.put(f'/libraries/{library_id}/profile', json={'target_resolution': 1440, 'minimum_source_resolution': 2160}).status_code == 200
+        assert client.put(f'/libraries/{library_id}/profile', json={'target_resolution': 1080}).status_code == 200
+        assert client.put(f'/libraries/{library_id}/profile', json={'crf': 22}).status_code == 200  # no target change
+    with SessionLocal() as session:
+        profile = session.query(LibraryProfile).filter(LibraryProfile.library_id == library_id).one()
+        assert parse_known_suffixes(profile.known_output_suffixes) == ['-1080p', '-1440p']
+
+
+# --- Fix: conflict policy sees outputs written under an older name -------------
+
+def test_existing_output_for_source_finds_older_names(tmp_path):
+    source = tmp_path / f'{ODESSA}.mkv'
+    source.write_bytes(b'src')
+    assert existing_output_for_source(source, 'mkv', 1080) is None
+
+    source_style = tmp_path / f'{ODESSA}-1080p.mkv'
+    source_style.write_bytes(b'out')
+    assert existing_output_for_source(source, 'mkv', 1080) == source_style
+    source_style.unlink()
+
+    legacy = tmp_path / "O'Dessa (2025) {tmdb-1075456}-opt.mp4"
+    legacy.write_bytes(b'out')
+    assert existing_output_for_source(source, 'mkv', 1080, '-opt') == legacy
+    # A legacy resolution label for another target is a different version.
+    other_target = tmp_path / f'{ODESSA}-720p.mkv'
+    other_target.write_bytes(b'out')
+    assert existing_output_for_source(source, 'mkv', 1080, '-720p') is None
+
+
+def test_existing_output_for_source_never_returns_the_source(tmp_path):
+    source = tmp_path / 'Movie (2020)-1080p.mkv'
+    source.write_bytes(b'src')
+    assert existing_output_for_source(source, 'mkv', 1080) is None
+
+
+def _policy_job(tmp_path, policy: str, naming: str = 'clean', legacy: str = '-1080p'):
+    from app.models.job import Job
+
+    source = tmp_path / f'{ODESSA}.mkv'
+    source.write_bytes(b'src')
+    snapshot = {
+        'target_resolution': 1080, 'container': 'mkv', 'output_naming': naming,
+        'output_conflict_policy': policy, 'legacy_output_suffix': legacy,
+    }
+    job = Job(input_path=str(source), status='queued')
+    job.output_path = queue._preflight_output_path(job, snapshot)
+    return job, snapshot
+
+
+@pytest.mark.parametrize('older_name', [f'{ODESSA}-1080p.mkv', "O'Dessa (2025) {tmdb-1075456}-opt.mkv"])
+def test_overwrite_replaces_an_older_named_output_in_place(tmp_path, older_name):
+    job, snapshot = _policy_job(tmp_path, 'overwrite', legacy='-opt')
+    older = tmp_path / older_name
+    older.write_bytes(b'out')
+    assert queue._apply_output_conflict_policy(job, snapshot) is True
+    assert job.output_path == str(older)
+    assert snapshot['resolved_output_path'] == str(older)
+    final, _ = optimization_service._output_paths(job.input_path, snapshot, tmp_path / 'ws')
+    assert final == older
+
+
+def test_skip_policy_skips_when_an_older_named_output_exists(tmp_path):
+    job, snapshot = _policy_job(tmp_path, 'skip')
+    (tmp_path / f'{ODESSA}-1080p.mkv').write_bytes(b'out')
+    assert queue._apply_output_conflict_policy(job, snapshot) is False
+    assert job.status == 'skipped'
+
+
+def test_rename_policy_keeps_the_older_output_and_writes_the_new_name(tmp_path):
+    job, snapshot = _policy_job(tmp_path, 'rename')
+    (tmp_path / f'{ODESSA}-1080p.mkv').write_bytes(b'out')
+    expected = job.output_path
+    assert queue._apply_output_conflict_policy(job, snapshot) is True
+    assert job.output_path == expected == str(tmp_path / "O'Dessa (2025) {tmdb-1075456}-1080p.mkv")
+
+
+def test_snapshot_without_legacy_suffix_still_checks_both_naming_styles(tmp_path):
+    job, snapshot = _policy_job(tmp_path, 'skip')
+    del snapshot['legacy_output_suffix']
+    (tmp_path / f'{ODESSA}-1080p.mkv').write_bytes(b'out')
+    assert queue._apply_output_conflict_policy(job, snapshot) is False

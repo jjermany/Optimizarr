@@ -865,7 +865,8 @@ def _prepare_probe_candidate(
         return None
     target_resolution = int(getattr(profile, 'target_resolution', 1080) or 1080)
     legacy_suffix = getattr(profile, 'output_suffix', None)
-    if media_file.stem.endswith(output_marker_suffixes(target_resolution, legacy_suffix)):
+    known_suffixes = getattr(profile, 'known_output_suffixes', None)
+    if media_file.stem.endswith(output_marker_suffixes(target_resolution, legacy_suffix, known_suffixes)):
         return None
     satisfying_suffixes = target_satisfying_suffixes(target_resolution, legacy_suffix)
 

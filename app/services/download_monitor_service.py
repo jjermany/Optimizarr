@@ -39,7 +39,12 @@ from app.services.optimization_service import (
     stop_active_ffmpeg,
 )
 from app.services.realtime_service import broker
-from app.services.output_naming import output_path_for_source, resolution_suffix, target_satisfying_suffixes
+from app.services.output_naming import (
+    existing_output_for_source,
+    output_path_for_source,
+    resolution_suffix,
+    target_satisfying_suffixes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -4537,6 +4542,17 @@ def _import_file(
 
         # Apply output conflict policy
         policy = str(profile.output_conflict_policy.value if hasattr(profile.output_conflict_policy, 'value') else profile.output_conflict_policy).lower()
+        if not dest.exists() and policy != 'rename':
+            # An output written under an older name (naming style or custom
+            # suffix) is the same output: skip, or replace it in place.
+            earlier_output = existing_output_for_source(
+                dj.source_file_path,
+                dest.suffix.lstrip('.'),
+                getattr(profile, 'target_resolution', None),
+                getattr(profile, 'output_suffix', None),
+            )
+            if earlier_output is not None:
+                dest = earlier_output
         if _same_resolved_path(dest, Path(dj.source_file_path)):
             outcome = 'unsafe'
         elif dest.exists() and policy not in ('overwrite', 'rename'):

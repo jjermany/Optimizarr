@@ -273,6 +273,12 @@ def init_db() -> None:
         _add_column_if_missing(
             connection,
             'library_profiles',
+            'known_output_suffixes',
+            "known_output_suffixes TEXT NOT NULL DEFAULT '[]'",
+        )
+        _add_column_if_missing(
+            connection,
+            'library_profiles',
             'preferred_video_encoder',
             "preferred_video_encoder VARCHAR(32) NOT NULL DEFAULT 'auto'",
         )

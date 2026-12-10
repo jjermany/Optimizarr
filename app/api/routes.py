@@ -83,7 +83,7 @@ from app.services.monitoring_service import (
 from app.services.realtime_service import broker, next_message
 from app.services.discovery_service import scan_enabled_libraries, scan_library
 from app.services.recovery_service import requeue_interrupted_job, run_startup_recovery, run_workspace_cleanup
-from app.services.output_naming import normalize_output_naming, resolution_suffix
+from app.services.output_naming import normalize_output_naming, remember_output_suffix, resolution_suffix
 from app.workers import queue as worker_queue
 
 router = APIRouter()
@@ -1623,8 +1623,14 @@ def update_library_profile(
     tone_map_hdr = bool(updates.get('tone_map_hdr', profile.tone_map_hdr))
     _validate_resolution_constraints(target_resolution, minimum_source_resolution, hdr_only, tone_map_hdr)
 
+    previous_suffix = resolution_suffix(profile.target_resolution)
     for field_name, value in updates.items():
         setattr(profile, field_name, value)
+    if resolution_suffix(profile.target_resolution) != previous_suffix:
+        # Outputs written for the old target keep counting as outputs.
+        profile.known_output_suffixes = remember_output_suffix(
+            getattr(profile, 'known_output_suffixes', None), previous_suffix,
+        )
 
     db.commit()
     db.refresh(profile)

@@ -26,6 +26,7 @@ recognised.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -137,13 +138,78 @@ def target_satisfying_suffixes(target_resolution: object, legacy_suffix: object 
     return tuple(suffixes)
 
 
-def output_marker_suffixes(target_resolution: object, legacy_suffix: object = None) -> tuple[str, ...]:
+def parse_known_suffixes(raw: object) -> list[str]:
+    """Suffixes a profile used for earlier targets (stored as a JSON list)."""
+    if isinstance(raw, (list, tuple)):
+        items = raw
+    else:
+        try:
+            items = json.loads(str(raw or '') or '[]')
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(items, list):
+        return []
+    return [str(item).strip() for item in items if str(item or '').strip()]
+
+
+def remember_output_suffix(raw: object, suffix: str) -> str:
+    """Add ``suffix`` to a stored known-suffix list, returning the new JSON."""
+    known = parse_known_suffixes(raw)
+    suffix = str(suffix or '').strip()
+    if suffix and suffix not in known:
+        known.append(suffix)
+    return json.dumps(known)
+
+
+def output_marker_suffixes(
+    target_resolution: object,
+    legacy_suffix: object = None,
+    known_suffixes: object = None,
+) -> tuple[str, ...]:
     """Suffixes that mark a file as an Optimizarr output of *any* target.
 
-    Used to keep outputs from being picked up as new sources.
+    Includes suffixes from earlier targets, so outputs are never picked up as
+    new sources after the target resolution changes.
     """
     suffixes = [resolution_suffix(target_resolution)]
-    legacy = _legacy(legacy_suffix)
-    if legacy and legacy not in suffixes:
-        suffixes.append(legacy)
+    for extra in [_legacy(legacy_suffix), *parse_known_suffixes(known_suffixes)]:
+        if extra and extra not in suffixes:
+            suffixes.append(extra)
     return tuple(suffixes)
+
+
+_OUTPUT_CONTAINERS = ('mkv', 'mp4')
+
+
+def existing_output_for_source(
+    source: Path | str,
+    container: str,
+    target_resolution: object,
+    legacy_suffix: object = None,
+) -> Path | None:
+    """An existing output of ``source`` for this target under any naming.
+
+    Covers both naming styles, a legacy custom suffix and either container,
+    so the conflict policy sees an output written before a naming change
+    instead of writing a second copy next to it. Never returns the source.
+    """
+    source_path = Path(source)
+    containers = [str(container or '').strip().lstrip('.').lower() or 'mkv']
+    containers += [item for item in _OUTPUT_CONTAINERS if item not in containers]
+    try:
+        source_resolved = source_path.resolve()
+    except OSError:
+        source_resolved = source_path
+    for suffix in target_satisfying_suffixes(target_resolution, legacy_suffix):
+        for naming in OUTPUT_NAMING_CHOICES:
+            for extension in containers:
+                candidate = output_path_for_source(source_path, suffix, extension, naming)
+                try:
+                    if candidate.resolve() == source_resolved:
+                        continue
+                except OSError:
+                    if candidate == source_path:
+                        continue
+                if candidate.is_file():
+                    return candidate
+    return None

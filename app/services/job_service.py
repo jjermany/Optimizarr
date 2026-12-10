@@ -41,6 +41,7 @@ def _profile_snapshot(profile: LibraryProfile | None) -> str | None:
             'schedule_end_hour': profile.schedule_end_hour,
             'schedule_policy': profile.schedule_policy.value,
             'output_suffix': resolution_suffix(profile.target_resolution),
+            'legacy_output_suffix': str(getattr(profile, 'output_suffix', '') or ''),
             'output_naming': normalize_output_naming(getattr(profile, 'output_naming', None)),
             'output_conflict_policy': profile.output_conflict_policy.value,
             'av1_fallback_codec': profile.av1_fallback_codec.value,

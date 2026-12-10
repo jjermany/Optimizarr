@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from enum import Enum
 
-from sqlalchemy import Boolean, DateTime, Enum as SqlEnum, ForeignKey, Integer, String
+from sqlalchemy import Boolean, DateTime, Enum as SqlEnum, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -122,6 +122,9 @@ class LibraryProfile(Base):
     output_suffix: Mapped[str] = mapped_column(String(64), default='-1080p', nullable=False)
     # 'clean' strips source release tags from output names; 'source' keeps them.
     output_naming: Mapped[str] = mapped_column(String(16), default='clean', nullable=False)
+    # JSON list of suffixes used for earlier target resolutions; outputs with
+    # these suffixes are never treated as new sources.
+    known_output_suffixes: Mapped[str] = mapped_column(Text, default='[]', nullable=False)
     output_conflict_policy: Mapped[OutputConflictPolicyEnum] = mapped_column(
         SqlEnum(OutputConflictPolicyEnum),
         default=OutputConflictPolicyEnum.skip,

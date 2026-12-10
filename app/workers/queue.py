@@ -34,7 +34,12 @@ from app.services.optimization_service import (
     stop_active_ffmpeg,
 )
 from app.services.realtime_service import broker
-from app.services.output_naming import output_path_for_source, resolution_suffix, target_satisfying_suffixes
+from app.services.output_naming import (
+    existing_output_for_source,
+    output_path_for_source,
+    resolution_suffix,
+    target_satisfying_suffixes,
+)
 
 stop_event = Event()
 _pool_lock = Lock()
@@ -204,7 +209,27 @@ def _apply_output_conflict_policy(job: Job, snapshot: dict) -> bool:
         return False
 
     if not output_path.exists():
-        return True
+        if policy == 'rename':
+            # Rename keeps every version, so an older-named output is no conflict.
+            return True
+        earlier_output = existing_output_for_source(
+            source_path,
+            output_path.suffix.lstrip('.'),
+            snapshot.get('target_resolution'),
+            snapshot.get('legacy_output_suffix'),
+        )
+        if earlier_output is None:
+            return True
+        if policy == 'overwrite':
+            # Replace the output written under an older name (naming style or
+            # custom suffix) in place, instead of adding a second copy.
+            job.output_path = str(earlier_output)
+            snapshot['resolved_output_path'] = job.output_path
+            job.profile_snapshot_json = json.dumps(snapshot)
+            return True
+        job.status = 'skipped'
+        job.error_message = 'Output exists'
+        return False
 
     if policy == 'overwrite':
         # Don't delete the existing output up front: if the encode fails it
