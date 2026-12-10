@@ -34,6 +34,7 @@ from app.services.optimization_service import (
     stop_active_ffmpeg,
 )
 from app.services.realtime_service import broker
+from app.services.output_naming import output_path_for_source
 
 stop_event = Event()
 _pool_lock = Lock()
@@ -133,7 +134,7 @@ def _preflight_output_path(job: Job, snapshot: dict) -> str:
     output_suffix = str(snapshot.get('output_suffix') or '-1080p')
     container = str(snapshot.get('container') or '').strip().lstrip('.')
     extension = container or source.suffix.lstrip('.') or 'mkv'
-    return str(source.with_name(f'{source.stem}{output_suffix}.{extension}'))
+    return str(output_path_for_source(source, output_suffix, extension, snapshot.get('output_naming')))
 
 
 def _cache_free_bytes(settings: Settings) -> int:

@@ -13,6 +13,7 @@ import time
 from typing import Any, Callable
 
 from app.core.security import coerce_workspace_root
+from app.services.output_naming import output_path_for_source
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +159,7 @@ def _output_paths(input_path: str, profile: dict[str, Any], workspace_path: Path
     else:
         container = _container_from_profile(profile)
         output_suffix = str(profile.get('output_suffix') or '-1080p')
-        final_output_path = source.with_name(f'{source.stem}{output_suffix}.{container}')
+        final_output_path = output_path_for_source(source, output_suffix, container, profile.get('output_naming'))
     partial_output_path = workspace_path / f'output.partial.{container}'
     return final_output_path, partial_output_path
 

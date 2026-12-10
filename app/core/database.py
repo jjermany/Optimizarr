@@ -262,6 +262,14 @@ def init_db() -> None:
             'output_conflict_policy',
             "output_conflict_policy VARCHAR(9) NOT NULL DEFAULT 'skip'",
         )
+        # Existing profiles keep their original naming on upgrade; new
+        # profiles get the model default ('clean').
+        _add_column_if_missing(
+            connection,
+            'library_profiles',
+            'output_naming',
+            "output_naming VARCHAR(16) NOT NULL DEFAULT 'source'",
+        )
         _add_column_if_missing(
             connection,
             'library_profiles',

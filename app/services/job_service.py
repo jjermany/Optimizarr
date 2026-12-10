@@ -12,6 +12,7 @@ from app.models.library import Library, LibraryProfile
 from app.models.settings import Settings
 from app.services import optimization_service
 from app.services.job_timing_service import reset_encode_timing, stop_encode_timing
+from app.services.output_naming import normalize_output_naming
 from app.services.movie_edition import movie_path_edition, split_movie_edition
 
 TERMINAL_STATUSES = {'complete', 'failed', 'skipped', 'cancelled'}
@@ -40,6 +41,7 @@ def _profile_snapshot(profile: LibraryProfile | None) -> str | None:
             'schedule_end_hour': profile.schedule_end_hour,
             'schedule_policy': profile.schedule_policy.value,
             'output_suffix': profile.output_suffix,
+            'output_naming': normalize_output_naming(getattr(profile, 'output_naming', None)),
             'output_conflict_policy': profile.output_conflict_policy.value,
             'av1_fallback_codec': profile.av1_fallback_codec.value,
             'preferred_video_encoder': profile.preferred_video_encoder.value,

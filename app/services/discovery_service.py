@@ -34,6 +34,7 @@ from app.services.optimization_service import (
 )
 from app.services.realtime_service import broker
 from app.workers.queue import is_queue_paused
+from app.services.output_naming import normalize_output_naming, output_path_for_source
 
 try:
     from watchdog.events import FileSystemEventHandler
@@ -691,6 +692,7 @@ def _discovery_signature(profile: LibraryProfile) -> str:
     payload = {
         'download_enabled': bool(getattr(profile, 'download_enabled', False)),
         'output_suffix': str(getattr(profile, 'output_suffix', '') or ''),
+        'output_naming': normalize_output_naming(getattr(profile, 'output_naming', None)),
         'container': str(getattr(profile, 'container', '') or ''),
         'target_resolution': int(getattr(profile, 'target_resolution', 1080) or 1080),
         'minimum_source_resolution': int(getattr(profile, 'minimum_source_resolution', 2160) or 2160),
@@ -860,7 +862,12 @@ def _prepare_probe_candidate(
         return None
 
     container = str(profile.container.value if hasattr(profile.container, 'value') else profile.container).lower().strip('.')
-    output_path = media_file.with_name(f'{media_file.stem}{profile.output_suffix}.{container}')
+    output_path = output_path_for_source(
+        media_file,
+        str(profile.output_suffix or ''),
+        container,
+        getattr(profile, 'output_naming', None),
+    )
     if output_path.exists():
         return None
     if find_existing_target_artifact_for_identity(

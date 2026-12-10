@@ -745,6 +745,14 @@ def test_create_update_delete_library_and_profile_endpoints(monkeypatch, tmp_pat
         assert profile_response.json()['minimum_source_resolution'] == 2160
         assert profile_response.json()['schedule_policy'] == 'finish_current'
         assert profile_response.json()['output_conflict_policy'] == 'skip'
+        # New profiles default to clean output names.
+        assert profile_response.json()['output_naming'] == 'clean'
+
+        naming_response = client.put(f'/libraries/{library_id}/profile', json={'output_naming': 'source'})
+        assert naming_response.status_code == 200
+        assert naming_response.json()['output_naming'] == 'source'
+        assert client.put(f'/libraries/{library_id}/profile', json={'output_naming': 'fancy'}).status_code == 422
+        assert client.put(f'/libraries/{library_id}/profile', json={'output_naming': 'clean'}).json()['output_naming'] == 'clean'
 
         low_crf_response = client.put(f'/libraries/{library_id}/profile', json={'bitrate_mode': 'vbr_crf', 'crf': 17})
         assert low_crf_response.status_code == 422

@@ -120,6 +120,8 @@ class LibraryProfile(Base):
         nullable=False,
     )
     output_suffix: Mapped[str] = mapped_column(String(64), default='-1080p', nullable=False)
+    # 'clean' strips source release tags from output names; 'source' keeps them.
+    output_naming: Mapped[str] = mapped_column(String(16), default='clean', nullable=False)
     output_conflict_policy: Mapped[OutputConflictPolicyEnum] = mapped_column(
         SqlEnum(OutputConflictPolicyEnum),
         default=OutputConflictPolicyEnum.skip,

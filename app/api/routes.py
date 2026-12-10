@@ -1,3 +1,4 @@
+from typing import Literal
 import os
 import logging
 import json
@@ -82,6 +83,7 @@ from app.services.monitoring_service import (
 from app.services.realtime_service import broker, next_message
 from app.services.discovery_service import scan_enabled_libraries, scan_library
 from app.services.recovery_service import requeue_interrupted_job, run_startup_recovery, run_workspace_cleanup
+from app.services.output_naming import normalize_output_naming
 from app.workers import queue as worker_queue
 
 router = APIRouter()
@@ -1229,6 +1231,7 @@ class LibraryProfileResponse(BaseModel):
     schedule_end_hour: int
     schedule_policy: SchedulePolicyEnum
     output_suffix: str
+    output_naming: Literal['clean', 'source'] = 'source'
     output_conflict_policy: OutputConflictPolicyEnum
     av1_fallback_codec: CodecEnum
     preferred_video_encoder: PreferredEncoderEnum
@@ -1259,6 +1262,7 @@ class LibraryProfileResponse(BaseModel):
             schedule_end_hour=profile.schedule_end_hour,
             schedule_policy=profile.schedule_policy,
             output_suffix=profile.output_suffix,
+            output_naming=normalize_output_naming(getattr(profile, 'output_naming', None)),
             output_conflict_policy=profile.output_conflict_policy,
             av1_fallback_codec=profile.av1_fallback_codec,
             preferred_video_encoder=profile.preferred_video_encoder,
@@ -1298,6 +1302,7 @@ class LibraryProfileUpdateRequest(BaseModel):
     schedule_end_hour: int | None = Field(default=None, ge=0, le=23)
     schedule_policy: SchedulePolicyEnum | None = None
     output_suffix: str | None = None
+    output_naming: Literal['clean', 'source'] | None = None
     output_conflict_policy: OutputConflictPolicyEnum | None = None
     av1_fallback_codec: CodecEnum | None = None
     preferred_video_encoder: PreferredEncoderEnum | None = None

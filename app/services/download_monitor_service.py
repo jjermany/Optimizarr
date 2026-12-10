@@ -39,6 +39,7 @@ from app.services.optimization_service import (
     stop_active_ffmpeg,
 )
 from app.services.realtime_service import broker
+from app.services.output_naming import output_path_for_source
 
 logger = logging.getLogger(__name__)
 
@@ -1155,7 +1156,7 @@ def _download_import_destination(source_path: str, profile: LibraryProfile) -> P
     source = Path(source_path)
     container = str(_profile_value(getattr(profile, 'container', None), 'mkv') or 'mkv').lower().strip('.')
     output_suffix = str(getattr(profile, 'output_suffix', '-1080p') or '-1080p')
-    return source.with_name(f'{source.stem}{output_suffix}.{container}')
+    return output_path_for_source(source, output_suffix, container, getattr(profile, 'output_naming', None))
 
 
 def _skip_policy_existing_output(source_path: str, profile: LibraryProfile) -> Path | None:
@@ -4541,11 +4542,10 @@ def _import_file(
             outcome = 'skip'
         else:
             if dest.exists() and policy == 'rename':
-                source = Path(dj.source_file_path)
-                container = str(_profile_value(getattr(profile, 'container', None), 'mkv') or 'mkv').lower().strip('.')
+                base_dest = dest
                 version = 2
                 while dest.exists():
-                    dest = source.with_name(f'{source.stem}{profile.output_suffix}-v{version}.{container}')
+                    dest = base_dest.with_name(f'{base_dest.stem}-v{version}{base_dest.suffix}')
                     version += 1
             # policy=overwrite: the new file is os.replace()d over dest, so the
             # existing output survives intact if placement fails part-way.
