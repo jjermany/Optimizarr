@@ -840,6 +840,11 @@ def _run_ffmpeg(
     active_position_offset: float = 0.0,
 ) -> tuple[int | None, float, float | None, bool, list[str]]:
     job_tag = f'job {job_id}' if job_id is not None else 'adhoc'
+    if should_cancel and should_cancel():
+        # Stopped between attempts (e.g. paused or discarded while an earlier
+        # encoder was failing over): don't start another ffmpeg.
+        logger.info('[%s] Not starting FFmpeg: job was stopped', job_tag)
+        return None, 0.0, None, True, []
     logger.info('[%s] Running FFmpeg command: %s', job_tag, ' '.join(ffmpeg_command))
     try:
         process = subprocess.Popen(

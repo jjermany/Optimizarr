@@ -77,7 +77,12 @@ def _should_cancel(db: Session, job_id: int) -> bool:
     if stop_event.is_set():
         return True
     job = db.query(Job).filter(Job.id == job_id).first()
-    return job is None or bool(job.cancel_requested)
+    if job is None or bool(job.cancel_requested):
+        return True
+    # API actions such as pause, discard-progress and cancel-to-queue change the
+    # status and stop ffmpeg. Treat that as a stop so the encoder fallback chain
+    # doesn't launch another ffmpeg for a job that is no longer running.
+    return job.status not in {'starting', 'preflight', 'running'}
 
 
 def _mark_finished(job: Job) -> None:

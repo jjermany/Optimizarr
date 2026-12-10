@@ -1838,3 +1838,18 @@ def test_scan_pause_is_lifted_by_scan_resume():
     queue.pause_queue(reason='manual_scan')
     queue.resume_queue(reason='manual_scan')
     assert queue.is_queue_paused() is False
+
+
+def test_should_cancel_when_api_moves_job_out_of_running():
+    with SessionLocal() as db:
+        db.query(Job).delete()
+        job = Job(input_path='/media/cancel-check.mkv', status='running')
+        db.add(job)
+        db.commit()
+        assert queue._should_cancel(db, job.id) is False
+        # Discard-progress / pause / requeue change the status and kill ffmpeg;
+        # the fallback chain must stop instead of launching another encoder.
+        for status in ('cancelled', 'paused', 'paused_schedule', 'queued', 'aborting'):
+            job.status = status
+            db.commit()
+            assert queue._should_cancel(db, job.id) is True, status

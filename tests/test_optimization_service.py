@@ -1821,3 +1821,14 @@ def test_commit_output_file_same_filesystem_replace_failure_returns_false(monkey
     monkeypatch.setattr(optimization_service.os, 'replace', fail_replace)
 
     assert optimization_service._commit_output_file(partial, final, 6) is False
+
+
+def test_run_ffmpeg_does_not_launch_when_already_cancelled(monkeypatch):
+    from app.services import optimization_service as svc
+    launched = []
+    monkeypatch.setattr(svc.subprocess, 'Popen', lambda *a, **k: launched.append(a) or (_ for _ in ()).throw(AssertionError('launched')))
+    rc, processed, fps, was_cancelled, lines = svc._run_ffmpeg(
+        5, ['ffmpeg', '-i', 'x'], 100.0, None, lambda: True,
+    )
+    assert launched == []
+    assert was_cancelled is True
