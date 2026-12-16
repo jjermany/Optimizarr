@@ -12,6 +12,7 @@ from app.models.library import Library, LibraryProfile
 from app.models.settings import Settings
 from app.services import optimization_service
 from app.services.job_timing_service import reset_encode_timing, stop_encode_timing
+from app.services.media_extras import has_extra_suffix
 from app.services.output_naming import normalize_output_naming, resolution_suffix, target_satisfying_suffixes
 from app.services.movie_edition import movie_path_edition, split_movie_edition
 
@@ -865,6 +866,9 @@ def find_existing_target_artifact_for_identity(
 
     for candidate in parent.iterdir():
         if not candidate.is_file() or candidate.suffix.lower() not in _VIDEO_SUFFIXES:
+            continue
+        # A trailer shares the movie's title and year but is not a copy of it.
+        if has_extra_suffix(candidate):
             continue
         try:
             if source_resolved is not None and candidate.resolve() == source_resolved:

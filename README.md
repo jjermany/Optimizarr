@@ -7,7 +7,7 @@ Optimizarr is an automated media optimization service with a web UI. It discover
 - Library management for media folders under `MEDIA_ROOT` (recommended: `/data`)
 - Configurable per-library encoding profiles (codec, CRF/CBR, resolution, schedule)
 - Job queue with pause / resume / cancel / retry / abort controls
-- Manual and automatic library scanning
+- Manual and automatic library scanning (trailers and extras such as `Movie-trailer.mkv` or `Trailers/` are ignored)
 - Startup and on-demand recovery workflow
 - Email notification settings + test trigger
 - Real-time WebSocket event stream for UI updates
