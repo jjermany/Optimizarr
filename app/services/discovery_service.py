@@ -25,6 +25,7 @@ from app.services.job_service import (
     has_completed_job_for_identity,
     job_exists_for_source,
 )
+from app.services.media_extras import has_extra_suffix, is_extra_media_file, is_extras_directory_name
 from app.services.movie_edition import movie_path_edition
 from app.services.optimization_service import (
     dimensions_match_target_box,
@@ -661,6 +662,8 @@ def _has_existing_target_sdr_sibling(media_file: Path, target_resolution: int) -
     for sibling in media_file.parent.iterdir():
         if sibling == media_file or not sibling.is_file() or sibling.suffix.lower() not in MEDIA_SUFFIXES:
             continue
+        if has_extra_suffix(sibling):
+            continue
         if not _is_same_release_family(media_file, sibling):
             continue
 
@@ -742,20 +745,27 @@ def _iter_media_file_states(library_path: Path):
     if not library_path.exists():
         return
 
-    stack = [library_path]
+    # Depth 0 is the library root. Extras folders (Trailers/, Featurettes/...)
+    # live inside a movie/show folder, so they are only skipped below depth 0;
+    # a same-named folder directly under the root is a category of real media.
+    stack = [(library_path, 0)]
     while stack:
-        current = stack.pop()
+        current, depth = stack.pop()
         try:
             with os.scandir(current) as entries:
                 for entry in entries:
                     try:
                         if entry.is_dir(follow_symlinks=False):
-                            stack.append(Path(entry.path))
+                            if depth > 0 and is_extras_directory_name(entry.name):
+                                continue
+                            stack.append((Path(entry.path), depth + 1))
                             continue
                         if not entry.is_file(follow_symlinks=False):
                             continue
                         path = Path(entry.path)
                         if path.suffix.lower() not in MEDIA_SUFFIXES:
+                            continue
+                        if has_extra_suffix(path):
                             continue
                         if _is_commit_temp_file(path):
                             _remove_if_stale_temp_file(path, entry.stat(follow_symlinks=False))
@@ -863,6 +873,8 @@ def _prepare_probe_candidate(
 ) -> DiscoveryProbeCandidate | None:
     if _is_commit_temp_file(media_file):
         return None
+    if is_extra_media_file(media_file, getattr(library, 'path', None)):
+        return None
     target_resolution = int(getattr(profile, 'target_resolution', 1080) or 1080)
     legacy_suffix = getattr(profile, 'output_suffix', None)
     known_suffixes = getattr(profile, 'known_output_suffixes', None)
@@ -893,6 +905,7 @@ def _prepare_probe_candidate(
             edition = movie_path_edition(str(media_file))
             for sibling in media_file.parent.iterdir():
                 if (sibling != media_file
+                        and not has_extra_suffix(sibling)
                         and sibling.stem.startswith(title_prefix)
                         and sibling.stem.endswith(satisfying_suffixes)
                         and sibling.suffix.lower() == f'.{container}'
