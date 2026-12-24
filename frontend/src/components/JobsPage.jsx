@@ -604,6 +604,16 @@ const QueueEncodeRow = memo(function QueueEncodeRow({ job, libName, actionPendin
           {isRunning && job.fps != null && <span>{job.fps.toFixed(1)} fps</span>}
           {isRunning && eta && <span>{eta}</span>}
         </div>
+        {/* The Source and Encoder columns only appear on very wide screens;
+            repeat them here so they are never hidden entirely. */}
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 2xl:hidden">
+          <span>{formatResolution(job.source_resolution)} · {formatHdrIndicator(job.source_is_hdr)}</span>
+          {job.encoder_used && (
+            <span className={job.hwaccel_used ? 'font-medium text-cyan-400' : 'text-slate-400'}>
+              {job.encoder_used}{job.hwaccel_used ? ' (HW)' : ' (software)'}
+            </span>
+          )}
+        </div>
       </td>
       <td className="px-4 py-2.5 align-top">
         <div className="flex flex-wrap gap-1.5">
