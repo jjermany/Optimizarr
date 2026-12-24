@@ -23,8 +23,19 @@ if [ -n "${PUID:-}" ] && [ "$(id -u)" = "0" ]; then
         fi
     done
 
-    echo "entrypoint: running as uid=$PUID gid=$PGID groups=$groups"
-    exec setpriv --reuid="$PUID" --regid="$PGID" --groups="$groups" --inh-caps=-all -- "$@"
+    # Capabilities granted with --cap-add are lost when leaving root. Carry
+    # PERFMON across as an ambient capability so intel_gpu_top (dashboard GPU
+    # usage) keeps working. The probe fails harmlessly when the container was
+    # started without --cap-add=PERFMON, and we drop everything as before.
+    cap_args="--inh-caps=-all"
+    if setpriv --reuid="$PUID" --regid="$PGID" --groups="$groups" \
+        --inh-caps=-all,+perfmon --ambient-caps=+perfmon -- true 2>/dev/null; then
+        cap_args="--inh-caps=-all,+perfmon --ambient-caps=+perfmon"
+    fi
+
+    echo "entrypoint: running as uid=$PUID gid=$PGID groups=$groups caps=${cap_args}"
+    # shellcheck disable=SC2086  # cap_args is intentionally word-split
+    exec setpriv --reuid="$PUID" --regid="$PGID" --groups="$groups" $cap_args -- "$@"
 fi
 
 exec "$@"
