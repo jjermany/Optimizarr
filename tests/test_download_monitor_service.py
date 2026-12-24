@@ -6656,6 +6656,53 @@ def test_reconcile_waiting_encode_leaves_healthy_rows(tmp_path):
         assert db.get(DownloadJob, dj_id).status == DownloadJobStatus.waiting_encode.value
 
 
+def test_fallback_requeues_reused_paused_encode(monkeypatch, tmp_path):
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 2160)
+    monkeypatch.setattr('app.services.download_monitor_service.is_hdr_video', lambda _path: False)
+    source = str(tmp_path / 'Paused.Movie.2025.mkv')
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(Job).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+        library = _seed_library_with_profile(db)
+        paused = Job(
+            input_path=source,
+            status='paused',
+            library_id=library.id,
+            progress_percent=40,
+            resume_position_seconds=120,
+        )
+        db.add(paused)
+        dj = DownloadJob(
+            library_id=library.id,
+            source_file_path=source,
+            status=DownloadJobStatus.searching.value,
+        )
+        db.add(dj)
+        db.commit()
+        paused_id = paused.id
+
+        _fallback_to_encode(db, dj, library, library.profile)
+        db.refresh(dj)
+        job = db.get(Job, paused_id)
+
+        assert dj.status == DownloadJobStatus.waiting_encode.value
+        assert dj.encode_job_id == paused_id
+        assert job.status == 'queued'
+        assert job.resume_position_seconds == 120
+
+
+def test_reconcile_waiting_encode_leaves_paused_linked_encode(tmp_path):
+    # A pause made after the hand-off is the user's choice; do not undo it.
+    dms, dj_id, _ = _reconcile_fixture(tmp_path, linked_status='paused')
+    with SessionLocal() as db:
+        assert dms.reconcile_waiting_encode_downloads(db) == 0
+        dj = db.get(DownloadJob, dj_id)
+        assert db.get(Job, dj.encode_job_id).status == 'paused'
+
+
 def test_place_downloaded_file_same_hardlink_leaves_no_temp(tmp_path):
     from app.services.download_monitor_service import _place_downloaded_file
     video = tmp_path / 'downloads' / 'Movie.2020.mkv'

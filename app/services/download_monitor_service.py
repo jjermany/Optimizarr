@@ -27,6 +27,7 @@ from app.services.job_service import (
     create_job,
     find_existing_target_artifact_for_identity,
     media_identity_key,
+    resume_job,
 )
 from app.services.movie_edition import movie_path_edition, split_movie_edition
 from app.services.optimization_service import (
@@ -5055,6 +5056,27 @@ _fallback_in_progress_lock = threading.Lock()
 _ENCODE_TERMINAL_STATUSES = {'complete', 'failed', 'skipped', 'cancelled'}
 
 
+def _requeue_paused_fallback_encode(db: Session, encode_job) -> None:
+    """Re-queue a paused encode job that a download row was just handed to.
+
+    create_job reuses any unfinished encode job for the same source. If that
+    job was paused earlier, nothing would ever start it and the download row
+    would wait forever. Only called at hand-off, so a pause the user makes
+    afterwards is respected. Schedule pauses resume on their own.
+    """
+    if getattr(encode_job, 'status', None) != 'paused':
+        return
+    resumed = resume_job(db, encode_job.id)
+    if resumed is None:
+        return
+    logger.info('Re-queued paused encode job %s for download fallback', resumed.id)
+    broker.publish_job_update(
+        {'id': resumed.id, 'status': resumed.status, 'source_path': resumed.source_path},
+        throttle_progress=False,
+    )
+    broker.publish_system_event('job_resumed', job_id=resumed.id)
+
+
 def reconcile_waiting_encode_downloads(db: Session) -> int:
     """Repair waiting_encode rows whose encode job is gone, terminal or unlinked.
 
@@ -5091,6 +5113,7 @@ def reconcile_waiting_encode_downloads(db: Session) -> int:
             logger.info('Reconcile: relinking waiting_encode download job %s to encode job %s', dj.id, live.id)
             dj.encode_job_id = live.id
             db.commit()
+            _requeue_paused_fallback_encode(db, live)
             _publish_download_job(dj)
             changed += 1
             continue
@@ -5239,6 +5262,7 @@ def _fallback_to_encode_inner(db: Session, dj: DownloadJob, library: Library, pr
             dj.encode_job_id = encode_job.id
         db.commit()
         db.refresh(dj)
+        _requeue_paused_fallback_encode(db, encode_job)
         _publish_download_job(dj)
         broker.publish_notification(
             f'Download attempts exhausted for {Path(dj.source_file_path).name}; source encode queued'

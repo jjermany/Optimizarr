@@ -22,6 +22,20 @@ describe('describeWaitingEncode', () => {
     );
   });
 
+  it('offers a resume for a manually paused encode', () => {
+    const jobs = new Map([[11, { id: 11, status: 'paused' }]]);
+    const note = describeWaitingEncode(dj, jobs, new Map(), null);
+    expect(note.text).toBe('Encode #11 is paused.');
+    expect(note.resumeJobId).toBe(11);
+  });
+
+  it('does not offer a resume for a schedule pause', () => {
+    const jobs = new Map([[11, { id: 11, status: 'paused_schedule' }]]);
+    const note = describeWaitingEncode(dj, jobs, new Map(), null);
+    expect(note.text).toMatch(/paused by the library schedule/);
+    expect(note.resumeJobId).toBeUndefined();
+  });
+
   it('falls back to a same-source job when the link is stale', () => {
     const bySource = new Map([[dj.source_file_path, { id: 12, status: 'queued' }]]);
     const worker = { hold_reasons: {}, active_job_ids: [99], workers_allowed: true };

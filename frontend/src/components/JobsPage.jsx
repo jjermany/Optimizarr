@@ -119,6 +119,21 @@ function DownloadProgress({ job, compact = false }) {
 
 const RESETTABLE_DOWNLOAD_STATUSES = new Set(['checking', 'searching', 'queued', 'paused', 'downloading', 'repairing', 'unpacking', 'moving', 'stalled', 'importing', 'waiting_encode']);
 
+function ResumeEncodeButton({ waitNote, actionPending, encodeActionPending, onJobAction }) {
+  if (waitNote?.resumeJobId == null || !onJobAction) return null;
+  return (
+    <Btn
+      size="sm"
+      variant="success"
+      disabled={Boolean(actionPending) || Boolean(encodeActionPending)}
+      title="Resume the paused encode this download is waiting on"
+      onClick={() => onJobAction('start', waitNote.resumeJobId)}
+    >
+      {encodeActionPending === 'start' ? 'Working…' : 'Resume Encode'}
+    </Btn>
+  );
+}
+
 function ResetSearchButton({ dj, actionPending, onCancel }) {
   // For a row already handed to the encoder, re-searching is a secondary
   // option, not the main action, so don't style it as a destructive primary.
@@ -157,7 +172,10 @@ export function describeWaitingEncode(dj, jobsById, jobsBySource, workerStatus) 
       : `Encode #${linked.id} queued; starting shortly.` };
   }
   if (['starting', 'preflight'].includes(status)) return { tone: 'info', text: `Encode #${linked.id} is starting…` };
-  if (status === 'paused' || status === 'paused_schedule') return { tone: 'warn', text: `Encode #${linked.id} is paused.` };
+  if (status === 'paused_schedule') return { tone: 'warn', text: `Encode #${linked.id} is paused by the library schedule; it resumes when the window opens.` };
+  // The queue hides the paused encode row behind this one, so offer the
+  // resume here; otherwise the row is a dead end.
+  if (status === 'paused') return { tone: 'warn', text: `Encode #${linked.id} is paused.`, resumeJobId: linked.id };
   if (TERMINAL_STATUSES.has(status)) return { tone: 'warn', text: `Encode #${linked.id} ended (${status}). This row closes automatically.` };
   return { tone: 'info', text: `Encode #${linked.id}: ${status.replace(/_/g, ' ')}` };
 }
@@ -200,7 +218,7 @@ function WorkerStatusBanner({ workerStatus, queuedEncodeCount }) {
   );
 }
 
-const QueueDownloadCard = memo(function QueueDownloadCard({ dj, libName, actionPending, nowMs, waitNote, onCancel, onRetry, onDelete, onReview }) {
+const QueueDownloadCard = memo(function QueueDownloadCard({ dj, libName, actionPending, encodeActionPending, nowMs, waitNote, onCancel, onRetry, onDelete, onReview, onJobAction }) {
   const { year } = extractTitleYear(dj.source_file_path);
   const title = getDisplayTitle(dj.source_file_path);
   const elapsedStart = dj.download_started_at ?? dj.created_at;
@@ -249,6 +267,7 @@ const QueueDownloadCard = memo(function QueueDownloadCard({ dj, libName, actionP
       {dj.error_message && <p className="mt-2.5 text-xs text-red-400">{dj.error_message}</p>}
       {dj.status === 'needs_review' && <DownloadReviewActions dj={dj} actionPending={actionPending} onReview={onReview} />}
       <MobileActionMenu>
+        <ResumeEncodeButton waitNote={waitNote} actionPending={actionPending} encodeActionPending={encodeActionPending} onJobAction={onJobAction} />
         {RESETTABLE_DOWNLOAD_STATUSES.has(dj.status) && (
           <ResetSearchButton dj={dj} actionPending={actionPending} onCancel={onCancel} />
         )}
@@ -362,7 +381,7 @@ const QueueEncodeCard = memo(function QueueEncodeCard({ job, libName, actionPend
   );
 });
 
-const QueueDownloadRow = memo(function QueueDownloadRow({ dj, libName, actionPending, nowMs, waitNote, onCancel, onRetry, onDelete, onReview }) {
+const QueueDownloadRow = memo(function QueueDownloadRow({ dj, libName, actionPending, encodeActionPending, nowMs, waitNote, onCancel, onRetry, onDelete, onReview, onJobAction }) {
   const [reviewOpen, setReviewOpen] = useState(false);
   const { year } = extractTitleYear(dj.source_file_path);
   const title = getDisplayTitle(dj.source_file_path);
@@ -440,6 +459,7 @@ const QueueDownloadRow = memo(function QueueDownloadRow({ dj, libName, actionPen
               Review Match
             </Btn>
           )}
+          <ResumeEncodeButton waitNote={waitNote} actionPending={actionPending} encodeActionPending={encodeActionPending} onJobAction={onJobAction} />
           {RESETTABLE_DOWNLOAD_STATUSES.has(dj.status) && (
             <ResetSearchButton dj={dj} actionPending={actionPending} onCancel={onCancel} />
           )}
@@ -1290,6 +1310,8 @@ function JobsPage({
                   <QueueDownloadCard
                     key={item._logicalKey}
                     waitNote={waitNotesByDownloadId[item.id]}
+                    encodeActionPending={pendingJobActions[waitNotesByDownloadId[item.id]?.resumeJobId]}
+                    onJobAction={onJobAction}
                     dj={item}
                     libName={libNameFor(item.library_id)}
                     actionPending={pendingDownloadActions[item.id]}
@@ -1341,6 +1363,8 @@ function JobsPage({
                       <QueueDownloadRow
                         key={item._logicalKey}
                         waitNote={waitNotesByDownloadId[item.id]}
+                        encodeActionPending={pendingJobActions[waitNotesByDownloadId[item.id]?.resumeJobId]}
+                        onJobAction={onJobAction}
                         dj={item}
                         libName={libNameFor(item.library_id)}
                         actionPending={pendingDownloadActions[item.id]}
