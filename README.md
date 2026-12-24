@@ -264,3 +264,7 @@ docker exec optimizarr intel_gpu_top -J -s 250 -c 1
 ```
 
 If that prints JSON with an `engines` key the fallback metric collection is working. If `intel_gpu_top` prints nothing or an error, check that `/dev/dri` is passed through correctly.
+
+## License
+
+[MIT](LICENSE)
