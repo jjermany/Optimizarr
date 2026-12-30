@@ -125,6 +125,12 @@ _last_sab_orphan_cleanup_monotonic = 0.0
 # a restart a hash-less grab that was not matched yet stays unclaimed.
 _grab_evidence: dict[int, dict[str, object]] = {}
 _GRAB_CLAIM_CLOCK_SKEW_SECONDS = 60
+# A download client that could not be read is left alone for this long before
+# it is tried again, so an outage does not turn into repeated indexer searches.
+_CLIENT_UNREADABLE_WAIT_SECONDS = 300
+_client_unreadable_until: dict[str, float] = {}
+# SABnzbd jobs whose ownership claim could not be decided yet.
+_sab_claim_pending_job_ids: set[int] = set()
 _GRAB_CLAIM_WINDOW_SECONDS = 600
 # Finished-seed removal ("Remove completed") runs on its own short-lived
 # thread so slow qBittorrent calls never delay download progress polling.
@@ -613,6 +619,138 @@ def _remember_grab(dj: DownloadJob, client_type: str, existing_ids, started: flo
 _CLAIM_ID_FROM_GRAB_RESPONSE = 'grab_response'   # Prowlarr's grab call returned it
 _CLAIM_ID_FOUND_BY_MATCHING = 'matched'          # looked up in the client by title/time
 
+# Outcome of a claim attempt.
+_CLAIM_RECORDED = 'claimed'
+_CLAIM_NOT_YET = 'retry'    # may still succeed on a later poll (name not final, Prowlarr unreadable)
+_CLAIM_NEVER = 'never'      # this item cannot be tied to the job's grab
+
+_GRAB_EVIDENCE_MAX_AGE_SECONDS = 86400
+_CLAIM_VIDEO_EXTENSION_RE = re.compile(r'\.(?:mkv|mp4|avi|m4v|ts)$', re.IGNORECASE)
+_CLAIM_SITE_PREFIX_RE = re.compile(
+    r'^\s*\[?\s*www\.[a-z0-9-]+\.[a-z]{2,10}\s*\]?\s*[-–—_|:]*\s*', re.IGNORECASE,
+)
+
+
+def _claim_name_key(value: object) -> str:
+    """Release name key for claims: normalized, without one trailing video extension."""
+    return _normalize_release_key(_CLAIM_VIDEO_EXTENSION_RE.sub('', str(value or '').strip(), count=1))
+
+
+def _claim_title_identity(value: object) -> str | None:
+    """Strict identity of a name: movie + year, or show + season + episode."""
+    text = _CLAIM_SITE_PREFIX_RE.sub('', str(value or '').strip(), count=1)
+    text = _CLAIM_VIDEO_EXTENSION_RE.sub('', text, count=1).strip()
+    if not text:
+        return None
+    # media_identity_key() drops the last dotted part as a file extension.
+    return media_identity_key(f'{text}.mkv')
+
+
+def _matched_item_is_grabbed_release(
+    db: Session,
+    dj: DownloadJob,
+    client_type: str,
+    torrent: dict | None,
+    item_name: str | None,
+    *,
+    added_in_grab_window: bool,
+) -> bool:
+    """Whether an item found by matching is the release this job grabbed."""
+    matched_name = torrent.get('name') if isinstance(torrent, dict) else item_name
+    release_key = _claim_name_key(dj.release_name)
+    if release_key and _claim_name_key(matched_name) == release_key:
+        return True
+    if client_type != ownership.QBITTORRENT or not isinstance(torrent, dict) or not added_in_grab_window:
+        return False
+    # The client shows another name than the indexer did. Accept it only when
+    # it was added during the grab, sits in the category Prowlarr assigns to
+    # its own grabs, and is the same movie or episode. The category configured
+    # in Optimizarr is never part of this.
+    category = str(torrent.get('category') or '').strip().lower()
+    if not category:
+        return False
+    prowlarr_categories = ownership.prowlarr_qbt_categories(db)
+    if not prowlarr_categories or category not in prowlarr_categories:
+        return False
+    identity = _claim_title_identity(matched_name)
+    if not identity:
+        return False
+    return identity in {_claim_title_identity(dj.release_name), media_identity_key(dj.source_file_path)}
+
+
+def _try_claim_grabbed_client_item(
+    db: Session,
+    dj: DownloadJob,
+    qbt,
+    sab,
+    client_type: str,
+    client_id: str,
+    *,
+    found_by: str,
+    torrent: dict | None = None,
+    item_name: str | None = None,
+) -> str:
+    """Record ownership of a client item when this job's grab created it.
+
+    An item that was already in the client before the grab, or that cannot be
+    tied to the grab, is borrowed and is never recorded.
+
+    ``found_by`` says where the id came from. An id found by matching must
+    also be the release that was grabbed (see _matched_item_is_grabbed_release):
+    a fuzzy title match is good enough to import from, but not to claim. A
+    missing name is a mismatch.
+
+    Returns _CLAIM_RECORDED, _CLAIM_NOT_YET (worth another try on a later
+    poll) or _CLAIM_NEVER.
+    """
+    if found_by not in (_CLAIM_ID_FROM_GRAB_RESPONSE, _CLAIM_ID_FOUND_BY_MATCHING):
+        return _CLAIM_NEVER
+    evidence = _grab_evidence.get(dj.id)
+    normalized = ownership.normalize_client_id(client_type, client_id)
+    if not evidence or not normalized or evidence.get('client_type') != client_type:
+        return _CLAIM_NEVER
+    if normalized in evidence['ids']:
+        return _CLAIM_NEVER
+    if client_type == ownership.SABNZBD and not normalized.lower().startswith('sabnzbd_nzo'):
+        return _CLAIM_NEVER  # a guid/URL fallback from the grab response, not an NZO id
+    started = float(evidence['started'])
+    finished = float(evidence['finished'])
+    now = time.time()
+    if now > finished + _GRAB_EVIDENCE_MAX_AGE_SECONDS:
+        return _CLAIM_NEVER
+    added_on: float | None = None
+    if client_type == ownership.QBITTORRENT and isinstance(torrent, dict):
+        try:
+            added_on = float(torrent.get('added_on'))
+        except (TypeError, ValueError):
+            added_on = None
+    added_in_grab_window = False
+    if added_on is not None and added_on > 0:
+        # Prowlarr adds the torrent while the grab call is running.
+        if not (started - _GRAB_CLAIM_CLOCK_SKEW_SECONDS <= added_on <= finished + _GRAB_CLAIM_CLOCK_SKEW_SECONDS):
+            return _CLAIM_NEVER
+        added_in_grab_window = True
+    elif now > finished + _GRAB_CLAIM_WINDOW_SECONDS:
+        return _CLAIM_NEVER
+    if found_by == _CLAIM_ID_FOUND_BY_MATCHING and not _matched_item_is_grabbed_release(
+        db, dj, client_type, torrent, item_name, added_in_grab_window=added_in_grab_window,
+    ):
+        # The name may not be final yet (magnet metadata still loading) or
+        # Prowlarr may be unreadable right now.
+        return _CLAIM_NOT_YET
+    if qbt is None and client_type == ownership.QBITTORRENT:
+        qbt = download_client_service.get_or_create_qbt_settings(db)
+    if sab is None and client_type == ownership.SABNZBD:
+        sab = download_client_service.get_or_create_sab_settings(db)
+    settings = qbt if client_type == ownership.QBITTORRENT else sab
+    recorded = ownership.record_owned_item(
+        db,
+        client_type,
+        normalized,
+        category=download_client_service.configured_category(settings),
+    )
+    return _CLAIM_RECORDED if recorded else _CLAIM_NOT_YET
+
 
 def _claim_grabbed_client_item(
     db: Session,
@@ -626,56 +764,10 @@ def _claim_grabbed_client_item(
     torrent: dict | None = None,
     item_name: str | None = None,
 ) -> bool:
-    """Record ownership of a client item when this job's grab created it.
-
-    An item that was already in the client before the grab, or that cannot be
-    tied to the grab, is borrowed and is never recorded.
-
-    ``found_by`` says where the id came from. An id found by matching must
-    also carry the name of the release that was grabbed (``torrent['name']``
-    or ``item_name``): a fuzzy title match is good enough to import from, but
-    not to claim. A missing name is a mismatch.
-    """
-    if found_by not in (_CLAIM_ID_FROM_GRAB_RESPONSE, _CLAIM_ID_FOUND_BY_MATCHING):
-        return False
-    evidence = _grab_evidence.get(dj.id)
-    normalized = ownership.normalize_client_id(client_type, client_id)
-    if not evidence or not normalized or evidence.get('client_type') != client_type:
-        return False
-    if normalized in evidence['ids']:
-        return False
-    if client_type == ownership.SABNZBD and not normalized.lower().startswith('sabnzbd_nzo'):
-        return False  # a guid/URL fallback from the grab response, not an NZO id
-    matched_name = torrent.get('name') if isinstance(torrent, dict) else item_name
-    if found_by == _CLAIM_ID_FOUND_BY_MATCHING:
-        release_key = _normalize_release_key(dj.release_name)
-        if not release_key or _normalize_release_key(str(matched_name or '')) != release_key:
-            return False
-    if qbt is None and client_type == ownership.QBITTORRENT:
-        qbt = download_client_service.get_or_create_qbt_settings(db)
-    if sab is None and client_type == ownership.SABNZBD:
-        sab = download_client_service.get_or_create_sab_settings(db)
-    started = float(evidence['started'])
-    finished = float(evidence['finished'])
-    added_on: float | None = None
-    if client_type == ownership.QBITTORRENT and isinstance(torrent, dict):
-        try:
-            added_on = float(torrent.get('added_on'))
-        except (TypeError, ValueError):
-            added_on = None
-    if added_on is not None and added_on > 0:
-        # Prowlarr adds the torrent while the grab call is running.
-        if not (started - _GRAB_CLAIM_CLOCK_SKEW_SECONDS <= added_on <= finished + _GRAB_CLAIM_CLOCK_SKEW_SECONDS):
-            return False
-    elif time.time() > finished + _GRAB_CLAIM_WINDOW_SECONDS:
-        return False
-    settings = qbt if client_type == ownership.QBITTORRENT else sab
-    return ownership.record_owned_item(
-        db,
-        client_type,
-        normalized,
-        category=download_client_service.configured_category(settings),
-    )
+    """True when the item was recorded as owned. See _try_claim_grabbed_client_item."""
+    return _try_claim_grabbed_client_item(
+        db, dj, qbt, sab, client_type, client_id, found_by=found_by, torrent=torrent, item_name=item_name,
+    ) == _CLAIM_RECORDED
 
 
 def _mark_qbt_download(
@@ -702,13 +794,24 @@ def _mark_qbt_download(
         if info is None:
             return  # not visible in qBittorrent yet; a later poll retries
         if not ownership.qbt_torrent_is_owned(db, qbt, {**info, 'hash': normalized}):
-            logger.info(
-                'Download job %s: qBittorrent torrent %s was not added by Optimizarr; leaving its tags and category alone',
-                dj.id,
-                normalized,
+            # Not ours so far. A torrent this job's grab added may only become
+            # recognizable later (magnet metadata, Prowlarr back up), so the
+            # claim is tried again on each poll until it can no longer succeed.
+            outcome = _try_claim_grabbed_client_item(
+                db, dj, qbt, None, ownership.QBITTORRENT, normalized,
+                found_by=_CLAIM_ID_FOUND_BY_MATCHING, torrent=info,
             )
-            _tagged_job_ids.add(dj.id)
-            return
+            if outcome == _CLAIM_NOT_YET:
+                return
+            if outcome == _CLAIM_NEVER:
+                logger.info(
+                    'Download job %s: qBittorrent torrent %s was not added by Optimizarr; '
+                    'leaving its tags and category alone',
+                    dj.id,
+                    normalized,
+                )
+                _tagged_job_ids.add(dj.id)
+                return
     row = ownership.get_owned_item(db, ownership.QBITTORRENT, normalized)
     category = str(row.category or '').strip() if row is not None else ''
     if category:
@@ -724,6 +827,20 @@ def _mark_qbt_download(
 def _categorize_sab_download(db: Session, dj: DownloadJob, sab, nzo_id: str) -> None:
     """Set category/priority on a job's NZB, but only when our grab created it."""
     row = ownership.get_owned_item(db, ownership.SABNZBD, nzo_id)
+    if row is None:
+        # The job's name could not be read from SABnzbd just now: try again
+        # on later polls while the claim can still succeed.
+        outcome = _try_claim_grabbed_client_item(
+            db, dj, None, sab, ownership.SABNZBD, nzo_id,
+            found_by=_CLAIM_ID_FOUND_BY_MATCHING,
+            item_name=download_client_service.get_sab_item_name(sab, nzo_id),
+        )
+        if outcome == _CLAIM_NOT_YET:
+            _sab_claim_pending_job_ids.add(dj.id)
+            return
+        if outcome == _CLAIM_RECORDED:
+            row = ownership.get_owned_item(db, ownership.SABNZBD, nzo_id)
+    _sab_claim_pending_job_ids.discard(dj.id)
     if row is None:
         logger.info(
             'Download job %s: SABnzbd job %s was not added by this grab; leaving its category alone',
@@ -3471,6 +3588,25 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
         broker.publish_system_event('download_job_removed', download_job_id=download_job_id)
         return
 
+    # Check the download clients before asking the indexers anything: without
+    # a readable client nothing can be grabbed, and a grab needs a snapshot of
+    # what the client already holds.
+    qbt_ready, sab_ready = _readable_download_clients(qbt, sab)
+    excluded_for_job = _load_excluded_protocols(dj)
+    if not (qbt_ready and 'torrent' not in excluded_for_job) and not (
+        sab_ready and 'usenet' not in excluded_for_job
+    ):
+        unreadable = [
+            label for label, enabled, ready in (
+                ('qBittorrent', qbt.enabled, qbt_ready), ('SABnzbd', sab.enabled, sab_ready),
+            ) if enabled and not ready
+        ]
+        if unreadable:
+            _wait_for_unreachable_client(db, dj, ' and '.join(unreadable))
+            return
+    if dj.error_message and str(dj.error_message).endswith('unreachable; will retry'):
+        dj.error_message = None
+
     search_passes = _search_passes_for_job(dj, profile)
     dj.search_query = str(search_passes[0]['query'])
     dj.indexer_id = None
@@ -3592,8 +3728,8 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
         provisional_best = _select_best_release(
             list(candidate_pool_by_key.values()),
             profile,
-            qbt_enabled=qbt.enabled,
-            sab_enabled=sab.enabled,
+            qbt_enabled=qbt_ready,
+            sab_enabled=sab_ready,
             indexer_by_id=indexer_by_id,
             source_path=dj.source_file_path,
         )
@@ -3615,8 +3751,8 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
     best = _select_best_release(
         list(candidate_pool_by_key.values()),
         profile,
-        qbt_enabled=qbt.enabled,
-        sab_enabled=sab.enabled,
+        qbt_enabled=qbt_ready,
+        sab_enabled=sab_ready,
         indexer_by_id=indexer_by_id,
         source_path=dj.source_file_path,
     )
@@ -3678,7 +3814,8 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
     if str(best.get('protocol') or '').strip().lower() == 'torrent' and qbt.enabled:
         pre_grab_torrents = download_client_service.list_qbt_torrents(qbt)
         if pre_grab_torrents is None:
-            _defer_search_for_unreachable_client(db, dj, 'qBittorrent')
+            _note_client_unreadable(ownership.QBITTORRENT)
+            _wait_for_unreachable_client(db, dj, 'qBittorrent')
             return
         pre_grab_ids = frozenset(
             str(torrent.get('hash') or '').strip().lower()
@@ -3719,7 +3856,8 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
     if str(best.get('protocol') or '').strip().lower() == 'usenet' and sab.enabled:
         pre_grab_nzo_ids = download_client_service.list_sab_nzo_ids(sab)
         if pre_grab_nzo_ids is None:
-            _defer_search_for_unreachable_client(db, dj, 'SABnzbd')
+            _note_client_unreadable(ownership.SABNZBD)
+            _wait_for_unreachable_client(db, dj, 'SABnzbd')
             return
         pre_grab_ids = frozenset(pre_grab_nzo_ids)
         existing_nzo = (
@@ -3913,18 +4051,55 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
         _sync_sab_download_job_state_from_client(db, dj, sab)
 
 
-def _defer_search_for_unreachable_client(db: Session, dj: DownloadJob, client_label: str) -> None:
-    """Keep a job searching when the download client cannot be read.
+def _note_client_unreadable(client_type: str) -> None:
+    _client_unreadable_until[client_type] = time.monotonic() + _CLIENT_UNREADABLE_WAIT_SECONDS
+
+
+def _client_is_waiting(client_type: str) -> bool:
+    until = _client_unreadable_until.get(client_type)
+    return until is not None and time.monotonic() < until
+
+
+def _readable_download_clients(qbt, sab) -> tuple[bool, bool]:
+    """Which enabled download clients can be read right now: (qBittorrent, SABnzbd).
+
+    A client that failed is not asked again until its wait is over.
+    """
+    qbt_ready = False
+    if getattr(qbt, 'enabled', False) and not _client_is_waiting(ownership.QBITTORRENT):
+        if download_client_service.list_qbt_torrents(qbt) is None:
+            _note_client_unreadable(ownership.QBITTORRENT)
+        else:
+            qbt_ready = True
+    sab_ready = False
+    if getattr(sab, 'enabled', False) and not _client_is_waiting(ownership.SABNZBD):
+        if download_client_service.list_sab_nzo_ids(sab) is None:
+            _note_client_unreadable(ownership.SABNZBD)
+        else:
+            sab_ready = True
+    return qbt_ready, sab_ready
+
+
+def _wait_for_unreachable_client(db: Session, dj: DownloadJob, client_label: str) -> None:
+    """Keep a job searching, without searching, while its download client cannot be read.
 
     Without knowing what is already in the client, a grab could not be told
-    apart from another app's download, so nothing is grabbed until it answers.
+    apart from another app's download, so nothing is searched for or grabbed
+    until the client answers again. Called on every poll during the wait, so
+    it only writes when something changes.
     """
-    dj.error_message = f'{client_label} unreachable; will retry'
+    message = f'{client_label} unreachable; will retry'
+    if dj.error_message == message:
+        return
+    dj.error_message = message
     dj.created_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(dj)
     _publish_download_job(dj)
-    logger.warning('Download job %s: %s could not be read; deferring grab', dj.id, client_label)
+    logger.warning(
+        'Download job %s: %s could not be read; not searching until it answers (next try in about %d min)',
+        dj.id, client_label, _CLIENT_UNREADABLE_WAIT_SECONDS // 60,
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -4373,7 +4548,12 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
         # New/recovered SAB jobs are categorized at the moment they are linked.
         # After a process restart this in-memory set is empty, but reapplying
         # category/priority to every existing SAB row can perturb SAB's queue.
-        _categorized_sab_job_ids.add(dj.id)
+        # Only a job whose claim is still open (grabbed by this process, name
+        # not readable yet) is tried again.
+        if dj.id in _sab_claim_pending_job_ids:
+            _categorize_sab_download(db, dj, sab, dj.download_hash)
+        else:
+            _categorized_sab_job_ids.add(dj.id)
 
     if client_type == 'qbittorrent' and qbt.enabled and _qbt_hash_mismatches_tv_download_job(dj, qbt):
         logger.warning(

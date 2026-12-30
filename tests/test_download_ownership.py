@@ -1127,3 +1127,509 @@ def test_stale_job_statuses_cover_the_released_set():
     released = download_monitor_service._QBT_SEED_RELEASED_JOB_STATUSES
     assert released == {'complete', 'file_deleted', 'failed', 'timed_out'}
     assert timedelta(seconds=download_monitor_service._QBT_REMOVE_COMPLETED_INTERVAL_SECONDS) == timedelta(minutes=5)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# qBittorrent: our own torrent shown under another name than the indexer title
+# ─────────────────────────────────────────────────────────────────────────────
+
+_PROBE_RELEASE = {
+    'title': 'Probe.Movie.2025.1080p.WEB-DL', 'seeders': 9, 'size': 1000, 'protocol': 'torrent',
+    'guid': 'guid-probe', 'indexerId': 1,
+}
+_PROBE_NAMES = [
+    'Probe.Movie.2025.1080p.WEB-DL.mkv',                 # file extension added by the client
+    'www.Site.org - Probe.Movie.2025.1080p.WEB-DL',      # site prefix
+    'Probe Movie (2025) [1080p] [WEBRip]',               # different formatting
+]
+
+
+def _prowlarr_assigns(monkeypatch, category='prowlarr', readable=True):
+    monkeypatch.setattr(prowlarr_service, 'get_or_create_prowlarr_settings', lambda _db: SimpleNamespace(enabled=True))
+    monkeypatch.setattr(prowlarr_service, 'get_download_clients', lambda _s: [
+        {'implementation': 'QBittorrent', 'fields': [{'name': 'category', 'value': category}]},
+    ] if readable else [])
+    ownership.reset_caches()
+
+
+def _mark_recorder(monkeypatch):
+    marks = []
+    monkeypatch.setattr(
+        download_client_service, 'mark_qbt_torrent',
+        lambda _q, torrent_hash, *, category=None, max_attempts=5: marks.append((torrent_hash, category)) or True,
+    )
+    monkeypatch.setattr(
+        download_client_service, 'tag_qbt_torrent',
+        lambda _q, torrent_hash, max_attempts=5: marks.append((torrent_hash, None)) or True,
+    )
+    for name in ('remove_qbt_torrent', 'remove_finished_qbt_seed'):
+        monkeypatch.setattr(
+            download_client_service, name,
+            lambda *_a, _name=name, **_k: pytest.fail(f'{_name} must not be called'),
+        )
+    return marks
+
+
+def _qbt_contents(monkeypatch, before_grab, after_grab):
+    """qBittorrent holds ``before_grab`` at the snapshot and ``after_grab`` once the grab ran."""
+    monkeypatch.setattr(download_client_service, 'list_qbt_torrents', lambda _q: list(before_grab))
+    monkeypatch.setattr(download_client_service, 'get_all_qbt_torrents', lambda _q: list(after_grab))
+    monkeypatch.setattr(
+        download_client_service, 'get_qbt_torrent',
+        lambda _q, wanted: next((t for t in after_grab if t['hash'] == wanted), None),
+    )
+
+
+def _probe_torrent(name, **fields):
+    torrent = {
+        'hash': HASH_A, 'name': name, 'added_on': int(time.time()), 'tags': '', 'category': 'prowlarr',
+        'progress': 0.1, 'state': 'downloading',
+    }
+    torrent.update(fields)
+    return {key: value for key, value in torrent.items() if value is not None}
+
+
+def _probe_job(db, **fields):
+    library = _seed_library(db)
+    dj = DownloadJob(**{
+        'library_id': library.id,
+        'source_file_path': '/media/Probe Movie (2025)/Probe Movie (2025).mkv',
+        'release_name': _PROBE_RELEASE['title'],
+        'client_type': 'qbittorrent',
+        'status': DownloadJobStatus.downloading.value,
+        'download_started_at': datetime.now(UTC),
+        **fields,
+    })
+    db.add(dj)
+    db.commit()
+    db.refresh(dj)
+    return dj
+
+
+def _assert_owned_and_marked(db, dj, marks):
+    row = ownership.get_owned_item(db, 'qbittorrent', HASH_A)
+    assert row is not None and row.category == 'opt-movies'
+    assert marks == [(HASH_A, 'opt-movies')]          # tagged and moved to the configured category
+    assert dj.id in download_monitor_service._tagged_job_ids
+
+
+def _assert_never_ours(db, marks):
+    assert ownership.get_owned_item(db, 'qbittorrent', HASH_A) is None
+    assert marks == []
+    with SessionLocal() as other:
+        assert _cleanup_stale_qbt_torrents(other, _qbt(category='opt-movies'), force=True) == 0
+        assert _remove_completed_qbt_torrents(other, _qbt(category='opt-movies')) == 0
+
+
+@pytest.mark.parametrize('name', _PROBE_NAMES)
+def test_do_search_claims_own_torrent_shown_under_another_name(monkeypatch, name):
+    _prowlarr_assigns(monkeypatch)
+    marks = _mark_recorder(monkeypatch)
+    _qbt_contents(monkeypatch, [], [_probe_torrent(name)])
+
+    with SessionLocal() as db:
+        dj, grabs = _search_setup(monkeypatch, db, _PROBE_RELEASE, {'id': 7})  # no hash in the grab response
+        _do_search(db, dj, _PROWLARR, _qbt(category='opt-movies'), _sab(enabled=False))
+        db.refresh(dj)
+
+        assert grabs == [True]
+        assert dj.download_hash == HASH_A
+        _assert_owned_and_marked(db, dj, marks)
+
+
+@pytest.mark.parametrize('name', _PROBE_NAMES)
+def test_progress_check_claims_own_torrent_shown_under_another_name(monkeypatch, name):
+    _prowlarr_assigns(monkeypatch)
+    marks = _mark_recorder(monkeypatch)
+    _qbt_contents(monkeypatch, [], [_probe_torrent(name)])
+    monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_a: {'status_unavailable': True})
+
+    with SessionLocal() as db:
+        # Linked by an earlier poll that could not decide yet (or not linked at all).
+        dj = _probe_job(db, download_hash=HASH_A)
+        now = time.time()
+        _remember_grab(dj, 'qbittorrent', {HASH_B}, now - 5, now - 4)
+
+        _check_download_progress(db, dj, _qbt(category='opt-movies'), _sab(enabled=False))
+        db.refresh(dj)
+
+        assert dj.download_hash == HASH_A
+        _assert_owned_and_marked(db, dj, marks)
+
+
+def test_progress_check_recovers_and_claims_renamed_torrent_without_a_stored_hash(monkeypatch):
+    _prowlarr_assigns(monkeypatch)
+    marks = _mark_recorder(monkeypatch)
+    _qbt_contents(monkeypatch, [], [_probe_torrent(_PROBE_NAMES[0])])
+    monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_a: {'status_unavailable': True})
+
+    with SessionLocal() as db:
+        dj = _probe_job(db)
+        now = time.time()
+        _remember_grab(dj, 'qbittorrent', set(), now - 5, now - 4)
+
+        _check_download_progress(db, dj, _qbt(category='opt-movies'), _sab(enabled=False))
+        db.refresh(dj)
+
+        assert dj.download_hash == HASH_A
+        _assert_owned_and_marked(db, dj, marks)
+
+
+# Why a torrent with one of those names is still not ours.
+_NOT_OURS = {
+    'present_before_grab': {},
+    'added_outside_window': {'added_on': int(time.time()) - 7200},
+    'missing_added_on': {'added_on': None},
+    'category_radarr': {'category': 'radarr'},
+    'no_category': {'category': ''},
+}
+
+
+def _not_ours_cases():
+    for name in _PROBE_NAMES:
+        for reason in _NOT_OURS:
+            # An equal name (apart from the extension) is accepted on its own,
+            # like an identical name always was: the category does not matter
+            # there, and without an added time the short claim window applies.
+            if name.endswith('.mkv') and reason in ('category_radarr', 'no_category', 'missing_added_on'):
+                continue
+            yield pytest.param(name, reason, id=f'{reason}:{name}')
+    for other in ('Probe.Movie.2.2025.1080p.WEB-DL.mkv', 'Probe Movie (2024) [1080p] [WEBRip]',
+                  'www.Site.org - Other.Movie.2025.1080p.WEB-DL'):
+        yield pytest.param(other, 'different_movie', id=f'different_movie:{other}')
+
+
+@pytest.mark.parametrize(('name', 'reason'), list(_not_ours_cases()))
+def test_do_search_never_claims_torrent_that_cannot_be_tied_to_the_grab(monkeypatch, name, reason):
+    _prowlarr_assigns(monkeypatch)
+    marks = _mark_recorder(monkeypatch)
+    torrent = _probe_torrent(name, **_NOT_OURS.get(reason, {}))
+    _qbt_contents(monkeypatch, [torrent] if reason == 'present_before_grab' else [], [torrent])
+    monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_a: {'status_unavailable': True})
+
+    with SessionLocal() as db:
+        dj, _grabs = _search_setup(monkeypatch, db, _PROBE_RELEASE, {'id': 7})
+        qbt = _qbt(category='radarr' if reason == 'category_radarr' else 'opt-movies')
+        _do_search(db, dj, _PROWLARR, qbt, _sab(enabled=False))
+        db.refresh(dj)
+        if dj.status == DownloadJobStatus.downloading.value:
+            _check_download_progress(db, dj, qbt, _sab(enabled=False))
+
+        _assert_never_ours(db, marks)
+
+
+@pytest.mark.parametrize(('name', 'reason'), list(_not_ours_cases()))
+def test_progress_check_never_claims_torrent_that_cannot_be_tied_to_the_grab(monkeypatch, name, reason):
+    _prowlarr_assigns(monkeypatch)
+    marks = _mark_recorder(monkeypatch)
+    torrent = _probe_torrent(name, **_NOT_OURS.get(reason, {}))
+    _qbt_contents(monkeypatch, [], [torrent])
+    monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_a: {'status_unavailable': True})
+
+    with SessionLocal() as db:
+        dj = _probe_job(db, download_hash=HASH_A)
+        now = time.time()
+        known_before = {HASH_A} if reason == 'present_before_grab' else {HASH_B}
+        # Without an added time the short claim window has already closed.
+        age = 3600 if reason == 'missing_added_on' else 5
+        _remember_grab(dj, 'qbittorrent', known_before, now - age, now - age + 1)
+        qbt = _qbt(category='radarr' if reason == 'category_radarr' else 'opt-movies')
+
+        for _poll in range(3):
+            _check_download_progress(db, dj, qbt, _sab(enabled=False))
+
+        _assert_never_ours(db, marks)
+
+
+def test_torrent_for_a_different_episode_is_never_claimed(monkeypatch):
+    _prowlarr_assigns(monkeypatch)
+    claim = download_monitor_service._try_claim_grabbed_client_item
+    with SessionLocal() as db:
+        dj = _probe_job(
+            db, source_file_path='/tv/Show Name/Season 01/Show Name - S01E02 - Pilot.mkv',
+            release_name='Show.Name.S01E02.1080p.WEB-DL-GRP',
+        )
+        now = time.time()
+        _remember_grab(dj, 'qbittorrent', set(), now - 5, now - 4)
+
+        def outcome(name, **fields):
+            return claim(db, dj, _qbt(), None, 'qbittorrent', HASH_A, found_by='matched',
+                         torrent=_probe_torrent(name, **fields))
+
+        assert outcome('Show Name - S01E03 [1080p]') == 'retry'
+        assert outcome('Show.Name.S02E02.1080p.WEB') == 'retry'
+        assert outcome('Show.Name.S01.1080p.WEB') == 'retry'          # a season pack is no episode identity
+        assert outcome('Other.Show.S01E02.1080p.WEB') == 'retry'
+        assert outcome('Show Name - S01E02 [1080p]', category='radarr') == 'retry'
+        assert outcome('Show Name - S01E02 [1080p]', added_on=now - 7200) == 'never'
+        assert ownership.get_owned_item(db, 'qbittorrent', HASH_A) is None
+        assert outcome('www.Site.org - Show Name - S01E02 [1080p]') == 'claimed'
+
+
+def test_configured_category_is_never_proof_for_a_renamed_torrent(monkeypatch):
+    _prowlarr_assigns(monkeypatch, category='prowlarr')
+    claim = download_monitor_service._try_claim_grabbed_client_item
+    with SessionLocal() as db:
+        dj = _probe_job(db)
+        now = time.time()
+        _remember_grab(dj, 'qbittorrent', set(), now - 5, now - 4)
+        torrent = _probe_torrent(_PROBE_NAMES[2], category='opt-movies')
+        assert claim(db, dj, _qbt(category='opt-movies'), None, 'qbittorrent', HASH_A,
+                     found_by='matched', torrent=torrent) == 'retry'
+        assert ownership.get_owned_item(db, 'qbittorrent', HASH_A) is None
+
+
+@pytest.mark.parametrize('name', _PROBE_NAMES[1:])
+def test_renamed_torrent_is_claimed_once_prowlarr_can_be_read_again(monkeypatch, name):
+    _prowlarr_assigns(monkeypatch, readable=False)
+    marks = _mark_recorder(monkeypatch)
+    _qbt_contents(monkeypatch, [], [_probe_torrent(name)])
+    monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_a: {'status_unavailable': True})
+
+    with SessionLocal() as db:
+        dj, _grabs = _search_setup(monkeypatch, db, _PROBE_RELEASE, {'id': 7})
+        qbt = _qbt(category='opt-movies')
+        _do_search(db, dj, _PROWLARR, qbt, _sab(enabled=False))
+        db.refresh(dj)
+        _check_download_progress(db, dj, qbt, _sab(enabled=False))
+
+        # Prowlarr's categories are unknown: only an equal name would do.
+        assert dj.download_hash == HASH_A
+        assert ownership.get_owned_item(db, 'qbittorrent', HASH_A) is None
+        assert marks == []
+        assert dj.id not in download_monitor_service._tagged_job_ids  # not written off
+
+        _prowlarr_assigns(monkeypatch)
+        _check_download_progress(db, dj, qbt, _sab(enabled=False))
+        _assert_owned_and_marked(db, dj, marks)
+
+
+@pytest.mark.parametrize('placeholder', [HASH_A, 'Probe Movie'])
+def test_magnet_is_claimed_on_a_later_poll_once_its_real_name_is_loaded(monkeypatch, placeholder):
+    _prowlarr_assigns(monkeypatch, readable=False)   # only the name can prove it
+    marks = _mark_recorder(monkeypatch)
+    torrent = _probe_torrent(placeholder, state='metaDL', progress=0)
+    _qbt_contents(monkeypatch, [], [torrent])
+    monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_a: {'status_unavailable': True})
+
+    with SessionLocal() as db:
+        dj, _grabs = _search_setup(monkeypatch, db, _PROBE_RELEASE, {'id': 7})
+        qbt = _qbt(category='opt-movies')
+        _do_search(db, dj, _PROWLARR, qbt, _sab(enabled=False))
+        db.refresh(dj)
+        _check_download_progress(db, dj, qbt, _sab(enabled=False))
+        assert ownership.get_owned_item(db, 'qbittorrent', HASH_A) is None
+        assert marks == []
+        assert dj.id not in download_monitor_service._tagged_job_ids
+
+        torrent['name'] = 'Probe.Movie.2025.1080p.WEB-DL'   # metadata arrived
+        torrent['state'] = 'downloading'
+        db.refresh(dj)
+        _check_download_progress(db, dj, qbt, _sab(enabled=False))
+        db.refresh(dj)
+
+        assert dj.download_hash == HASH_A
+        _assert_owned_and_marked(db, dj, marks)
+
+
+def test_claim_name_key_ignores_one_trailing_video_extension():
+    key = download_monitor_service._claim_name_key
+    assert key('Probe.Movie.2025.1080p.WEB-DL.mkv') == key('Probe.Movie.2025.1080p.WEB-DL')
+    for extension in ('MP4', 'avi', 'm4v', 'ts'):
+        assert key(f'Probe.Movie.2025.{extension}') == key('Probe.Movie.2025')
+    assert key('Probe.Movie.2025.mkv.mkv') != key('Probe.Movie.2025')
+    assert key('Probe.Movie.2025.nfo') != key('Probe.Movie.2025')
+
+
+def test_sab_name_rule_only_gains_the_extension_handling(monkeypatch):
+    _prowlarr_assigns(monkeypatch, category='usenet')
+    claim = download_monitor_service._try_claim_grabbed_client_item
+    with SessionLocal() as db:
+        dj = _probe_job(db, client_type='sabnzbd')
+        now = time.time()
+        _remember_grab(dj, 'sabnzbd', set(), now - 5, now - 4)
+
+        def outcome(nzo, name):
+            return claim(db, dj, None, _sab(), 'sabnzbd', nzo, found_by='matched', item_name=name)
+
+        assert outcome('SABnzbd_nzo_a', 'Probe Movie (2025) [1080p] [WEBRip]') == 'retry'
+        assert outcome('SABnzbd_nzo_a', 'www.Site.org - Probe.Movie.2025.1080p.WEB-DL') == 'retry'
+        assert outcome('SABnzbd_nzo_b', 'Probe.Movie.2025.1080p.WEB-DL.mkv') == 'claimed'
+
+
+def test_sab_job_whose_name_was_unreadable_is_claimed_on_a_later_poll(monkeypatch):
+    calls = _sab_category_recorder(monkeypatch)
+    monkeypatch.setattr(download_client_service, 'list_sab_nzo_ids', lambda _s: set())
+    lookups = iter(['', 'SABnzbd_nzo_late_name'])
+    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _s, _name: next(lookups, ''))
+    names = {'value': None}
+    monkeypatch.setattr(download_client_service, 'get_sab_item_name', lambda _s, _nzo: names['value'])
+    monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_a: {'status_unavailable': True})
+
+    with SessionLocal() as db:
+        dj, _grabs = _search_setup(monkeypatch, db, _USENET_RELEASE, {'id': 7})
+        sab = _sab(category='opt-usenet')
+        _do_search(db, dj, _PROWLARR, _qbt(enabled=False), sab)
+        db.refresh(dj)
+        assert dj.download_hash == 'SABnzbd_nzo_late_name'
+        assert calls == []
+
+        names['value'] = _USENET_RELEASE['title']
+        _check_download_progress(db, dj, _qbt(enabled=False), sab)
+        assert calls == [('SABnzbd_nzo_late_name', 'opt-usenet')]
+        assert ownership.get_owned_item(db, 'sabnzbd', 'SABnzbd_nzo_late_name') is not None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# An unreachable download client must not cause indexer searches
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _counted_search(monkeypatch, releases):
+    searches = []
+    monkeypatch.setattr(prowlarr_service, 'search', lambda *_a, **_k: searches.append(True) or list(releases))
+    return searches
+
+
+def _end_client_wait():
+    for client_type in list(download_monitor_service._client_unreadable_until):
+        download_monitor_service._client_unreadable_until[client_type] = time.monotonic() - 1
+
+
+@pytest.mark.parametrize('client', ['qBittorrent', 'SABnzbd'])
+def test_unreachable_client_causes_no_indexer_searches_and_search_resumes(monkeypatch, client):
+    torrent = client == 'qBittorrent'
+    release = {**(_PROBE_RELEASE if torrent else _USENET_RELEASE)}
+    readable = {'value': False}
+    monkeypatch.setattr(download_client_service, 'list_qbt_torrents', lambda _q: [] if readable['value'] else None)
+    monkeypatch.setattr(download_client_service, 'get_all_qbt_torrents', lambda _q: [])
+    monkeypatch.setattr(download_client_service, 'list_sab_nzo_ids', lambda _s: set() if readable['value'] else None)
+    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _s, _name: '')
+    _sab_category_recorder(monkeypatch)
+    _mark_recorder(monkeypatch)
+    qbt, sab = _qbt(enabled=torrent), _sab(enabled=not torrent)
+
+    with SessionLocal() as db:
+        grab_result = {'downloadId': HASH_A} if torrent else {'downloadId': 'SABnzbd_nzo_back'}
+        dj, grabs = _search_setup(monkeypatch, db, release, grab_result)
+        searches = _counted_search(monkeypatch, [release])
+
+        for _poll in range(5):
+            _do_search(db, dj, _PROWLARR, qbt, sab)
+        db.refresh(dj)
+        assert searches == [] and grabs == []
+        assert dj.status == DownloadJobStatus.searching.value
+        assert dj.error_message == f'{client} unreachable; will retry'
+
+        # Back up, but the wait is not over: still no search and no new probe.
+        readable['value'] = True
+        _do_search(db, dj, _PROWLARR, qbt, sab)
+        assert searches == [] and grabs == []
+
+        _end_client_wait()
+        _do_search(db, dj, _PROWLARR, qbt, sab)
+        db.refresh(dj)
+        assert searches == [True] and grabs == [True]
+        assert dj.status == DownloadJobStatus.downloading.value
+        assert dj.error_message is None
+
+
+def test_unreachable_client_is_probed_once_per_wait(monkeypatch):
+    probes = []
+    monkeypatch.setattr(download_client_service, 'list_qbt_torrents', lambda _q: probes.append(True))  # None
+    with SessionLocal() as db:
+        dj, _grabs = _search_setup(monkeypatch, db, _PROBE_RELEASE, {'downloadId': HASH_A})
+        searches = _counted_search(monkeypatch, [_PROBE_RELEASE])
+        for _poll in range(5):
+            _do_search(db, dj, _PROWLARR, _qbt(), _sab(enabled=False))
+        assert probes == [True] and searches == []
+    assert download_monitor_service._CLIENT_UNREADABLE_WAIT_SECONDS >= 300
+
+
+@pytest.mark.parametrize('down', ['qBittorrent', 'SABnzbd'])
+def test_other_client_is_used_when_one_of_two_is_unreachable(monkeypatch, down):
+    monkeypatch.setattr(download_client_service, 'list_qbt_torrents', lambda _q: None if down == 'qBittorrent' else [])
+    monkeypatch.setattr(download_client_service, 'get_all_qbt_torrents', lambda _q: [])
+    monkeypatch.setattr(download_client_service, 'list_sab_nzo_ids', lambda _s: None if down == 'SABnzbd' else set())
+    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _s, _name: '')
+    _sab_category_recorder(monkeypatch)
+    _mark_recorder(monkeypatch)
+    torrent_release = {**_PROBE_RELEASE}
+    usenet_release = {**_USENET_RELEASE, 'title': 'Probe.Movie.2025.1080p.WEB-DL', 'guid': 'guid-probe-nzb'}
+    grabbed = []
+
+    with SessionLocal() as db:
+        dj, _grabs = _search_setup(monkeypatch, db, torrent_release, None)
+        searches = _counted_search(monkeypatch, [torrent_release, usenet_release])
+
+        def _grab(_settings, guid, _indexer_id, **_k):
+            grabbed.append(guid)
+            return {'downloadId': 'SABnzbd_nzo_probe'} if guid == 'guid-probe-nzb' else {'downloadId': HASH_A}
+
+        monkeypatch.setattr(prowlarr_service, 'grab', _grab)
+        _do_search(db, dj, _PROWLARR, _qbt(), _sab())
+        db.refresh(dj)
+
+        assert searches == [True]
+        assert grabbed == (['guid-probe-nzb'] if down == 'qBittorrent' else ['guid-probe'])
+        assert dj.client_type == ('sabnzbd' if down == 'qBittorrent' else 'qbittorrent')
+        assert dj.status == DownloadJobStatus.downloading.value
+
+
+def test_waits_when_the_only_readable_client_is_excluded_for_the_job(monkeypatch):
+    monkeypatch.setattr(download_client_service, 'list_qbt_torrents', lambda _q: None)
+    monkeypatch.setattr(download_client_service, 'list_sab_nzo_ids', lambda _s: set())
+    with SessionLocal() as db:
+        dj, grabs = _search_setup(monkeypatch, db, _PROBE_RELEASE, {'downloadId': HASH_A})
+        download_monitor_service._store_failed_release_keys(
+            dj, {download_monitor_service._protocol_exclusion_key('usenet')},
+        )
+        db.commit()
+        assert download_monitor_service._load_excluded_protocols(dj) == {'usenet'}
+        searches = _counted_search(monkeypatch, [_PROBE_RELEASE])
+        _do_search(db, dj, _PROWLARR, _qbt(), _sab())
+        db.refresh(dj)
+
+        assert searches == [] and grabs == []
+        assert dj.status == DownloadJobStatus.searching.value  # not sent to encode because qBittorrent is down
+        assert dj.error_message == 'qBittorrent unreachable; will retry'
+
+
+@pytest.mark.parametrize('client', ['qBittorrent', 'SABnzbd'])
+def test_snapshot_failure_after_a_search_waits_before_searching_again(monkeypatch, client):
+    torrent = client == 'qBittorrent'
+    release = {**(_PROBE_RELEASE if torrent else _USENET_RELEASE)}
+    answers = iter([True, False])       # readable before the search, gone at the snapshot
+    reads = []
+
+    def _read(empty):
+        reads.append(True)
+        return empty if next(answers, True) else None
+
+    monkeypatch.setattr(download_client_service, 'list_qbt_torrents', lambda _q: _read([]))
+    monkeypatch.setattr(download_client_service, 'get_all_qbt_torrents', lambda _q: [])
+    monkeypatch.setattr(download_client_service, 'list_sab_nzo_ids', lambda _s: _read(set()))
+    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _s, _name: '')
+    _sab_category_recorder(monkeypatch)
+    _mark_recorder(monkeypatch)
+    qbt, sab = _qbt(enabled=torrent), _sab(enabled=not torrent)
+
+    with SessionLocal() as db:
+        grab_result = {'downloadId': HASH_A} if torrent else {'downloadId': 'SABnzbd_nzo_back'}
+        dj, grabs = _search_setup(monkeypatch, db, release, grab_result)
+        searches = _counted_search(monkeypatch, [release])
+
+        _do_search(db, dj, _PROWLARR, qbt, sab)
+        db.refresh(dj)
+        assert searches == [True] and grabs == [] and len(reads) == 2
+        assert dj.status == DownloadJobStatus.searching.value
+        assert dj.error_message == f'{client} unreachable; will retry'
+
+        for _poll in range(5):
+            _do_search(db, dj, _PROWLARR, qbt, sab)
+        assert searches == [True] and grabs == [] and len(reads) == 2  # no search, no probe
+
+        _end_client_wait()
+        _do_search(db, dj, _PROWLARR, qbt, sab)
+        db.refresh(dj)
+        assert searches == [True, True] and grabs == [True]
+        assert dj.status == DownloadJobStatus.downloading.value

@@ -53,6 +53,8 @@ def reset_service_runtime_state():
     download_monitor_service._qbt_strike_state.clear()
     download_monitor_service._startup_grace_until = None
     download_monitor_service._grab_evidence.clear()
+    download_monitor_service._client_unreadable_until.clear()
+    download_monitor_service._sab_claim_pending_job_ids.clear()
     download_monitor_service._qbt_last_seen_seeding.clear()
     download_monitor_service._last_qbt_remove_completed_monotonic = 0.0
     download_ownership_service.reset_caches()
@@ -78,6 +80,8 @@ def reset_service_runtime_state():
     download_monitor_service._qbt_strike_state.clear()
     download_monitor_service._startup_grace_until = None
     download_monitor_service._grab_evidence.clear()
+    download_monitor_service._client_unreadable_until.clear()
+    download_monitor_service._sab_claim_pending_job_ids.clear()
     download_monitor_service._qbt_last_seen_seeding.clear()
     download_monitor_service._last_qbt_remove_completed_monotonic = 0.0
     download_ownership_service.reset_caches()

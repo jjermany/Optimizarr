@@ -147,6 +147,11 @@ def _prowlarr_qbt_categories(db: Session) -> set[str] | None:
     return categories
 
 
+def prowlarr_qbt_categories(db: Session) -> set[str] | None:
+    """Non-blank categories Prowlarr's qBittorrent client(s) assign; None when unreadable."""
+    return _prowlarr_qbt_categories(db)
+
+
 def _row_covers_torrent(row: DownloadClientItem, torrent: dict) -> bool:
     try:
         added_on = float(torrent.get('added_on'))
