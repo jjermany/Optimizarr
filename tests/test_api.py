@@ -3,6 +3,7 @@ import json
 import time
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.api import routes
@@ -894,6 +895,77 @@ def test_sab_retry_limit_defaults_and_clamps_on_save():
     assert low_response.json()['max_download_retries'] == 0
 
 
+@pytest.mark.parametrize('client_path', ['/download-client/qbittorrent', '/download-client/sabnzbd'])
+def test_download_client_category_saves_trims_and_rejects_bad_values(client_path):
+    with TestClient(app) as client:
+        saved = client.put(client_path, json={'category': '  opt-movies  '})
+        fetched = client.get(client_path)
+        rejected = [
+            client.put(client_path, json={'category': value}).status_code
+            for value in ('', '   ', 'bad\\name', 'bad\x01name', 'bad\nname')
+        ]
+        after_rejects = client.get(client_path)
+        restored = client.put(client_path, json={'category': 'optimizarr'})
+
+    assert saved.status_code == 200
+    assert saved.json()['category'] == 'opt-movies'
+    assert fetched.json()['category'] == 'opt-movies'
+    assert rejected == [422, 422, 422, 422, 422]
+    assert after_rejects.json()['category'] == 'opt-movies'
+    assert restored.json()['category'] == 'optimizarr'
+
+
+def test_qbt_remove_completed_toggle_saves():
+    with TestClient(app) as client:
+        off = client.put('/download-client/qbittorrent', json={'remove_completed': False})
+        on = client.put('/download-client/qbittorrent', json={'remove_completed': True})
+        untouched = client.put('/download-client/qbittorrent', json={'max_download_retries': 1})
+
+    assert off.json()['remove_completed'] is False
+    assert on.json()['remove_completed'] is True
+    assert untouched.json()['remove_completed'] is True
+    assert 'remove_completed' not in client.get('/download-client/sabnzbd').json()
+
+
+def test_cancel_download_job_detaches_from_borrowed_client_items(monkeypatch):
+    from app.models.download_job import DownloadJob, DownloadJobStatus
+    from app.models.sabnzbd_settings import SabnzbdSettings
+
+    for name in ('remove_qbt_torrent', 'remove_sab_job'):
+        monkeypatch.setattr(
+            routes.download_client_service, name,
+            lambda *_a, _name=name, **_k: pytest.fail(f'{_name} must not be called for a borrowed download'),
+        )
+    monkeypatch.setattr(
+        routes.download_client_service, 'get_qbt_torrent',
+        lambda _s, torrent_hash: {'hash': torrent_hash, 'tags': '', 'category': 'radarr'},
+    )
+    monkeypatch.setattr(routes.download_client_service, 'get_sab_item_category', lambda _s, _nzo: 'radarr')
+
+    with TestClient(app) as client:
+        qbt_job = _seed_download_job_for_route(
+            DownloadJobStatus.downloading.value, download_hash='radarrhash', client_type='qbittorrent',
+        )
+        qbt_response = client.post(f'/download-jobs/{qbt_job}/cancel')
+
+        sab_job = _seed_download_job_for_route(
+            DownloadJobStatus.downloading.value, download_hash='SABnzbd_nzo_radarr', client_type='sabnzbd',
+        )
+        with SessionLocal() as db:
+            db.query(SabnzbdSettings).delete()
+            db.add(SabnzbdSettings(id=1, enabled=True, host='http://sab', port=8080, api_key='', category='radarr'))
+            db.commit()
+        sab_response = client.post(f'/download-jobs/{sab_job}/cancel')
+        with SessionLocal() as db:
+            db.query(SabnzbdSettings).delete()
+            db.commit()
+
+    assert qbt_response.status_code == 200
+    assert sab_response.status_code == 200
+    with SessionLocal() as db:
+        assert db.query(DownloadJob).filter(DownloadJob.id == sab_job).one().download_hash is None
+
+
 def test_qbt_retry_limit_defaults_and_clamps_on_save():
     from app.core.database import SessionLocal
     from app.models.qbittorrent_settings import QBittorrentSettings
@@ -1139,6 +1211,11 @@ def test_cancel_download_job_removes_active_qbit_torrent_when_enabled(monkeypatc
         'remove_qbt_torrent',
         lambda _s, torrent_hash, **kwargs: removed_calls.append({'hash': torrent_hash, **kwargs}) or True,
     )
+    monkeypatch.setattr(
+        routes.download_client_service,
+        'get_qbt_torrent',
+        lambda _s, torrent_hash: {'hash': torrent_hash, 'tags': 'optimizarr', 'category': 'optimizarr'},
+    )
 
     with TestClient(app) as client:
         with SessionLocal() as db:
@@ -1172,8 +1249,14 @@ def test_cancel_download_job_removes_active_qbit_torrent_when_enabled(monkeypatc
             db.commit()
             db.refresh(dj)
             job_id = dj.id
+            from app.services import download_ownership_service
+            download_ownership_service.record_owned_item(db, 'qbittorrent', 'abc123')
 
         response = client.post(f'/download-jobs/{job_id}/cancel')
+
+        with SessionLocal() as db:
+            # The record goes with the torrent, so a later re-add is not covered by it.
+            assert download_ownership_service.get_owned_item(db, 'qbittorrent', 'abc123') is None
 
     assert response.status_code == 200
     assert removed_calls == [{'hash': 'abc123', 'delete_files': True}]
@@ -1234,6 +1317,11 @@ def test_cancel_download_job_still_fails_when_incomplete_torrent_removal_fails(m
         routes.download_client_service,
         'get_qbt_status',
         lambda *_a, **_k: {'is_complete': False, 'progress_percent': 40, 'not_found': False},
+    )
+    monkeypatch.setattr(
+        routes.download_client_service,
+        'get_qbt_torrent',
+        lambda _s, torrent_hash: {'hash': torrent_hash, 'tags': 'optimizarr', 'category': 'optimizarr'},
     )
 
     with TestClient(app) as client:

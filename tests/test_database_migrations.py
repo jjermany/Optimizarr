@@ -114,3 +114,99 @@ def test_auto_migration_persists_long_preferred_video_encoder_values(tmp_path):
         database.SessionLocal.configure(bind=original_bind)
         database.engine = original_engine
         temp_engine.dispose()
+
+
+def _with_temp_database(tmp_path, name, setup=None):
+    db_path = tmp_path / name
+    temp_engine = create_engine(f'sqlite:///{db_path}', connect_args={'check_same_thread': False})
+    if setup is not None:
+        with temp_engine.begin() as connection:
+            setup(connection)
+    return temp_engine
+
+
+def test_existing_database_gets_category_and_keeps_remove_completed_off(tmp_path):
+    from app.services import download_client_service
+
+    def legacy_tables(connection):
+        connection.execute(text('''
+            CREATE TABLE sabnzbd_settings (
+                id INTEGER NOT NULL PRIMARY KEY,
+                enabled BOOLEAN NOT NULL DEFAULT 0,
+                host VARCHAR(255) NOT NULL DEFAULT 'http://localhost',
+                port INTEGER NOT NULL DEFAULT 8080,
+                api_key TEXT NOT NULL DEFAULT '',
+                max_download_retries INTEGER NOT NULL DEFAULT 10
+            )
+        '''))
+        connection.execute(text('''
+            CREATE TABLE qbittorrent_settings (
+                id INTEGER NOT NULL PRIMARY KEY,
+                enabled BOOLEAN NOT NULL DEFAULT 0,
+                host VARCHAR(255) NOT NULL DEFAULT 'http://localhost',
+                port INTEGER NOT NULL DEFAULT 8080,
+                username VARCHAR(255) NOT NULL DEFAULT 'admin',
+                password TEXT NOT NULL DEFAULT '',
+                max_download_retries INTEGER NOT NULL DEFAULT 1
+            )
+        '''))
+        connection.execute(text("INSERT INTO sabnzbd_settings (id, enabled) VALUES (1, 1)"))
+        connection.execute(text("INSERT INTO qbittorrent_settings (id, enabled) VALUES (1, 1)"))
+
+    temp_engine = _with_temp_database(tmp_path, 'existing.db', legacy_tables)
+    original_engine = database.engine
+    original_bind = database.SessionLocal.kw.get('bind')
+    try:
+        database.engine = temp_engine
+        database.SessionLocal.configure(bind=temp_engine)
+        database.init_db()
+        database.init_db()  # running the migration twice is harmless
+
+        with temp_engine.begin() as connection:
+            assert connection.execute(text('SELECT category FROM sabnzbd_settings')).scalar() == 'optimizarr'
+            row = connection.execute(text('SELECT category, remove_completed FROM qbittorrent_settings')).one()
+            assert row[0] == 'optimizarr'
+            assert not row[1]
+            ownership_columns = {
+                column[1] for column in connection.execute(text('PRAGMA table_info(download_client_items)'))
+            }
+            assert {'client_type', 'client_id', 'created_at'} <= ownership_columns
+            indexes = connection.execute(text('PRAGMA index_list(download_client_items)')).fetchall()
+            assert any(index[2] for index in indexes)  # unique on client type + id
+
+        with database.SessionLocal() as db:
+            qbt = download_client_service.get_or_create_qbt_settings(db)
+            payload = download_client_service.qbt_settings_to_payload(qbt)
+            assert payload['category'] == 'optimizarr'
+            assert payload['remove_completed'] is False
+    finally:
+        database.SessionLocal.configure(bind=original_bind)
+        database.engine = original_engine
+        temp_engine.dispose()
+
+
+def test_new_database_turns_remove_completed_on(tmp_path):
+    from app.services import download_client_service
+
+    temp_engine = _with_temp_database(tmp_path, 'fresh.db')
+    original_engine = database.engine
+    original_bind = database.SessionLocal.kw.get('bind')
+    try:
+        database.engine = temp_engine
+        database.SessionLocal.configure(bind=temp_engine)
+        database.init_db()
+
+        with database.SessionLocal() as db:
+            qbt_payload = download_client_service.qbt_settings_to_payload(
+                download_client_service.get_or_create_qbt_settings(db)
+            )
+            sab_payload = download_client_service.sab_settings_to_payload(
+                download_client_service.get_or_create_sab_settings(db)
+            )
+        assert qbt_payload['remove_completed'] is True
+        assert qbt_payload['category'] == 'optimizarr'
+        assert sab_payload['category'] == 'optimizarr'
+    finally:
+        database.SessionLocal.configure(bind=original_bind)
+        database.engine = original_engine
+        temp_engine.dispose()

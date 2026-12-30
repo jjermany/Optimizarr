@@ -13,3 +13,4 @@ class SabnzbdSettings(Base):
     port: Mapped[int] = mapped_column(Integer, default=8080, nullable=False)
     api_key: Mapped[str] = mapped_column(Text, default='', nullable=False)
     max_download_retries: Mapped[int] = mapped_column(Integer, default=10, nullable=False)
+    category: Mapped[str] = mapped_column(String(255), default='optimizarr', nullable=False)

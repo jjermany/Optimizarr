@@ -979,3 +979,367 @@ def test_remove_qbt_torrent_allows_incomplete_transfer(monkeypatch):
 
     assert download_client_service.remove_qbt_torrent(SimpleNamespace(), 'ABC123', delete_files=True) is True
     assert posts[0][1]['data'] == {'hashes': 'abc123', 'deleteFiles': 'true'}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Category, finished-seed removal and connection-test warnings
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _CategoryClient:
+    """Fake qBittorrent session recording posts; the torrent appears after N lookups."""
+
+    def __init__(self, *, create_status=200, visible_after=0):
+        self.posts = []
+        self.lookups = 0
+        self.create_status = create_status
+        self.visible_after = visible_after
+        self.torrent = {'hash': 'abc123', 'tags': '', 'category': 'prowlarr'}
+
+    def get(self, _url, **_kwargs):
+        self.lookups += 1
+        visible = self.lookups > self.visible_after
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: [dict(self.torrent)] if visible else [])
+
+    def post(self, url, data=None, **_kwargs):
+        self.posts.append((url, data))
+        status = 200
+        if url.endswith('/createCategory'):
+            status = self.create_status
+        elif self.lookups >= self.visible_after:
+            if url.endswith('/addTags'):
+                self.torrent['tags'] = ', '.join(filter(None, [self.torrent['tags'], data['tags']]))
+            elif url.endswith('/setCategory'):
+                self.torrent['category'] = data['category']
+        return SimpleNamespace(status_code=status, raise_for_status=lambda: None)
+
+    def urls(self):
+        return [url.rsplit('/', 1)[-1] for url, _data in self.posts]
+
+
+@pytest.mark.parametrize('create_status', [200, 409])
+def test_mark_qbt_torrent_creates_category_and_keeps_tag(monkeypatch, create_status):
+    client = _CategoryClient(create_status=create_status)
+    monkeypatch.setattr(download_client_service, '_qbt_session', lambda _s: client)
+
+    assert download_client_service.mark_qbt_torrent(SimpleNamespace(), 'ABC123', category='opt-movies') is True
+
+    # Only the name is sent: no save path, and an existing category (409) is not edited.
+    assert ('/api/v2/torrents/createCategory', {'category': 'opt-movies'}) in client.posts
+    assert 'editCategory' not in client.urls()
+    assert ('/api/v2/torrents/setCategory', {'hashes': 'abc123', 'category': 'opt-movies'}) in client.posts
+    assert ('/api/v2/torrents/addTags', {'hashes': 'abc123', 'tags': 'optimizarr'}) in client.posts
+    assert 'removeTags' not in client.urls()
+    assert 'setAutoManagement' not in client.urls()
+    assert client.torrent == {'hash': 'abc123', 'tags': 'optimizarr', 'category': 'opt-movies'}
+
+
+def test_mark_qbt_torrent_retries_until_torrent_is_indexed(monkeypatch):
+    client = _CategoryClient(visible_after=2)
+    sleeps = []
+    monkeypatch.setattr(download_client_service, '_qbt_session', lambda _s: client)
+    monkeypatch.setattr(download_client_service.time, 'sleep', lambda seconds: sleeps.append(seconds))
+
+    assert download_client_service.mark_qbt_torrent(SimpleNamespace(), 'abc123', category='opt-movies') is True
+    assert sleeps == [3, 3]
+    assert client.torrent['category'] == 'opt-movies'
+    assert 'optimizarr' in client.torrent['tags']
+
+
+def test_mark_qbt_torrent_gives_up_when_torrent_never_appears(monkeypatch):
+    client = _CategoryClient(visible_after=99)
+    monkeypatch.setattr(download_client_service, '_qbt_session', lambda _s: client)
+    monkeypatch.setattr(download_client_service.time, 'sleep', lambda _seconds: None)
+
+    assert download_client_service.mark_qbt_torrent(SimpleNamespace(), 'abc123', category='x', max_attempts=3) is False
+    assert 'setCategory' not in client.urls()
+
+
+def test_tag_qbt_torrent_does_not_touch_category(monkeypatch):
+    client = _CategoryClient()
+    monkeypatch.setattr(download_client_service, '_qbt_session', lambda _s: client)
+
+    assert download_client_service.tag_qbt_torrent(SimpleNamespace(), 'abc123') is True
+    assert 'createCategory' not in client.urls()
+    assert 'setCategory' not in client.urls()
+    assert client.torrent['category'] == 'prowlarr'
+
+
+@pytest.mark.parametrize('value', ['', '   ', 'a\\b', 'a\x00b', 'tab\there', 'line\nbreak', '/lead', 'trail/', 'a//b'])
+def test_normalize_download_category_rejects_bad_values(value):
+    with pytest.raises(ValueError):
+        download_client_service.normalize_download_category(value)
+
+
+def test_normalize_download_category_trims():
+    assert download_client_service.normalize_download_category('  tv/optimizarr ') == 'tv/optimizarr'
+    assert download_client_service.configured_category(SimpleNamespace()) == 'optimizarr'
+    assert download_client_service.configured_category(SimpleNamespace(category=' movies ')) == 'movies'
+
+
+def _seed_client(info, posts):
+    class FakeClient:
+        def get(self, *_args, **_kwargs):
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: [info] if info else [])
+
+        def post(self, *args, **kwargs):
+            posts.append((args, kwargs))
+            return SimpleNamespace(raise_for_status=lambda: None)
+
+    return FakeClient()
+
+
+@pytest.mark.parametrize('state', ['stoppedUP', 'pausedUP'])
+def test_remove_finished_qbt_seed_deletes_stopped_complete_torrent(monkeypatch, state):
+    posts = []
+    monkeypatch.setattr(
+        download_client_service, '_qbt_session', lambda _s: _seed_client({'state': state, 'progress': 1.0}, posts),
+    )
+
+    assert download_client_service.remove_finished_qbt_seed(SimpleNamespace(), 'ABC123', delete_files=True) is True
+    assert posts[0][1]['data'] == {'hashes': 'abc123', 'deleteFiles': 'true'}
+
+
+@pytest.mark.parametrize('info', [
+    {'state': 'uploading', 'progress': 1.0},
+    {'state': 'stalledUP', 'progress': 1.0},
+    {'state': 'stoppedDL', 'progress': 0.5},
+    {'state': 'stoppedUP', 'progress': 0.99},
+    {'state': 'stoppedUP'},
+    None,
+])
+def test_remove_finished_qbt_seed_refuses_anything_else(monkeypatch, info):
+    posts = []
+    monkeypatch.setattr(download_client_service, '_qbt_session', lambda _s: _seed_client(info, posts))
+
+    assert download_client_service.remove_finished_qbt_seed(SimpleNamespace(), 'abc123', delete_files=True) is False
+    assert posts == []
+
+
+def test_remove_finished_qbt_seed_honours_confirm_on_fresh_info(monkeypatch):
+    posts = []
+    seen = []
+    monkeypatch.setattr(
+        download_client_service, '_qbt_session',
+        lambda _s: _seed_client({'state': 'stoppedUP', 'progress': 1.0, 'ratio': 0.1}, posts),
+    )
+
+    result = download_client_service.remove_finished_qbt_seed(
+        SimpleNamespace(), 'abc123', delete_files=True, confirm=lambda info: seen.append(info) or False,
+    )
+    assert result is False
+    assert seen == [{'state': 'stoppedUP', 'progress': 1.0, 'ratio': 0.1}]
+    assert posts == []
+
+
+_LIMIT_PREFS = {
+    'max_ratio_enabled': True, 'max_ratio': 2.0,
+    'max_seeding_time_enabled': True, 'max_seeding_time': 100,
+    'max_inactive_seeding_time_enabled': True, 'max_inactive_seeding_time': 30,
+}
+
+
+def _limit_torrent(**fields):
+    return {
+        'ratio': 0.5, 'ratio_limit': -2, 'seeding_time': 60, 'seeding_time_limit': -2,
+        'inactive_seeding_time_limit': -2, 'last_activity': 1_000_000, **fields,
+    }
+
+
+def test_seeding_limit_units_and_global_fallback():
+    reached = download_client_service.qbt_seeding_limit_reached
+    now = 1_000_000 + 60
+
+    assert reached(_limit_torrent(), _LIMIT_PREFS, now=now) is None
+    assert 'ratio' in reached(_limit_torrent(ratio=2.0), _LIMIT_PREFS, now=now)
+    # 100 minutes is 6000 seconds; 5999 seconds is not there yet.
+    assert reached(_limit_torrent(seeding_time=5999), _LIMIT_PREFS, now=now) is None
+    assert 'seeding time' in reached(_limit_torrent(seeding_time=6000), _LIMIT_PREFS, now=now)
+    # -1 exempts the torrent, an explicit value overrides the global one.
+    assert reached(_limit_torrent(seeding_time=6000, seeding_time_limit=-1), _LIMIT_PREFS, now=now) is None
+    assert reached(_limit_torrent(seeding_time=6000, seeding_time_limit=200), _LIMIT_PREFS, now=now) is None
+    assert reached(_limit_torrent(ratio=1.0, ratio_limit=1.0), _LIMIT_PREFS, now=now)
+    # Disabled global limits and missing data never count.
+    disabled = {key: (False if key.endswith('_enabled') else value) for key, value in _LIMIT_PREFS.items()}
+    assert reached(_limit_torrent(ratio=9, seeding_time=10**9), disabled, now=now) is None
+    assert reached(_limit_torrent(ratio=9, seeding_time=10**9), {}, now=now) is None
+    assert reached({'ratio': 9, 'seeding_time': 10**9}, _LIMIT_PREFS, now=now) is None
+    assert reached(_limit_torrent(ratio=-1), _LIMIT_PREFS, now=now) is None
+
+
+def test_seeding_limit_inactive_needs_recent_seeding_observation():
+    reached = download_client_service.qbt_seeding_limit_reached
+    last_activity = 1_000_000
+    now = last_activity + 45 * 60  # 45 minutes idle, limit is 30
+    torrent = _limit_torrent(last_activity=last_activity)
+
+    assert reached(torrent, _LIMIT_PREFS, now=now) is None
+    # Seen seeding long before the limit was due: it may have been stopped by hand.
+    assert reached(torrent, _LIMIT_PREFS, now=now, last_seen_seeding=last_activity + 60) is None
+    # Seen seeding just before the limit was due: qBittorrent stopped it.
+    assert 'inactive' in reached(torrent, _LIMIT_PREFS, now=now, last_seen_seeding=last_activity + 28 * 60)
+    # Not idle long enough yet.
+    assert reached(torrent, _LIMIT_PREFS, now=last_activity + 20 * 60, last_seen_seeding=last_activity + 19 * 60) is None
+
+
+def test_sab_item_name_lookup_reads_queue_then_history(monkeypatch):
+    def _api(_s, mode, **_k):
+        if mode == 'queue':
+            return {'queue': {'slots': [{'nzo_id': 'NZO-Q', 'filename': 'Queued.Release'}]}}
+        return {'history': {'slots': [{'nzo_id': 'NZO-H', 'name': 'Done.Release'}, {'nzo_id': 'NZO-BLANK'}]}}
+
+    monkeypatch.setattr(download_client_service, '_sab_api', _api)
+    name = download_client_service.get_sab_item_name
+    assert name(SimpleNamespace(), 'NZO-Q') == 'Queued.Release'
+    assert name(SimpleNamespace(), 'NZO-H') == 'Done.Release'
+    assert name(SimpleNamespace(), 'NZO-BLANK') is None
+    assert name(SimpleNamespace(), 'NZO-MISSING') is None
+    assert name(SimpleNamespace(), '') is None
+
+    def _boom(_s, **_k):
+        raise RuntimeError('down')
+
+    monkeypatch.setattr(download_client_service, '_sab_api', _boom)
+    assert name(SimpleNamespace(), 'NZO-Q') is None
+
+
+def test_sab_category_folder_names_include_names_and_folders(monkeypatch):
+    payload = {'config': {'categories': [
+        {'name': '*', 'dir': ''},
+        {'name': 'Movies', 'dir': 'films'},
+        {'name': 'tv', 'dir': 'D:\\\\Usenet\\\\Series\\\\'},
+        'junk',
+    ]}}
+    monkeypatch.setattr(download_client_service, '_sab_api', lambda _s, **_k: payload)
+    names = download_client_service.get_sab_category_folder_names(SimpleNamespace())
+    assert {'movies', 'films', 'tv', 'series'} <= names
+    assert '*' not in names and '' not in names
+
+    def _boom(_s, **_k):
+        raise RuntimeError('down')
+
+    monkeypatch.setattr(download_client_service, '_sab_api', _boom)
+    assert download_client_service.get_sab_category_folder_names(SimpleNamespace()) is None
+
+
+def test_seeding_limit_inactive_ignores_limits_too_short_to_tell_from_a_manual_stop():
+    reached = download_client_service.qbt_seeding_limit_reached
+    last_activity = 1_000_000
+    prefs = {**_LIMIT_PREFS, 'max_inactive_seeding_time': 10}
+    torrent = _limit_torrent(last_activity=last_activity)
+    now = last_activity + 30 * 60
+
+    # A 10 minute limit is not much longer than the gap between checks.
+    assert reached(torrent, prefs, now=now, last_seen_seeding=last_activity + 9 * 60) is None
+    # Seen seeding 7 minutes before a 30 minute limit was due: too early to be sure.
+    assert reached(torrent, _LIMIT_PREFS, now=now + 3600, last_seen_seeding=last_activity + 23 * 60) is None
+    assert reached(torrent, _LIMIT_PREFS, now=now + 3600, last_seen_seeding=last_activity + 25 * 60)
+
+
+def test_seeding_limit_match_all_mode_requires_every_limit():
+    reached = download_client_service.qbt_seeding_limit_reached
+    prefs = {**_LIMIT_PREFS, 'max_inactive_seeding_time_enabled': False, 'share_limits_mode': 'MatchAll'}
+    now = 1_000_060
+
+    assert reached(_limit_torrent(ratio=2.0), prefs, now=now) is None
+    both = reached(_limit_torrent(ratio=2.0, seeding_time=6000), prefs, now=now)
+    assert 'ratio' in both and 'seeding time' in both
+    # A per-torrent mode overrides the global one.
+    assert reached(_limit_torrent(ratio=2.0, share_limits_mode='MatchAny'), prefs, now=now)
+    assert reached(_limit_torrent(ratio=2.0, seeding_time=6000, share_limits_mode='MatchAll'), _LIMIT_PREFS, now=now) is None
+    # A limit that cannot be checked blocks removal in this mode.
+    with_seed_count = {**prefs, 'min_seed_count_enabled': True, 'min_seed_count': 5}
+    assert reached(_limit_torrent(ratio=2.0, seeding_time=6000), with_seed_count, now=now) is None
+
+
+@pytest.mark.parametrize(('action', 'expect_warning'), [(0, False), (1, True), (2, True), (3, True)])
+def test_qbt_connection_test_warns_about_remove_action(monkeypatch, action, expect_warning):
+    class FakeClient:
+        def get(self, url, **_kwargs):
+            if url.endswith('/version'):
+                return SimpleNamespace(raise_for_status=lambda: None, text='v5.0.4\n')
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {'max_ratio_act': action})
+
+    monkeypatch.setattr(download_client_service, '_qbt_session', lambda _s: FakeClient())
+
+    result = download_client_service.test_qbt_connection(SimpleNamespace())
+    assert result['success'] is True
+    assert result['version'] == 'v5.0.4'
+    assert ('warning' in result) is expect_warning
+    if expect_warning:
+        assert 'Stop torrent' in result['warning']
+
+
+def test_qbt_connection_test_succeeds_when_preferences_unreadable(monkeypatch):
+    class FakeClient:
+        def get(self, url, **_kwargs):
+            if url.endswith('/version'):
+                return SimpleNamespace(raise_for_status=lambda: None, text='v4.6.7')
+            raise RuntimeError('forbidden')
+
+    monkeypatch.setattr(download_client_service, '_qbt_session', lambda _s: FakeClient())
+
+    assert download_client_service.test_qbt_connection(SimpleNamespace()) == {'success': True, 'version': 'v4.6.7'}
+
+
+@pytest.mark.parametrize(('categories', 'expect_warning'), [
+    (['*', 'movies', 'Optimizarr'], False),
+    (['*', 'movies'], True),
+])
+def test_sab_connection_test_warns_when_category_missing_and_never_creates_it(monkeypatch, categories, expect_warning):
+    calls = []
+
+    def fake_sab_api(_settings, **params):
+        calls.append(params)
+        if params.get('mode') == 'version':
+            return {'version': '4.4.1'}
+        if params.get('mode') == 'get_cats':
+            return {'categories': categories}
+        raise AssertionError(f'unexpected SABnzbd call: {params}')
+
+    monkeypatch.setattr(download_client_service, '_sab_api', fake_sab_api)
+
+    result = download_client_service.test_sab_connection(SimpleNamespace(category='optimizarr'))
+    assert result['success'] is True
+    assert result['version'] == '4.4.1'
+    assert ('warning' in result) is expect_warning
+    assert [call['mode'] for call in calls] == ['version', 'get_cats']
+
+
+def test_sab_connection_test_succeeds_when_categories_unreadable(monkeypatch):
+    def fake_sab_api(_settings, **params):
+        if params.get('mode') == 'version':
+            return {'version': '4.4.1'}
+        raise RuntimeError('boom')
+
+    monkeypatch.setattr(download_client_service, '_sab_api', fake_sab_api)
+
+    assert download_client_service.test_sab_connection(SimpleNamespace()) == {'success': True, 'version': '4.4.1'}
+
+
+def test_strict_listings_return_none_when_client_unreadable(monkeypatch):
+    def broken(*_args, **_kwargs):
+        raise RuntimeError('connection refused')
+
+    monkeypatch.setattr(download_client_service, '_qbt_session', broken)
+    monkeypatch.setattr(download_client_service, '_sab_api', broken)
+
+    assert download_client_service.list_qbt_torrents(SimpleNamespace()) is None
+    assert download_client_service.get_all_qbt_torrents(SimpleNamespace()) == []
+    assert download_client_service.get_qbt_preferences(SimpleNamespace()) is None
+    assert download_client_service.list_sab_nzo_ids(SimpleNamespace()) is None
+    assert download_client_service.get_sab_item_category(SimpleNamespace(), 'NZO') is None
+
+
+def test_sab_category_and_id_lookups(monkeypatch):
+    def fake_sab_api(_settings, **params):
+        if params.get('mode') == 'queue':
+            return {'queue': {'slots': [{'nzo_id': 'NZO-Q', 'filename': 'Queued', 'cat': 'radarr'}]}}
+        return {'history': {'slots': [{'nzo_id': 'NZO-H', 'name': 'Done', 'category': 'optimizarr'}]}}
+
+    monkeypatch.setattr(download_client_service, '_sab_api', fake_sab_api)
+
+    assert download_client_service.list_sab_nzo_ids(SimpleNamespace()) == {'NZO-Q', 'NZO-H'}
+    assert download_client_service.get_sab_item_category(SimpleNamespace(), 'NZO-Q') == 'radarr'
+    assert download_client_service.get_sab_item_category(SimpleNamespace(), 'NZO-H') == 'optimizarr'
+    assert download_client_service.get_sab_item_category(SimpleNamespace(), 'NZO-MISSING') is None
+    assert download_client_service.get_sab_queue_items(SimpleNamespace())[0]['category'] == 'radarr'

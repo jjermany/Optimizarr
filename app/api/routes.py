@@ -1009,6 +1009,8 @@ class QBittorrentSettingsResponse(BaseModel):
     username: str
     password: str
     max_download_retries: int = 1
+    category: str = 'optimizarr'
+    remove_completed: bool = False
 
 
 class QBittorrentSettingsUpdateRequest(BaseModel):
@@ -1018,6 +1020,15 @@ class QBittorrentSettingsUpdateRequest(BaseModel):
     username: str | None = None
     password: str | None = None
     max_download_retries: int | None = None
+    category: str | None = None
+    remove_completed: bool | None = None
+
+    @field_validator('category')
+    @classmethod
+    def validate_category(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return download_client_service.normalize_download_category(value)
 
     @field_validator('max_download_retries', mode='before')
     @classmethod
@@ -1040,6 +1051,7 @@ class SabnzbdSettingsResponse(BaseModel):
     port: int
     api_key: str
     max_download_retries: int = 10
+    category: str = 'optimizarr'
 
 
 class SabnzbdSettingsUpdateRequest(BaseModel):
@@ -1048,6 +1060,14 @@ class SabnzbdSettingsUpdateRequest(BaseModel):
     port: int | None = Field(default=None, ge=1, le=65535)
     api_key: str | None = None
     max_download_retries: int | None = None
+    category: str | None = None
+
+    @field_validator('category')
+    @classmethod
+    def validate_category(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return download_client_service.normalize_download_category(value)
 
     @field_validator('max_download_retries', mode='before')
     @classmethod
@@ -2820,9 +2840,21 @@ def cancel_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Ses
 
     # If the job is currently tracked in an external download client, remove it
     # there first so reset really stops the in-progress transfer.
+    # Only items Optimizarr owns are removed; a download borrowed from another
+    # app is detached and left exactly as it is.
+    from app.services import download_ownership_service as _ownership
+
     if dj.download_hash and dj.client_type == 'qbittorrent':
         qbt = download_client_service.get_or_create_qbt_settings(db)
-        if qbt.enabled and not download_client_service.remove_qbt_torrent(qbt, dj.download_hash, delete_files=True):
+        if qbt.enabled and not _ownership.qbt_hash_is_owned(db, qbt, dj.download_hash):
+            logger.info(
+                'Download job %s: qBittorrent torrent %s is not owned by Optimizarr (or is gone); detaching only',
+                dj.id,
+                dj.download_hash,
+            )
+        elif qbt.enabled and download_client_service.remove_qbt_torrent(qbt, dj.download_hash, delete_files=True):
+            _ownership.forget_owned_item(db, 'qbittorrent', dj.download_hash)
+        elif qbt.enabled:
             # remove_qbt_torrent deliberately refuses completed/seeding torrents;
             # detach from those (qBit keeps seeding) instead of failing the reset.
             qbt_status = download_client_service.get_qbt_status(qbt, dj.download_hash)
@@ -2839,8 +2871,16 @@ def cancel_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Ses
             )
     elif dj.download_hash and dj.client_type == 'sabnzbd':
         sab = download_client_service.get_or_create_sab_settings(db)
-        if sab.enabled and not download_client_service.remove_sab_job(sab, dj.download_hash, delete_files=True):
-            raise HTTPException(status_code=502, detail='Failed to remove item from SABnzbd')
+        if sab.enabled and not _ownership.sab_nzo_is_owned(db, sab, dj.download_hash):
+            logger.info(
+                'Download job %s: SABnzbd job %s is not owned by Optimizarr (or is gone); detaching only',
+                dj.id,
+                dj.download_hash,
+            )
+        elif sab.enabled:
+            if not download_client_service.remove_sab_job(sab, dj.download_hash, delete_files=True):
+                raise HTTPException(status_code=502, detail='Failed to remove item from SABnzbd')
+            _ownership.forget_owned_item(db, 'sabnzbd', dj.download_hash)
 
     dj.status = DownloadJobStatus.pending.value
     dj.error_message = None

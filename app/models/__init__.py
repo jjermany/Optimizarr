@@ -1,4 +1,5 @@
 from app.models.auth import AdminUser, AuthSession
+from app.models.download_client_item import DownloadClientItem
 from app.models.download_client_settings import DownloadClientSettings
 from app.models.discovery_index import DiscoveryFileIndex
 from app.models.download_job import DownloadJob
@@ -15,6 +16,7 @@ from app.models.settings import Settings
 __all__ = [
     'AdminUser',
     'AuthSession',
+    'DownloadClientItem',
     'DownloadClientSettings',
     'DiscoveryFileIndex',
     'DownloadJob',

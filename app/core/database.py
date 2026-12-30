@@ -187,6 +187,27 @@ def init_db() -> None:
         )
         _add_column_if_missing(
             connection,
+            'qbittorrent_settings',
+            'category',
+            "category VARCHAR(255) NOT NULL DEFAULT 'optimizarr'",
+        )
+        _add_column_if_missing(
+            connection,
+            'sabnzbd_settings',
+            'category',
+            "category VARCHAR(255) NOT NULL DEFAULT 'optimizarr'",
+        )
+        # Off for existing databases so an update never starts deleting
+        # torrents on its own; new installs create the column from the model
+        # default (on).
+        _add_column_if_missing(
+            connection,
+            'qbittorrent_settings',
+            'remove_completed',
+            'remove_completed BOOLEAN NOT NULL DEFAULT 0',
+        )
+        _add_column_if_missing(
+            connection,
             'notification_settings',
             'notify_on_job_interrupted',
             'notify_on_job_interrupted BOOLEAN NOT NULL DEFAULT 1',

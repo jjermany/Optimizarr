@@ -14,7 +14,8 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy.orm import Session
+from sqlalchemy import func
+from sqlalchemy.orm import Session, object_session
 
 from app.core.database import SessionLocal
 from app.models.download_job import DownloadJob, DownloadJobStatus
@@ -22,6 +23,7 @@ from app.models.job import Job
 from app.models.library import DownloadQualityProfileEnum, Library, LibraryProfile
 from app.models.settings import QueueSortEnum, Settings
 from app.services import download_client_service, notification_service, prowlarr_service
+from app.services import download_ownership_service as ownership
 from app.services.job_service import (
     cleanup_replaced_optimized_outputs,
     create_job,
@@ -117,6 +119,29 @@ _qbt_strike_state: dict[str, dict[str, object]] = {}
 _last_qbt_strike_cleanup_monotonic = 0.0
 _SAB_ORPHAN_CLEANUP_INTERVAL_SECONDS = 300
 _last_sab_orphan_cleanup_monotonic = 0.0
+# Evidence about the most recent grab of each DownloadJob: which client ids
+# already existed before it and when it ran. An item found later is only
+# recorded as ours when this shows the grab created it. In-memory only; after
+# a restart a hash-less grab that was not matched yet stays unclaimed.
+_grab_evidence: dict[int, dict[str, object]] = {}
+_GRAB_CLAIM_CLOCK_SKEW_SECONDS = 60
+_GRAB_CLAIM_WINDOW_SECONDS = 600
+# Finished-seed removal ("Remove completed") runs on its own short-lived
+# thread so slow qBittorrent calls never delay download progress polling.
+_QBT_REMOVE_COMPLETED_INTERVAL_SECONDS = 300
+_last_qbt_remove_completed_monotonic = 0.0
+_qbt_remove_completed_thread: threading.Thread | None = None
+_qbt_remove_completed_lock = threading.Lock()
+# hash -> wall-clock time the torrent was last seen complete and still seeding.
+# Needed to tell an inactive-limit stop from a torrent stopped by hand.
+_qbt_last_seen_seeding: dict[str, float] = {}
+# A DownloadJob in any other status still needs its torrent.
+_QBT_SEED_RELEASED_JOB_STATUSES = {
+    DownloadJobStatus.complete.value,
+    DownloadJobStatus.file_deleted.value,
+    DownloadJobStatus.failed.value,
+    DownloadJobStatus.timed_out.value,
+}
 _DOWNLOAD_ATTEMPTS_CLOSED_STATUSES = {
     DownloadJobStatus.waiting_encode.value,
     DownloadJobStatus.fallback_queued.value,
@@ -252,6 +277,8 @@ def _monitor_loop() -> None:
             ) > 0
 
             _process_downloading_jobs(db)
+            # Runs whether or not downloads are active, on its own thread.
+            _maybe_start_qbt_remove_completed()
 
             # Safety net: when the pipeline is otherwise idle, periodically
             # reconcile non-active download jobs so completed qBit items that
@@ -557,13 +584,157 @@ def _qbt_settings_bool(settings: Settings | None, attr_name: str, env_name: str,
     return _env_bool(env_name, default)
 
 
-def _qbt_torrent_has_optimizarr_ownership(torrent: dict) -> bool:
-    tag_values = str(torrent.get('tags') or '').split(',')
-    category = str(torrent.get('category') or '').strip().lower()
-    return (
-        download_client_service._QBT_TAG in {tag.strip().lower() for tag in tag_values}
-        or category == download_client_service._QBT_TAG
+def _download_job_client_item_is_owned(db: Session, dj: DownloadJob, qbt, sab) -> bool:
+    """Return True only when Optimizarr owns the client item this job points at."""
+    client_type = str(dj.client_type or '').strip().lower()
+    client_id = str(dj.download_hash or '').strip()
+    if not client_id:
+        return False
+    if client_type == ownership.SABNZBD:
+        return ownership.sab_nzo_is_owned(db, sab, client_id)
+    if client_type == ownership.QBITTORRENT and qbt is not None:
+        return ownership.qbt_hash_is_owned(db, qbt, client_id)
+    return False
+
+
+def _remember_grab(dj: DownloadJob, client_type: str, existing_ids, started: float, finished: float) -> None:
+    cutoff = time.time() - 86400
+    for job_id in [key for key, value in _grab_evidence.items() if float(value.get('finished') or 0) < cutoff]:
+        _grab_evidence.pop(job_id, None)
+    _grab_evidence[dj.id] = {
+        'client_type': client_type,
+        'ids': frozenset(existing_ids or ()),
+        'started': started,
+        'finished': finished,
+    }
+
+
+# How the caller learned the client id it wants to claim.
+_CLAIM_ID_FROM_GRAB_RESPONSE = 'grab_response'   # Prowlarr's grab call returned it
+_CLAIM_ID_FOUND_BY_MATCHING = 'matched'          # looked up in the client by title/time
+
+
+def _claim_grabbed_client_item(
+    db: Session,
+    dj: DownloadJob,
+    qbt,
+    sab,
+    client_type: str,
+    client_id: str,
+    *,
+    found_by: str,
+    torrent: dict | None = None,
+    item_name: str | None = None,
+) -> bool:
+    """Record ownership of a client item when this job's grab created it.
+
+    An item that was already in the client before the grab, or that cannot be
+    tied to the grab, is borrowed and is never recorded.
+
+    ``found_by`` says where the id came from. An id found by matching must
+    also carry the name of the release that was grabbed (``torrent['name']``
+    or ``item_name``): a fuzzy title match is good enough to import from, but
+    not to claim. A missing name is a mismatch.
+    """
+    if found_by not in (_CLAIM_ID_FROM_GRAB_RESPONSE, _CLAIM_ID_FOUND_BY_MATCHING):
+        return False
+    evidence = _grab_evidence.get(dj.id)
+    normalized = ownership.normalize_client_id(client_type, client_id)
+    if not evidence or not normalized or evidence.get('client_type') != client_type:
+        return False
+    if normalized in evidence['ids']:
+        return False
+    if client_type == ownership.SABNZBD and not normalized.lower().startswith('sabnzbd_nzo'):
+        return False  # a guid/URL fallback from the grab response, not an NZO id
+    matched_name = torrent.get('name') if isinstance(torrent, dict) else item_name
+    if found_by == _CLAIM_ID_FOUND_BY_MATCHING:
+        release_key = _normalize_release_key(dj.release_name)
+        if not release_key or _normalize_release_key(str(matched_name or '')) != release_key:
+            return False
+    if qbt is None and client_type == ownership.QBITTORRENT:
+        qbt = download_client_service.get_or_create_qbt_settings(db)
+    if sab is None and client_type == ownership.SABNZBD:
+        sab = download_client_service.get_or_create_sab_settings(db)
+    started = float(evidence['started'])
+    finished = float(evidence['finished'])
+    added_on: float | None = None
+    if client_type == ownership.QBITTORRENT and isinstance(torrent, dict):
+        try:
+            added_on = float(torrent.get('added_on'))
+        except (TypeError, ValueError):
+            added_on = None
+    if added_on is not None and added_on > 0:
+        # Prowlarr adds the torrent while the grab call is running.
+        if not (started - _GRAB_CLAIM_CLOCK_SKEW_SECONDS <= added_on <= finished + _GRAB_CLAIM_CLOCK_SKEW_SECONDS):
+            return False
+    elif time.time() > finished + _GRAB_CLAIM_WINDOW_SECONDS:
+        return False
+    settings = qbt if client_type == ownership.QBITTORRENT else sab
+    return ownership.record_owned_item(
+        db,
+        client_type,
+        normalized,
+        category=download_client_service.configured_category(settings),
     )
+
+
+def _mark_qbt_download(
+    db: Session,
+    dj: DownloadJob,
+    qbt,
+    torrent_hash: str,
+    *,
+    torrent: dict | None = None,
+    just_claimed: bool = False,
+    max_attempts: int = 5,
+) -> None:
+    """Tag and categorize a job's torrent, but only when Optimizarr owns it.
+
+    A borrowed torrent (another app added it first) is left exactly as it is.
+    The category comes from the ownership record made at grab time, so a later
+    settings change never recategorizes an existing download.
+    """
+    normalized = ownership.normalize_client_id(ownership.QBITTORRENT, torrent_hash)
+    if not normalized:
+        return
+    if not just_claimed:
+        info = torrent if isinstance(torrent, dict) else download_client_service.get_qbt_torrent(qbt, normalized)
+        if info is None:
+            return  # not visible in qBittorrent yet; a later poll retries
+        if not ownership.qbt_torrent_is_owned(db, qbt, {**info, 'hash': normalized}):
+            logger.info(
+                'Download job %s: qBittorrent torrent %s was not added by Optimizarr; leaving its tags and category alone',
+                dj.id,
+                normalized,
+            )
+            _tagged_job_ids.add(dj.id)
+            return
+    row = ownership.get_owned_item(db, ownership.QBITTORRENT, normalized)
+    category = str(row.category or '').strip() if row is not None else ''
+    if category:
+        confirmed = download_client_service.mark_qbt_torrent(
+            qbt, normalized, category=category, max_attempts=max_attempts,
+        )
+    else:
+        confirmed = download_client_service.tag_qbt_torrent(qbt, normalized, max_attempts=max_attempts)
+    if confirmed:
+        _tagged_job_ids.add(dj.id)
+
+
+def _categorize_sab_download(db: Session, dj: DownloadJob, sab, nzo_id: str) -> None:
+    """Set category/priority on a job's NZB, but only when our grab created it."""
+    row = ownership.get_owned_item(db, ownership.SABNZBD, nzo_id)
+    if row is None:
+        logger.info(
+            'Download job %s: SABnzbd job %s was not added by this grab; leaving its category alone',
+            dj.id,
+            nzo_id,
+        )
+        _categorized_sab_job_ids.add(dj.id)
+        return
+    category = str(row.category or '').strip() or download_client_service.configured_category(sab)
+    if download_client_service.set_sab_category_and_priority(sab, nzo_id, category=category):
+        _categorized_sab_job_ids.add(dj.id)
 
 
 def _qbt_torrent_is_private(torrent: dict) -> bool:
@@ -604,8 +775,7 @@ def _qbt_torrent_download_speed(torrent: dict) -> int:
 
 
 def _qbt_torrent_strike_reason(torrent: dict, settings: Settings | None = None) -> tuple[str, int, bool] | None:
-    if not _qbt_torrent_has_optimizarr_ownership(torrent):
-        return None
+    """Strike rule for a torrent. Callers must check ownership first."""
     state = str(torrent.get('state') or '').strip()
     if state in _QBT_METADATA_STATES:
         max_strikes = _qbt_settings_int(
@@ -719,6 +889,8 @@ def _cleanup_stale_qbt_torrents(db: Session, qbt, *, force: bool = False) -> int
             continue
         seen_hashes.add(torrent_hash)
         strike_rule = _qbt_torrent_strike_reason(torrent, settings)
+        if strike_rule and not ownership.qbt_torrent_is_owned(db, qbt, torrent):
+            strike_rule = None
         if not strike_rule:
             _reset_qbt_strike(torrent_hash)
             continue
@@ -739,6 +911,7 @@ def _cleanup_stale_qbt_torrents(db: Session, qbt, *, force: bool = False) -> int
         if download_client_service.remove_qbt_torrent(qbt, torrent_hash, delete_files=delete_files):
             removed += 1
             _reset_qbt_strike(torrent_hash)
+            ownership.forget_owned_item(db, ownership.QBITTORRENT, torrent_hash)
             logger.warning(
                 'Removed Optimizarr qBittorrent torrent after %s strikes: hash=%s name=%r delete_files=%s reason=%s',
                 max_strikes,
@@ -832,6 +1005,8 @@ def _retarget_download_jobs_to_client_item(
     *,
     client_type: str,
     download_hash: str,
+    torrent: dict | None = None,
+    item_name: str | None = None,
 ) -> None:
     if not download_hash:
         return
@@ -840,6 +1015,12 @@ def _retarget_download_jobs_to_client_item(
         return
 
     primary = jobs[0]
+    if primary.download_hash != download_hash:
+        # The kept item may be the one this job's own grab created.
+        _claim_grabbed_client_item(
+            db, primary, None, None, client_type, download_hash,
+            found_by=_CLAIM_ID_FOUND_BY_MATCHING, torrent=torrent, item_name=item_name,
+        )
     changed = False
     if primary.client_type != client_type:
         primary.client_type = client_type
@@ -927,13 +1108,18 @@ def _reconcile_duplicate_qbt_downloads(db: Session, qbt) -> int:
             key,
             client_type='qbittorrent',
             download_hash=keep_hash,
+            torrent=keep,
         )
         for torrent in torrents:
             torrent_hash = str(torrent.get('hash') or '').strip().lower()
             if not torrent_hash or torrent_hash == keep_hash:
                 continue
+            if not ownership.qbt_torrent_is_owned(db, qbt, torrent):
+                # Another app's download of the same title is not ours to remove.
+                continue
             if download_client_service.remove_qbt_torrent(qbt, torrent_hash, delete_files=True):
                 removed += 1
+                ownership.forget_owned_item(db, ownership.QBITTORRENT, torrent_hash)
                 logger.warning(
                     'Removed duplicate qBittorrent alternative for %s: hash=%s name=%r; keeping hash=%s',
                     key,
@@ -1010,13 +1196,18 @@ def _reconcile_duplicate_sab_downloads(db: Session, sab) -> int:
             key,
             client_type='sabnzbd',
             download_hash=keep_nzo,
+            item_name=str(keep.get('name') or ''),
         )
         for item in items:
             nzo_id = str(item.get('nzo_id') or '').strip()
             if not nzo_id or nzo_id == keep_nzo:
                 continue
+            if not ownership.sab_item_is_owned(db, nzo_id, item.get('category')):
+                # Another app's download of the same title is not ours to remove.
+                continue
             if download_client_service.remove_sab_job(sab, nzo_id, delete_files=True):
                 removed += 1
+                ownership.forget_owned_item(db, ownership.SABNZBD, nzo_id)
                 logger.warning(
                     'Removed duplicate SABnzbd alternative for %s: nzo=%s name=%r; keeping nzo=%s',
                     key,
@@ -1065,7 +1256,12 @@ def _find_sab_queue_item_for_download_job(dj: DownloadJob, sab) -> dict | None:
     if not candidates:
         return None
 
-    def score(item: dict) -> tuple[float, int]:
+    # Prefer an item that appeared after this job's grab: that is the one the
+    # grab created, rather than another app's download of the same title.
+    evidence = _grab_evidence.get(dj.id) if dj.id is not None else None
+    known_before_grab = evidence['ids'] if evidence and evidence.get('client_type') == 'sabnzbd' else None
+
+    def score(item: dict) -> tuple[int, float, int]:
         try:
             percentage = float(item.get('percentage') or 0)
         except (TypeError, ValueError):
@@ -1074,7 +1270,10 @@ def _find_sab_queue_item_for_download_job(dj: DownloadJob, sab) -> dict | None:
             index = int(item.get('index') or 0)
         except (TypeError, ValueError):
             index = 0
-        return (percentage, -index)
+        is_new = int(
+            known_before_grab is not None and str(item.get('nzo_id') or '').strip() not in known_before_grab
+        )
+        return (is_new, percentage, -index)
 
     return max(candidates, key=score)
 
@@ -3473,11 +3672,20 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
         _remove_duplicate_unstarted_download_job(db, dj, identity_blocker)
         return
 
+    # What already exists in the client before the grab. Anything in here was
+    # added by someone else (or an earlier grab) and is never claimed below.
+    pre_grab_ids: frozenset[str] = frozenset()
     if str(best.get('protocol') or '').strip().lower() == 'torrent' and qbt.enabled:
-        existing_torrent = _find_existing_qbt_torrent_for_release(
-            best,
-            download_client_service.get_all_qbt_torrents(qbt),
+        pre_grab_torrents = download_client_service.list_qbt_torrents(qbt)
+        if pre_grab_torrents is None:
+            _defer_search_for_unreachable_client(db, dj, 'qBittorrent')
+            return
+        pre_grab_ids = frozenset(
+            str(torrent.get('hash') or '').strip().lower()
+            for torrent in pre_grab_torrents
+            if str(torrent.get('hash') or '').strip()
         )
+        existing_torrent = _find_existing_qbt_torrent_for_release(best, pre_grab_torrents)
         if existing_torrent is not None:
             existing_hash = str(existing_torrent.get('hash') or '').strip().lower()
             if existing_hash:
@@ -3503,12 +3711,20 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
                 db.commit()
                 db.refresh(dj)
                 _publish_download_job(dj)
-                if download_client_service.tag_qbt_torrent(qbt, existing_hash):
-                    _tagged_job_ids.add(dj.id)
+                # Tagged only when it is already ours; another app's torrent
+                # is borrowed for the import and otherwise left alone.
+                _mark_qbt_download(db, dj, qbt, existing_hash, torrent=existing_torrent)
                 return
 
-    if str(best.get('protocol') or '').strip().lower() == 'usenet' and sab.enabled and release_title:
-        existing_nzo = download_client_service.find_sab_nzo_for_release(sab, release_title)
+    if str(best.get('protocol') or '').strip().lower() == 'usenet' and sab.enabled:
+        pre_grab_nzo_ids = download_client_service.list_sab_nzo_ids(sab)
+        if pre_grab_nzo_ids is None:
+            _defer_search_for_unreachable_client(db, dj, 'SABnzbd')
+            return
+        pre_grab_ids = frozenset(pre_grab_nzo_ids)
+        existing_nzo = (
+            download_client_service.find_sab_nzo_for_release(sab, release_title) if release_title else ''
+        )
         if existing_nzo:
             logger.warning(
                 'Download job %s: reusing existing SABnzbd NZO %s for release %r instead of re-grabbing',
@@ -3532,8 +3748,7 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
             db.commit()
             db.refresh(dj)
             _publish_download_job(dj)
-            if download_client_service.set_sab_category_and_priority(sab, existing_nzo, category='optimizarr'):
-                _categorized_sab_job_ids.add(dj.id)
+            _categorize_sab_download(db, dj, sab, existing_nzo)
             _sync_sab_download_job_state_from_client(db, dj, sab)
             return
 
@@ -3543,11 +3758,20 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
         best.get('title'),
         str(best.get('protocol', '') or '').lower() or 'unknown',
     )
+    grab_started = time.time()
     grab_result = prowlarr_service.grab(
         prowlarr,
         best.get('guid', ''),
         best.get('indexerId', 0),
     )
+    if grab_result is not None:
+        _remember_grab(
+            dj,
+            _client_type_for_protocol(str(best.get('protocol') or '')),
+            pre_grab_ids,
+            grab_started,
+            time.time(),
+        )
 
     if grab_result is None:
         _retry_failed_download(
@@ -3617,14 +3841,22 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
         # waiting for a later poll cycle.
         synced_from_sab = False
         if client_type == 'qbittorrent' and qbt.enabled:
-            recovered = _recover_qbt_hash_for_job(dj, download_client_service.get_all_qbt_torrents(qbt))
+            post_grab_torrents = download_client_service.get_all_qbt_torrents(qbt)
+            recovered = _recover_qbt_hash_for_job(dj, post_grab_torrents)
             if recovered:
                 dj.download_hash = recovered
                 db.commit()
                 db.refresh(dj)
                 logger.info('Download job %s: recovered qBit hash immediately after grab: %s', dj.id, recovered)
-                if download_client_service.tag_qbt_torrent(qbt, recovered):
-                    _tagged_job_ids.add(dj.id)
+                recovered_torrent = next(
+                    (t for t in post_grab_torrents if str(t.get('hash') or '').strip().lower() == recovered),
+                    None,
+                )
+                claimed = _claim_grabbed_client_item(
+                    db, dj, qbt, sab, 'qbittorrent', recovered,
+                    found_by=_CLAIM_ID_FOUND_BY_MATCHING, torrent=recovered_torrent,
+                )
+                _mark_qbt_download(db, dj, qbt, recovered, torrent=recovered_torrent, just_claimed=claimed)
                 _reconcile_duplicate_qbt_downloads(db, qbt)
         elif client_type == 'sabnzbd' and sab.enabled and dj.release_name:
             recovered = download_client_service.find_sab_nzo_for_release(sab, dj.release_name)
@@ -3633,8 +3865,12 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
                 db.commit()
                 db.refresh(dj)
                 logger.info('Download job %s: recovered SABnzbd NZO id immediately after grab: %s', dj.id, recovered)
-                if download_client_service.set_sab_category_and_priority(sab, recovered, category='optimizarr'):
-                    _categorized_sab_job_ids.add(dj.id)
+                _claim_grabbed_client_item(
+                    db, dj, qbt, sab, 'sabnzbd', recovered,
+                    found_by=_CLAIM_ID_FOUND_BY_MATCHING,
+                    item_name=download_client_service.get_sab_item_name(sab, recovered),
+                )
+                _categorize_sab_download(db, dj, sab, recovered)
                 _reconcile_duplicate_sab_downloads(db, sab)
                 synced_from_sab = _sync_sab_download_job_state_from_client(db, dj, sab)
 
@@ -3658,17 +3894,279 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
     _publish_download_job(dj)
     logger.info('Download job %s now downloading via %s; hash=%s', dj.id, client_type, dj.download_hash)
 
-    # Tag the torrent in qBittorrent so it's identifiable in the client UI.
+    # Record the item as ours when this grab created it, then tag it and set
+    # the configured category. The grab itself goes through Prowlarr, which
+    # assigns its own category, so ours has to be applied afterwards.
     # Use the already-normalised hash to be consistent with what is stored in the DB.
     if client_type == 'qbittorrent' and qbt.enabled:
-        if download_client_service.tag_qbt_torrent(qbt, normalised_hash):
-            _tagged_job_ids.add(dj.id)
+        claimed = _claim_grabbed_client_item(
+            db, dj, qbt, sab, 'qbittorrent', normalised_hash, found_by=_CLAIM_ID_FROM_GRAB_RESPONSE,
+        )
+        _mark_qbt_download(db, dj, qbt, normalised_hash, just_claimed=claimed)
         _reconcile_duplicate_qbt_downloads(db, qbt)
     elif client_type == 'sabnzbd' and sab.enabled and dj.download_hash:
-        if download_client_service.set_sab_category_and_priority(sab, dj.download_hash, category='optimizarr'):
-            _categorized_sab_job_ids.add(dj.id)
+        _claim_grabbed_client_item(
+            db, dj, qbt, sab, 'sabnzbd', dj.download_hash, found_by=_CLAIM_ID_FROM_GRAB_RESPONSE,
+        )
+        _categorize_sab_download(db, dj, sab, dj.download_hash)
         _reconcile_duplicate_sab_downloads(db, sab)
         _sync_sab_download_job_state_from_client(db, dj, sab)
+
+
+def _defer_search_for_unreachable_client(db: Session, dj: DownloadJob, client_label: str) -> None:
+    """Keep a job searching when the download client cannot be read.
+
+    Without knowing what is already in the client, a grab could not be told
+    apart from another app's download, so nothing is grabbed until it answers.
+    """
+    dj.error_message = f'{client_label} unreachable; will retry'
+    dj.created_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(dj)
+    _publish_download_job(dj)
+    logger.warning('Download job %s: %s could not be read; deferring grab', dj.id, client_label)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Remove completed: finished qBittorrent seeds
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _qbt_path_key(value: object) -> str:
+    text = str(value or '').strip().replace('\\', '/')
+    while len(text) > 1 and text.endswith('/'):
+        text = text[:-1]
+    return text
+
+
+def _qbt_content_path_is_shared(torrent: dict, all_torrents: list[dict]) -> bool:
+    """True when another torrent uses the same files (or the path is unknown)."""
+    own_hash = str(torrent.get('hash') or '').strip().lower()
+    own_path = _qbt_path_key(torrent.get('content_path'))
+    if not own_path:
+        return True  # cannot prove the files are exclusively ours
+    for other in all_torrents:
+        if str(other.get('hash') or '').strip().lower() == own_hash:
+            continue
+        other_path = _qbt_path_key(other.get('content_path'))
+        if not other_path:
+            save_path = _qbt_path_key(other.get('save_path'))
+            name = str(other.get('name') or '').strip()
+            if not save_path or not name:
+                return True  # cannot rule out that it uses the same files
+            other_path = f'{save_path}/{name}'
+        if other_path == own_path or other_path.startswith(own_path + '/') or own_path.startswith(other_path + '/'):
+            return True
+    return False
+
+
+def _paths_overlap(left: str, right: str) -> bool:
+    return bool(left and right) and (
+        left == right or left.startswith(right + '/') or right.startswith(left + '/')
+    )
+
+
+def _download_job_still_needs_qbt_torrent(db: Session, torrent: dict) -> bool:
+    """True when a DownloadJob that is not finished with it references the torrent.
+
+    Jobs normally reference the hash. A job without a hash (adopted from the
+    completed folder, or grabbed without a hash coming back) is matched by
+    the files it points at or by title instead.
+    """
+    torrent_hash = str(torrent.get('hash') or '').strip().lower()
+    rows = (
+        db.query(DownloadJob.status)
+        .filter(func.lower(DownloadJob.download_hash) == torrent_hash)
+        .all()
+    )
+    if any(status not in _QBT_SEED_RELEASED_JOB_STATUSES for (status,) in rows):
+        return True
+
+    hashless_jobs = (
+        db.query(DownloadJob)
+        .filter(
+            DownloadJob.download_hash.is_(None),
+            DownloadJob.status.notin_(list(_QBT_SEED_RELEASED_JOB_STATUSES) + [DownloadJobStatus.pending.value]),
+        )
+        .all()
+    )
+    if not hashless_jobs:
+        return False
+    content_path = _qbt_path_key(torrent.get('content_path'))
+    torrent_keys = _download_identity_keys(str(torrent.get('name') or ''))
+    for job in hashless_jobs:
+        if str(job.client_type or 'qbittorrent').lower() != 'qbittorrent':
+            continue
+        job_paths = [_qbt_path_key(job.downloaded_file_path)]
+        try:
+            review = json.loads(job.review_data or '{}')
+        except (TypeError, ValueError):
+            review = {}
+        if isinstance(review, dict):
+            job_paths.append(_qbt_path_key(review.get('save_path')))
+            for candidate in review.get('candidates') or []:
+                if isinstance(candidate, dict):
+                    job_paths.append(_qbt_path_key(candidate.get('path')))
+        if any(_paths_overlap(path, content_path) for path in job_paths if path):
+            return True
+        if job.status == DownloadJobStatus.searching.value:
+            continue  # looking for a new release; an old seed of the same title is not needed
+        job_keys = _download_identity_keys(job.source_file_path) | _download_identity_keys(job.release_name)
+        if torrent_keys and not torrent_keys.isdisjoint(job_keys):
+            return True
+    return False
+
+
+def _qbt_finished_seed_removal_decision(
+    db: Session,
+    qbt,
+    torrent: dict,
+    all_torrents: list[dict],
+    prefs: dict,
+    now: float,
+) -> tuple[str, bool] | None:
+    """Return (limit reached, delete files) when a torrent may be removed.
+
+    Every condition must hold: stopped at 100%, owned by Optimizarr, a seeding
+    limit that applies to it was reached, and no DownloadJob still needs it.
+    """
+    torrent_hash = str(torrent.get('hash') or '').strip().lower()
+    if not torrent_hash:
+        return None
+    if str(torrent.get('state') or '') not in download_client_service.QBT_FINISHED_SEED_STATES:
+        return None
+    try:
+        progress = float(torrent.get('progress'))
+    except (TypeError, ValueError):
+        return None
+    if progress < 1.0:
+        return None
+    reason = download_client_service.qbt_seeding_limit_reached(
+        torrent,
+        prefs,
+        now=now,
+        last_seen_seeding=_qbt_last_seen_seeding.get(torrent_hash),
+    )
+    if not reason:
+        return None  # includes a torrent stopped by hand before its limit
+    if not ownership.qbt_torrent_is_owned(db, qbt, torrent):
+        return None
+    if _download_job_still_needs_qbt_torrent(db, torrent):
+        return None
+    return reason, not _qbt_content_path_is_shared(torrent, all_torrents)
+
+
+def _note_seeding_qbt_torrents(torrents: list[dict], now: float) -> None:
+    seeding_states = download_client_service._QBT_COMPLETE_STATES - download_client_service.QBT_FINISHED_SEED_STATES
+    present: set[str] = set()
+    for torrent in torrents:
+        torrent_hash = str(torrent.get('hash') or '').strip().lower()
+        if not torrent_hash:
+            continue
+        present.add(torrent_hash)
+        if str(torrent.get('state') or '') in seeding_states:
+            _qbt_last_seen_seeding[torrent_hash] = now
+    for gone in set(_qbt_last_seen_seeding) - present:
+        _qbt_last_seen_seeding.pop(gone, None)
+
+
+def _remove_completed_qbt_torrents(db: Session, qbt=None) -> int:
+    """Remove owned torrents (and their files) that qBittorrent finished seeding.
+
+    Mirrors Sonarr/Radarr's "Remove Completed". The library copy is a hard
+    link or a copy, so deleting the torrent's files never touches it. If
+    preferences or torrents cannot be read the run is skipped: missing data
+    is never treated as permission to delete.
+    """
+    if qbt is None:
+        qbt = download_client_service.get_or_create_qbt_settings(db)
+    if not getattr(qbt, 'enabled', False) or not getattr(qbt, 'remove_completed', False):
+        return 0
+
+    prefs = download_client_service.get_qbt_preferences(qbt)
+    torrents = download_client_service.list_qbt_torrents(qbt) if prefs is not None else None
+    if prefs is None or torrents is None:
+        logger.warning('Remove completed: qBittorrent preferences or torrents unreadable; skipping this run')
+        return 0
+
+    now = time.time()
+    _note_seeding_qbt_torrents(torrents, now)
+
+    removed = 0
+    for torrent in torrents:
+        if _qbt_finished_seed_removal_decision(db, qbt, torrent, torrents, prefs, now) is None:
+            continue
+        torrent_hash = str(torrent.get('hash') or '').strip().lower()
+
+        # Re-read everything right before deleting and check again.
+        fresh_prefs = download_client_service.get_qbt_preferences(qbt)
+        fresh_torrents = download_client_service.list_qbt_torrents(qbt) if fresh_prefs is not None else None
+        if fresh_prefs is None or fresh_torrents is None:
+            logger.warning('Remove completed: qBittorrent became unreadable; stopping this run')
+            break
+        fresh = next(
+            (t for t in fresh_torrents if str(t.get('hash') or '').strip().lower() == torrent_hash),
+            None,
+        )
+        decision = (
+            _qbt_finished_seed_removal_decision(db, qbt, fresh, fresh_torrents, fresh_prefs, time.time())
+            if fresh is not None
+            else None
+        )
+        if decision is None:
+            logger.info('Remove completed: torrent %s changed before the delete; leaving it', torrent_hash)
+            continue
+        reason, delete_files = decision
+
+        def _still_removable(info: dict, _hash=torrent_hash, _torrents=fresh_torrents, _prefs=fresh_prefs) -> bool:
+            return _qbt_finished_seed_removal_decision(
+                db, qbt, {**info, 'hash': _hash}, _torrents, _prefs, time.time(),
+            ) is not None
+
+        if not download_client_service.remove_finished_qbt_seed(
+            qbt, torrent_hash, delete_files=delete_files, confirm=_still_removable,
+        ):
+            continue
+        removed += 1
+        _qbt_last_seen_seeding.pop(torrent_hash, None)
+        ownership.forget_owned_item(db, ownership.QBITTORRENT, torrent_hash)
+        logger.info(
+            'Remove completed: removed qBittorrent torrent %r (hash=%s) after it reached its seeding limit '
+            '(%s); files %s',
+            fresh.get('name'),
+            torrent_hash,
+            reason,
+            'deleted' if delete_files else 'kept because another torrent shares them or the path is unknown',
+        )
+    return removed
+
+
+def _run_qbt_remove_completed() -> None:
+    db = SessionLocal()
+    try:
+        _remove_completed_qbt_torrents(db)
+    except Exception:
+        logger.exception('Remove completed run failed')
+    finally:
+        db.close()
+
+
+def _maybe_start_qbt_remove_completed(*, force: bool = False) -> bool:
+    """Start a finished-seed removal run if one is due and none is running."""
+    global _last_qbt_remove_completed_monotonic, _qbt_remove_completed_thread
+    with _qbt_remove_completed_lock:
+        now_monotonic = time.monotonic()
+        if not force and now_monotonic - _last_qbt_remove_completed_monotonic < _QBT_REMOVE_COMPLETED_INTERVAL_SECONDS:
+            return False
+        if _qbt_remove_completed_thread is not None and _qbt_remove_completed_thread.is_alive():
+            return False
+        _last_qbt_remove_completed_monotonic = now_monotonic
+        _qbt_remove_completed_thread = threading.Thread(
+            target=_run_qbt_remove_completed,
+            name='qbt-remove-completed',
+            daemon=True,
+        )
+        _qbt_remove_completed_thread.start()
+        return True
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3827,8 +4325,11 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
         dj.download_hash = recovered_hash
         db.commit()
         db.refresh(dj)
-        if download_client_service.tag_qbt_torrent(qbt, recovered_hash):
-            _tagged_job_ids.add(dj.id)
+        claimed = _claim_grabbed_client_item(
+            db, dj, qbt, sab, 'qbittorrent', recovered_hash,
+            found_by=_CLAIM_ID_FOUND_BY_MATCHING, torrent=recovered,
+        )
+        _mark_qbt_download(db, dj, qbt, recovered_hash, torrent=recovered, just_claimed=claimed)
 
     # If SAB grab succeeded but Prowlarr didn't return NZO id, recover by
     # matching release name against queue/history and wait until it appears.
@@ -3842,8 +4343,15 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
             db.commit()
             db.refresh(dj)
             logger.info('Download job %s: recovered SABnzbd NZO id %s', dj.id, recovered_nzo)
-            if download_client_service.set_sab_category_and_priority(sab, recovered_nzo, category='optimizarr'):
-                _categorized_sab_job_ids.add(dj.id)
+            _claim_grabbed_client_item(
+                db, dj, qbt, sab, 'sabnzbd', recovered_nzo,
+                found_by=_CLAIM_ID_FOUND_BY_MATCHING,
+                item_name=(
+                    str(recovered_item.get('name') or '') if recovered_item
+                    else download_client_service.get_sab_item_name(sab, recovered_nzo)
+                ),
+            )
+            _categorize_sab_download(db, dj, sab, recovered_nzo)
         else:
             if dj.release_name:
                 logger.debug(
@@ -3860,8 +4368,7 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
     # yet when we grabbed it), retry with a few quick attempts each monitoring
     # loop until confirmed.
     if dj.id not in _tagged_job_ids and client_type == 'qbittorrent' and qbt.enabled and dj.download_hash:
-        if download_client_service.tag_qbt_torrent(qbt, dj.download_hash, max_attempts=3):
-            _tagged_job_ids.add(dj.id)
+        _mark_qbt_download(db, dj, qbt, dj.download_hash, max_attempts=3)
     if dj.id not in _categorized_sab_job_ids and client_type == 'sabnzbd' and sab.enabled and dj.download_hash:
         # New/recovered SAB jobs are categorized at the moment they are linked.
         # After a process restart this in-memory set is empty, but reapplying
@@ -3948,8 +4455,13 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
                 _tagged_job_ids.discard(dj.id)
                 db.commit()
                 db.refresh(dj)
-                if download_client_service.tag_qbt_torrent(qbt, replacement_hash, max_attempts=3):
-                    _tagged_job_ids.add(dj.id)
+                claimed = _claim_grabbed_client_item(
+                    db, dj, qbt, sab, 'qbittorrent', replacement_hash,
+                    found_by=_CLAIM_ID_FOUND_BY_MATCHING, torrent=replacement,
+                )
+                _mark_qbt_download(
+                    db, dj, qbt, replacement_hash, torrent=replacement, just_claimed=claimed, max_attempts=3,
+                )
             status = {
                 'progress_percent': int((replacement.get('progress', 0) or 0) * 100),
                 'eta_seconds': replacement.get('eta'),
@@ -3978,8 +4490,13 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
                 _tagged_job_ids.discard(dj.id)
                 db.commit()
                 db.refresh(dj)
-                if download_client_service.tag_qbt_torrent(qbt, replacement_hash, max_attempts=3):
-                    _tagged_job_ids.add(dj.id)
+                claimed = _claim_grabbed_client_item(
+                    db, dj, qbt, sab, 'qbittorrent', replacement_hash,
+                    found_by=_CLAIM_ID_FOUND_BY_MATCHING, torrent=replacement,
+                )
+                _mark_qbt_download(
+                    db, dj, qbt, replacement_hash, torrent=replacement, just_claimed=claimed, max_attempts=3,
+                )
                 status = {
                     'progress_percent': int((replacement.get('progress', 0) or 0) * 100),
                     'eta_seconds': replacement.get('eta'),
@@ -4005,8 +4522,15 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
                 _categorized_sab_job_ids.discard(dj.id)
                 db.commit()
                 db.refresh(dj)
-                if download_client_service.set_sab_category_and_priority(sab, replacement_nzo, category='optimizarr'):
-                    _categorized_sab_job_ids.add(dj.id)
+                _claim_grabbed_client_item(
+                    db, dj, qbt, sab, 'sabnzbd', replacement_nzo,
+                    found_by=_CLAIM_ID_FOUND_BY_MATCHING,
+                    item_name=(
+                        str(replacement_item.get('name') or '') if replacement_item
+                        else download_client_service.get_sab_item_name(sab, replacement_nzo)
+                    ),
+                )
+                _categorize_sab_download(db, dj, sab, replacement_nzo)
                 status = download_client_service.get_download_status(client_type, qbt, sab, replacement_nzo)
                 if status.get('not_found'):
                     status = {
@@ -4362,7 +4886,14 @@ def _import_temp_path(dj: DownloadJob, dest: Path) -> Path:
     return dest.parent / f'.optimizarr-import-{dj.id}-{int(time.time() * 1000)}{dest.suffix}'
 
 
-def _place_downloaded_file(dj: DownloadJob, video_file: Path, dest: Path, save_path: str) -> None:
+def _place_downloaded_file(
+    dj: DownloadJob,
+    video_file: Path,
+    dest: Path,
+    save_path: str,
+    *,
+    keep_source: bool = False,
+) -> None:
     """Place the downloaded file at dest, atomically replacing any existing file.
 
     Strategy differs by download client:
@@ -4374,6 +4905,8 @@ def _place_downloaded_file(dj: DownloadJob, video_file: Path, dest: Path, save_p
       SABnzbd     — move (rename on same fs, copy+delete across filesystems);
                     SABnzbd manages its own files so removing the original
                     is correct here.
+      keep_source — a borrowed download (another app added it): hard-link
+                    or copy like qBittorrent and never touch the original.
     New content is always staged at a temp path in dest's directory (or
     renamed directly) and then os.replace()d over dest, so an existing dest
     is never removed before its replacement is in place.
@@ -4389,7 +4922,7 @@ def _place_downloaded_file(dj: DownloadJob, video_file: Path, dest: Path, save_p
             temp_dest.unlink(missing_ok=True)
             raise
 
-    if dj.client_type == 'qbittorrent':
+    if dj.client_type == 'qbittorrent' or keep_source:
         try:
             already_linked = dest.exists() and os.path.samefile(video_file, dest)
         except OSError:
@@ -4567,7 +5100,17 @@ def _import_file(
                     version += 1
             # policy=overwrite: the new file is os.replace()d over dest, so the
             # existing output survives intact if placement fails part-way.
-            _place_downloaded_file(dj, video_file, dest, save_path)
+            # A download Optimizarr does not own is borrowed from another app:
+            # link or copy it and leave the original where it is.
+            keep_source = dj.client_type != 'qbittorrent' and not _download_job_client_item_is_owned(db, dj, qbt, sab)
+            if keep_source:
+                logger.info(
+                    'Download job %s: %s item %s was not added by Optimizarr; importing a copy and leaving it in place',
+                    dj.id,
+                    dj.client_type or 'client',
+                    dj.download_hash,
+                )
+            _place_downloaded_file(dj, video_file, dest, save_path, keep_source=keep_source)
     except Exception as exc:
         # Any failure after entering 'importing' must leave that state:
         # 'importing' is not polled, so the row would otherwise be stuck.
@@ -4686,33 +5229,67 @@ def _cleanup_download_client(
     delete_files: bool = False,
 ) -> None:
     """
-    Post-import client cleanup:
+    Post-import client cleanup, for items Optimizarr owns only:
     - SABnzbd: remove the queue/history entry and optionally request file deletion.
-    - qBittorrent: completed seeds remain untouched; incomplete failed transfers
-      may be removed when a retry explicitly requests deletion.
+    - qBittorrent: completed seeds remain untouched here (finished seeds are
+      handled separately by _remove_completed_qbt_torrents); incomplete failed
+      transfers may be removed when a retry explicitly requests deletion.
+    A borrowed item (one another app added) is never changed or removed.
     """
-    if dj.client_type == 'sabnzbd' and sab is not None and dj.download_hash:
-        if delete_files:
-            removed = download_client_service.remove_sab_job(sab, dj.download_hash, delete_files=True)
-            if not removed:
-                download_client_service.delete_sab_history(sab, dj.download_hash)
-        else:
-            download_client_service.delete_sab_history(sab, dj.download_hash)
+    if not dj.download_hash or dj.client_type not in {'sabnzbd', 'qbittorrent'}:
+        return
+    if dj.client_type == 'sabnzbd' and sab is None:
+        return
+    if dj.client_type == 'qbittorrent' and (qbt is None or not delete_files):
+        return
 
-    if dj.client_type == 'qbittorrent' and qbt is not None and dj.download_hash and delete_files:
+    db = object_session(dj)
+    own_session = db is None
+    if own_session:
+        db = SessionLocal()
+    try:
+        if not _download_job_client_item_is_owned(db, dj, qbt, sab):
+            logger.info(
+                'Download job %s: leaving %s item %s alone; it was not added by Optimizarr',
+                dj.id,
+                dj.client_type,
+                dj.download_hash,
+            )
+            return
+
+        if dj.client_type == 'sabnzbd':
+            if delete_files:
+                removed = download_client_service.remove_sab_job(sab, dj.download_hash, delete_files=True)
+                if removed:
+                    ownership.forget_owned_item(db, ownership.SABNZBD, dj.download_hash)
+                else:
+                    # Keep the ownership record so orphan cleanup can retry.
+                    download_client_service.delete_sab_history(sab, dj.download_hash)
+            else:
+                download_client_service.delete_sab_history(sab, dj.download_hash)
+                ownership.forget_owned_item(db, ownership.SABNZBD, dj.download_hash)
+            if delete_files and save_path:
+                _purge_sab_completed_path(save_path, sab)
+            return
+
         # The client service refuses this operation for completed/seeding
         # torrents, so retries can discard only an incomplete failed transfer.
-        download_client_service.remove_qbt_torrent(qbt, dj.download_hash, delete_files=True)
-
-    if delete_files and dj.client_type == 'sabnzbd' and save_path:
-        _purge_sab_completed_path(save_path)
+        # A refused (completed) torrent keeps its ownership record so it can
+        # be removed once qBittorrent has finished seeding it.
+        if download_client_service.remove_qbt_torrent(qbt, dj.download_hash, delete_files=True):
+            ownership.forget_owned_item(db, ownership.QBITTORRENT, dj.download_hash)
+    finally:
+        if own_session:
+            db.close()
 
 
 def _cleanup_orphaned_sab_completed_downloads(db: Session) -> int:
     """Remove completed Optimizarr-owned SAB payloads no active job needs.
 
     This repairs residue from older retry/import paths while keeping cleanup
-    strictly scoped to SAB entries explicitly categorized as ``optimizarr``.
+    strictly scoped to SAB entries Optimizarr owns. The configured category is
+    not proof of ownership: only jobs this app grabbed, or older jobs in the
+    literal ``optimizarr`` category, qualify.
     """
     sab = download_client_service.get_or_create_sab_settings(db)
     if not getattr(sab, 'enabled', False):
@@ -4734,26 +5311,36 @@ def _cleanup_orphaned_sab_completed_downloads(db: Session) -> int:
 
     cleaned = 0
     for item in download_client_service.get_sab_completed_history_items(sab):
-        if str(item.get('category') or '').strip().lower() != 'optimizarr':
-            continue
         nzo_id = str(item.get('nzo_id') or '').strip()
         if not nzo_id or nzo_id.lower() in active_nzo_ids:
             continue
+        if not ownership.sab_item_is_owned(db, nzo_id, item.get('category')):
+            continue
 
         removed = download_client_service.remove_sab_job(sab, nzo_id, delete_files=True)
-        _purge_sab_completed_path(str(item.get('save_path') or ''))
+        _purge_sab_completed_path(str(item.get('save_path') or ''), sab)
         if removed:
             cleaned += 1
+            ownership.forget_owned_item(db, ownership.SABNZBD, nzo_id)
             logger.info('Removed orphaned Optimizarr SAB completion %s', nzo_id)
 
     return cleaned
 
 
-def _purge_sab_completed_path(save_path: str) -> None:
-    """Best-effort removal of a SAB completed path (file or per-release directory)."""
-    root = Path(str(save_path or '').strip())
-    if not str(root):
+_SAB_UNSAFE_PURGE_DIR_NAMES = {'', '.', '..', 'complete', 'completed', 'downloads', 'nzb', 'usenet'}
+
+
+def _purge_sab_completed_path(save_path: str, sab=None) -> None:
+    """Best-effort removal of a SAB completed path (file or per-release directory).
+
+    A job without its own folder reports a shared folder as its path, so a
+    directory is refused when it is SABnzbd's completed folder itself or is
+    named like a category folder.
+    """
+    text = str(save_path or '').strip()
+    if not text:
         return
+    root = Path(text)
     try:
         if root.is_file():
             root.unlink(missing_ok=True)
@@ -4761,8 +5348,31 @@ def _purge_sab_completed_path(save_path: str) -> None:
         if root.is_dir():
             # Guard against accidental deletion of very broad roots.
             name = root.name.lower()
-            if name in {'', '.', '..', 'complete', 'downloads', 'nzb'}:
+            unsafe_names = set(_SAB_UNSAFE_PURGE_DIR_NAMES)
+            unsafe_names.add(ownership.LEGACY_CATEGORY)
+            if sab is None:
+                logger.warning('SAB cleanup skipped directory %r: SABnzbd settings unavailable', str(root))
+                return
+            for part in download_client_service.configured_category(sab).lower().split('/'):
+                unsafe_names.add(part)
+            if name in unsafe_names:
                 logger.warning('SAB cleanup skipped unsafe directory path: %r', str(root))
+                return
+            # Deleting a directory needs proof it is not a shared folder. If
+            # SABnzbd cannot say what its folders are, nothing is deleted.
+            completed_dir = download_client_service.get_sab_completed_dir(sab)
+            category_folders = download_client_service.get_sab_category_folder_names(sab)
+            if not completed_dir or category_folders is None:
+                logger.warning('SAB cleanup skipped directory %r: SABnzbd folders could not be read', str(root))
+                return
+            if name in category_folders:
+                logger.warning('SAB cleanup skipped SABnzbd category folder: %r', str(root))
+                return
+            if (
+                _same_resolved_path(root, Path(completed_dir))
+                or os.path.normcase(os.path.normpath(text)) == os.path.normcase(os.path.normpath(completed_dir))
+            ):
+                logger.warning('SAB cleanup skipped SABnzbd completed folder: %r', str(root))
                 return
             shutil.rmtree(root)
     except OSError as exc:

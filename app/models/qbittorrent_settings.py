@@ -14,3 +14,7 @@ class QBittorrentSettings(Base):
     username: Mapped[str] = mapped_column(String(255), default='admin', nullable=False)
     password: Mapped[str] = mapped_column(Text, default='', nullable=False)
     max_download_retries: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    category: Mapped[str] = mapped_column(String(255), default='optimizarr', nullable=False)
+    # On for new installs; the migration adds it as off for existing databases
+    # so an update never starts deleting torrents on its own.
+    remove_completed: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)

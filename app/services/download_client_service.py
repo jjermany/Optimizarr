@@ -42,6 +42,37 @@ _QBT_PAUSED_STATES = {'pausedDL', 'stoppedDL'}
 MEDIA_SUFFIXES = {'.mkv', '.mp4'}
 
 _QBT_TAG = 'optimizarr'
+DEFAULT_DOWNLOAD_CATEGORY = 'optimizarr'
+# States a finished torrent sits in once qBittorrent has stopped seeding it:
+# 'stoppedUP' on qBittorrent 5, 'pausedUP' on qBittorrent 4.
+QBT_FINISHED_SEED_STATES = frozenset({'stoppedUP', 'pausedUP'})
+
+
+def normalize_download_category(value: object) -> str:
+    """Trim and validate a download-client category name.
+
+    Raises ValueError for names qBittorrent/SABnzbd cannot use safely.
+    """
+    text = str(value if value is not None else '').strip()
+    if not text:
+        raise ValueError('Category cannot be empty')
+    if len(text) > 255:
+        raise ValueError('Category is too long')
+    if '\\' in text:
+        raise ValueError('Category cannot contain backslashes')
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        raise ValueError('Category cannot contain control characters')
+    if text.startswith('/') or text.endswith('/') or '//' in text:
+        raise ValueError('Category cannot start or end with "/" or contain "//"')
+    return text
+
+
+def configured_category(settings: object) -> str:
+    """Return the category configured on a client settings row."""
+    try:
+        return normalize_download_category(getattr(settings, 'category', None))
+    except ValueError:
+        return DEFAULT_DOWNLOAD_CATEGORY
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -81,6 +112,10 @@ def update_qbt_settings(db: Session, data: dict) -> QBittorrentSettings:
             value = normalize_http_host_without_port(value)
         elif key == 'max_download_retries':
             value = max(0, min(20, int(value)))
+        elif key == 'category':
+            value = normalize_download_category(value)
+        elif key == 'remove_completed':
+            value = bool(value)
         setattr(settings, key, value)
     db.commit()
     db.refresh(settings)
@@ -95,6 +130,8 @@ def qbt_settings_to_payload(s: QBittorrentSettings) -> dict:
         'username': s.username,
         'password': secrets_store.mask_secret(s.password),
         'max_download_retries': max(0, min(20, int(getattr(s, 'max_download_retries', 1) or 0))),
+        'category': configured_category(s),
+        'remove_completed': bool(getattr(s, 'remove_completed', False)),
     }
 
 
@@ -152,18 +189,53 @@ def _ensure_qbt_tag(client: httpx.Client) -> None:
         logger.warning('createTags call failed (non-fatal): %s', exc)
 
 
-def tag_qbt_torrent(s: QBittorrentSettings, torrent_hash: str, max_attempts: int = 5) -> bool:
-    """Tag a torrent with 'optimizarr' so it can be identified in the qBittorrent UI.
+def _ensure_qbt_category(client: httpx.Client, category: str) -> bool:
+    """Create a qBittorrent category if it is missing.
 
-    Calls createTags first to ensure the tag exists on older qBittorrent
-    versions, then retries addTags up to max_attempts times with a short
+    Only the name is sent: an existing category is never edited and no save
+    path is ever set. HTTP 409 means the category already exists.
+    """
+    try:
+        resp = client.post('/api/v2/torrents/createCategory', data={'category': category})
+    except Exception as exc:
+        logger.warning('createCategory call failed for %r: %s', category, exc)
+        return False
+    if resp.status_code in (200, 409):
+        return True
+    logger.warning('createCategory returned HTTP %d for %r', resp.status_code, category)
+    return False
+
+
+def _qbt_has_tag(info: dict) -> bool:
+    return _QBT_TAG in {part.strip().lower() for part in str(info.get('tags') or '').split(',')}
+
+
+def mark_qbt_torrent(
+    s: QBittorrentSettings,
+    torrent_hash: str,
+    *,
+    category: str | None = None,
+    max_attempts: int = 5,
+) -> bool:
+    """Tag a torrent with 'optimizarr' and, when given, move it to a category.
+
+    Only call this for torrents Optimizarr owns. Calls createTags first to
+    ensure the tag exists on older qBittorrent versions, creates the category
+    if it is missing, then retries up to max_attempts times with a short
     back-off to handle the race where the torrent hasn't been indexed by qBit
-    yet.  Returns True if the tag was confirmed applied, False otherwise.
+    yet (e.g. magnet links need metadata first). Returns True once the tag,
+    and the category when requested, are confirmed on the torrent.
     Use max_attempts=1 for a quick fire-and-check with no sleeping.
+
+    Automatic Torrent Management is never switched on or off here. When it is
+    on, qBittorrent may move the files after a category change, so callers
+    must read the current content_path before importing.
     """
     try:
         client = _qbt_session(s)
         _ensure_qbt_tag(client)
+        if category:
+            _ensure_qbt_category(client, category)
         hash_lower = torrent_hash.lower()
         for attempt in range(max_attempts):
             resp = client.post('/api/v2/torrents/addTags', data={'hashes': hash_lower, 'tags': _QBT_TAG})
@@ -172,34 +244,54 @@ def tag_qbt_torrent(s: QBittorrentSettings, torrent_hash: str, max_attempts: int
                     'addTags returned HTTP %d for torrent %s (attempt %d/%d)',
                     resp.status_code, torrent_hash, attempt + 1, max_attempts,
                 )
-            # Verify the tag was actually applied; the torrent may not be
-            # indexed in qBit yet if this is called immediately after the grab
-            # (e.g. magnet links require metadata resolution before qBit indexes
-            # the torrent).  5 retries × 3 s gives ~12 s total, enough for
-            # most slow-indexing scenarios.
             info = _qbt_torrent_info(client, hash_lower)
+            if info is not None and category and str(info.get('category') or '') != category:
+                resp = client.post(
+                    '/api/v2/torrents/setCategory',
+                    data={'hashes': hash_lower, 'category': category},
+                )
+                if resp.status_code != 200:
+                    logger.warning(
+                        'setCategory returned HTTP %d for torrent %s (attempt %d/%d)',
+                        resp.status_code, torrent_hash, attempt + 1, max_attempts,
+                    )
+                info = _qbt_torrent_info(client, hash_lower)
             if info is None:
                 logger.debug(
-                    'tag_qbt_torrent: torrent %s not found in qBit on attempt %d/%d — '
+                    'mark_qbt_torrent: torrent %s not found in qBit on attempt %d/%d — '
                     'torrent may not be indexed yet',
                     torrent_hash, attempt + 1, max_attempts,
                 )
-            elif _QBT_TAG in (info.get('tags') or ''):
-                logger.info('Confirmed optimizarr tag on torrent %s (attempt %d)', torrent_hash, attempt + 1)
+            elif _qbt_has_tag(info) and (not category or str(info.get('category') or '') == category):
+                logger.info(
+                    'Confirmed optimizarr tag%s on torrent %s (attempt %d)',
+                    f' and category {category!r}' if category else '',
+                    torrent_hash,
+                    attempt + 1,
+                )
                 return True
             else:
                 logger.debug(
-                    'tag_qbt_torrent: addTags sent but tag not confirmed on torrent %s '
-                    '(attempt %d/%d); current tags=%r',
-                    torrent_hash, attempt + 1, max_attempts, info.get('tags'),
+                    'mark_qbt_torrent: tag/category not confirmed on torrent %s '
+                    '(attempt %d/%d); current tags=%r category=%r',
+                    torrent_hash, attempt + 1, max_attempts, info.get('tags'), info.get('category'),
                 )
             if attempt < max_attempts - 1:
                 time.sleep(3)
-        logger.warning('Could not verify optimizarr tag on torrent %s after %d attempts', torrent_hash, max_attempts)
+        logger.warning(
+            'Could not verify optimizarr tag/category on torrent %s after %d attempts',
+            torrent_hash,
+            max_attempts,
+        )
         return False
     except Exception as exc:
         logger.warning('Failed to tag qBittorrent torrent %s: %s', torrent_hash, exc)
         return False
+
+
+def tag_qbt_torrent(s: QBittorrentSettings, torrent_hash: str, max_attempts: int = 5) -> bool:
+    """Tag an owned torrent with 'optimizarr' without changing its category."""
+    return mark_qbt_torrent(s, torrent_hash, category=None, max_attempts=max_attempts)
 
 
 def get_all_qbt_tagged_torrents(s: QBittorrentSettings) -> list[dict]:
@@ -218,21 +310,233 @@ def get_all_qbt_tagged_torrents(s: QBittorrentSettings) -> list[dict]:
         return []
 
 
-def get_all_qbt_torrents(s: QBittorrentSettings) -> list[dict]:
-    """Return ALL torrents from qBittorrent (no tag filter).
+def list_qbt_torrents(s: QBittorrentSettings) -> list[dict] | None:
+    """Return ALL torrents from qBittorrent, or None when they cannot be read.
 
-    Used to recover a torrent hash when Prowlarr's grab response didn't
-    include one.  Each dict includes at minimum: hash, name, added_on,
-    state, content_path, save_path, progress.
+    Use this instead of get_all_qbt_torrents() wherever "no torrents" and
+    "qBittorrent did not answer" must not be confused, such as ownership
+    decisions and anything that deletes.
     """
     try:
         client = _qbt_session(s)
         resp = client.get('/api/v2/torrents/info')
         resp.raise_for_status()
-        return resp.json()
+        payload = resp.json()
+        if not isinstance(payload, list):
+            raise ValueError('unexpected torrents/info payload')
+        return [item for item in payload if isinstance(item, dict)]
     except Exception as exc:
         logger.warning('Failed to fetch all torrents from qBittorrent: %s', exc)
-        return []
+        return None
+
+
+def get_all_qbt_torrents(s: QBittorrentSettings) -> list[dict]:
+    """Return ALL torrents from qBittorrent (no tag filter).
+
+    Used to recover a torrent hash when Prowlarr's grab response didn't
+    include one.  Each dict includes at minimum: hash, name, added_on,
+    state, content_path, save_path, progress. Returns [] on failure.
+    """
+    torrents = list_qbt_torrents(s)
+    return torrents if torrents is not None else []
+
+
+def get_qbt_torrent(s: QBittorrentSettings, torrent_hash: str) -> dict | None:
+    """Return one torrent's info, or None when it is missing or unreadable."""
+    try:
+        client = _qbt_session(s)
+        return _qbt_torrent_info(client, str(torrent_hash or ''))
+    except Exception as exc:
+        logger.warning('Failed to read qBittorrent torrent %s: %s', torrent_hash, exc)
+        return None
+
+
+def get_qbt_preferences(s: QBittorrentSettings) -> dict | None:
+    """Return qBittorrent's application preferences, or None when unreadable."""
+    try:
+        client = _qbt_session(s)
+        resp = client.get('/api/v2/app/preferences')
+        resp.raise_for_status()
+        payload = resp.json()
+        return payload if isinstance(payload, dict) else None
+    except Exception as exc:
+        logger.warning('Failed to read qBittorrent preferences: %s', exc)
+        return None
+
+
+def _as_number(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number == number else None  # reject NaN
+
+
+# How long before an inactive-limit stop the torrent must have been seen
+# seeding: the removal check interval (300s) plus a small margin. A torrent
+# stopped by hand inside this window cannot be told apart, so limits that are
+# not comfortably longer than the window are not honoured at all.
+_QBT_INACTIVE_STOP_SLACK_SECONDS = 360
+_LIMIT_NONE = 'none'
+_LIMIT_UNKNOWN = 'unknown'
+
+
+def _resolve_qbt_share_limit(
+    torrent: dict,
+    prefs: dict,
+    torrent_key: str,
+    prefs_enabled_key: str,
+    prefs_value_key: str,
+    *,
+    missing_means_none: bool = False,
+) -> float | str:
+    """Return the limit that applies to a torrent, _LIMIT_NONE or _LIMIT_UNKNOWN.
+
+    qBittorrent uses -2 for "use the global setting" and -1 for "no limit".
+    """
+    if torrent_key not in torrent:
+        return _LIMIT_NONE if missing_means_none else _LIMIT_UNKNOWN
+    value = _as_number(torrent.get(torrent_key))
+    if value is None:
+        return _LIMIT_UNKNOWN
+    if value == -1:
+        return _LIMIT_NONE
+    if value == -2:
+        enabled = prefs.get(prefs_enabled_key)
+        if not isinstance(enabled, bool):
+            return _LIMIT_UNKNOWN
+        if not enabled:
+            return _LIMIT_NONE
+        global_value = _as_number(prefs.get(prefs_value_key))
+        if global_value is None or global_value < 0:
+            return _LIMIT_UNKNOWN
+        return global_value
+    if value < 0:
+        return _LIMIT_UNKNOWN
+    return value
+
+
+def _qbt_share_limits_match_all(torrent: dict, prefs: dict) -> bool:
+    """True when qBittorrent requires every enabled limit (newer versions only)."""
+    def parse(value: object) -> bool | None:
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, (int, float)):
+            if value == 1:
+                return True
+            if value == 0:
+                return False
+            return None
+        text = str(value).strip().lower()
+        if text in {'matchall', 'all'}:
+            return True
+        if text in {'matchany', 'any'}:
+            return False
+        return None
+
+    own = parse(torrent.get('share_limits_mode'))
+    if own is not None:
+        return own
+    return bool(parse(prefs.get('share_limits_mode')))
+
+
+def qbt_seeding_limit_reached(
+    torrent: dict,
+    prefs: dict,
+    *,
+    now: float | None = None,
+    last_seen_seeding: float | None = None,
+) -> str | None:
+    """Describe the seeding limit a torrent has reached, or return None.
+
+    Uses the torrent's own ratio_limit / seeding_time_limit /
+    inactive_seeding_time_limit, falling back to the global preferences for
+    -2. Limits are in minutes; seeding_time is in seconds. Missing or
+    unreadable data never counts as a reached limit.
+
+    A torrent stopped by hand keeps accumulating inactivity, so the inactive
+    limit only counts when ``last_seen_seeding`` (wall-clock time the caller
+    last saw the torrent still seeding) falls close to the moment the limit
+    was due. Without that observation the inactive limit is ignored.
+    """
+    if not isinstance(torrent, dict) or not isinstance(prefs, dict):
+        return None
+    current = time.time() if now is None else now
+    checks: list[tuple[str, bool]] = []  # (description, met) for each limit that applies
+    unknown = False
+
+    ratio_limit = _resolve_qbt_share_limit(torrent, prefs, 'ratio_limit', 'max_ratio_enabled', 'max_ratio')
+    if ratio_limit == _LIMIT_UNKNOWN:
+        unknown = True
+    elif ratio_limit != _LIMIT_NONE:
+        ratio = _as_number(torrent.get('ratio'))
+        # qBittorrent reports -1 for an unbounded ratio; treat it as unknown.
+        met = ratio is not None and ratio >= 0 and ratio >= ratio_limit
+        checks.append((f'ratio {ratio if ratio is not None else "?"} >= limit {ratio_limit:g}', met))
+
+    seeding_limit = _resolve_qbt_share_limit(
+        torrent, prefs, 'seeding_time_limit', 'max_seeding_time_enabled', 'max_seeding_time',
+    )
+    if seeding_limit == _LIMIT_UNKNOWN:
+        unknown = True
+    elif seeding_limit != _LIMIT_NONE:
+        seeding_seconds = _as_number(torrent.get('seeding_time'))
+        seeding_minutes = int(seeding_seconds // 60) if seeding_seconds is not None and seeding_seconds >= 0 else None
+        met = seeding_minutes is not None and seeding_minutes >= seeding_limit
+        checks.append((
+            f'seeding time {seeding_minutes if seeding_minutes is not None else "?"} min >= limit {seeding_limit:g} min',
+            met,
+        ))
+
+    inactive_limit = _resolve_qbt_share_limit(
+        torrent,
+        prefs,
+        'inactive_seeding_time_limit',
+        'max_inactive_seeding_time_enabled',
+        'max_inactive_seeding_time',
+        missing_means_none=True,  # qBittorrent older than 4.6 has no inactive limit
+    )
+    if inactive_limit == _LIMIT_UNKNOWN:
+        unknown = True
+    elif inactive_limit != _LIMIT_NONE:
+        last_activity = _as_number(torrent.get('last_activity'))
+        inactive_minutes = (
+            int((current - last_activity) // 60)
+            if last_activity is not None and 0 < last_activity <= current
+            else None
+        )
+        seen_seeding_near_limit = (
+            last_seen_seeding is not None
+            and last_activity is not None
+            and inactive_limit * 60 >= 2 * _QBT_INACTIVE_STOP_SLACK_SECONDS
+            and last_seen_seeding >= last_activity + inactive_limit * 60 - _QBT_INACTIVE_STOP_SLACK_SECONDS
+        )
+        met = seen_seeding_near_limit and inactive_minutes is not None and inactive_minutes >= inactive_limit
+        checks.append((
+            f'inactive seeding time {inactive_minutes if inactive_minutes is not None else "?"} min '
+            f'>= limit {inactive_limit:g} min',
+            met,
+        ))
+
+    if _qbt_share_limits_match_all(torrent, prefs):
+        # Every enabled limit must be met, and one that cannot be checked
+        # (including the newer minimum-seed-count limit) blocks removal.
+        seed_count_limit = _resolve_qbt_share_limit(
+            torrent, prefs, 'min_seed_count_limit', 'min_seed_count_enabled', 'min_seed_count',
+            missing_means_none=not prefs.get('min_seed_count_enabled'),
+        )
+        if unknown or seed_count_limit != _LIMIT_NONE or not checks:
+            return None
+        if all(met for _description, met in checks):
+            return ' and '.join(description for description, _met in checks)
+        return None
+
+    for description, met in checks:
+        if met:
+            return description
+    return None
 
 
 def qbt_state_flags(state: str) -> dict:
@@ -364,6 +668,51 @@ def remove_qbt_torrent(s: QBittorrentSettings, torrent_hash: str, *, delete_file
         return False
 
 
+def remove_finished_qbt_seed(
+    s: QBittorrentSettings,
+    torrent_hash: str,
+    *,
+    delete_files: bool,
+    confirm=None,
+) -> bool:
+    """Remove a torrent that qBittorrent has finished seeding and stopped.
+
+    Kept separate from remove_qbt_torrent() on purpose: that function is the
+    one retry/reset code calls and it must keep refusing completed torrents.
+    This one is the opposite and refuses anything that is not 100% complete
+    and stopped. The torrent is re-read here; ``confirm`` receives that fresh
+    info and must return True for the delete to go ahead.
+    """
+    try:
+        client = _qbt_session(s)
+        hash_lower = str(torrent_hash or '').strip().lower()
+        if not hash_lower:
+            return False
+        info = _qbt_torrent_info(client, hash_lower)
+        if info is None:
+            return False
+        state = str(info.get('state') or '')
+        progress = _as_number(info.get('progress'))
+        if state not in QBT_FINISHED_SEED_STATES or progress is None or progress < 1.0:
+            logger.info(
+                'qBittorrent: not removing torrent %s; it changed before the delete (state=%s progress=%s)',
+                torrent_hash, state or 'unknown', progress,
+            )
+            return False
+        if confirm is not None and not confirm(info):
+            logger.info('qBittorrent: not removing torrent %s; it no longer meets the removal rules', torrent_hash)
+            return False
+        resp = client.post(
+            '/api/v2/torrents/delete',
+            data={'hashes': hash_lower, 'deleteFiles': 'true' if delete_files else 'false'},
+        )
+        resp.raise_for_status()
+        return True
+    except Exception as exc:
+        logger.warning('qBittorrent: failed to remove finished torrent %s: %s', torrent_hash, exc)
+        return False
+
+
 def get_qbt_default_save_path(s: QBittorrentSettings) -> str | None:
     """Return qBittorrent's configured default completed-download directory."""
     try:
@@ -384,9 +733,35 @@ def test_qbt_connection(s: QBittorrentSettings) -> dict:
         client = _qbt_session(s)
         resp = client.get('/api/v2/app/version')
         resp.raise_for_status()
-        return {'success': True, 'version': resp.text.strip()}
+        result: dict = {'success': True, 'version': resp.text.strip()}
     except Exception as exc:
         return {'success': False, 'error': str(exc)}
+
+    # A warning never fails the test.
+    try:
+        prefs_resp = client.get('/api/v2/app/preferences')
+        prefs_resp.raise_for_status()
+        action = _as_number((prefs_resp.json() or {}).get('max_ratio_act'))
+        if action == 1:
+            result['warning'] = (
+                'qBittorrent is set to remove torrents when they reach the seeding limit. '
+                '"Remove torrent" leaves the files behind and Optimizarr can no longer clean them up. '
+                'Set the action to "Stop torrent" instead.'
+            )
+        elif action == 3:
+            result['warning'] = (
+                'qBittorrent is set to remove torrents and their files when they reach the seeding limit. '
+                'A download that reaches its limit before Optimizarr imports it is lost. '
+                'Set the action to "Stop torrent" and let "Remove completed" clean up instead.'
+            )
+        elif action == 2:
+            result['warning'] = (
+                'qBittorrent is set to enable super seeding at the seeding limit, so torrents never stop '
+                'and "Remove completed" never runs. Set the action to "Stop torrent" instead.'
+            )
+    except Exception as exc:
+        logger.debug('qBittorrent connection test could not read preferences: %s', exc)
+    return result
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -424,6 +799,8 @@ def update_sab_settings(db: Session, data: dict) -> SabnzbdSettings:
             value = normalize_http_host_without_port(value)
         elif key == 'max_download_retries':
             value = max(0, min(20, int(value)))
+        elif key == 'category':
+            value = normalize_download_category(value)
         setattr(settings, key, value)
     db.commit()
     db.refresh(settings)
@@ -437,6 +814,7 @@ def sab_settings_to_payload(s: SabnzbdSettings) -> dict:
         'port': s.port,
         'api_key': secrets_store.mask_secret(s.api_key),
         'max_download_retries': max(0, min(20, int(getattr(s, 'max_download_retries', 10) or 0))),
+        'category': configured_category(s),
     }
 
 
@@ -778,9 +1156,122 @@ def get_sab_queue_items(s: SabnzbdSettings) -> list[dict]:
             'name': name,
             'percentage': max(0.0, min(100.0, percentage)),
             'status': str(slot.get('status') or '').strip(),
+            'category': str(slot.get('cat') or slot.get('category') or '').strip(),
             'index': index,
         })
     return items
+
+
+def list_sab_nzo_ids(s: SabnzbdSettings) -> set[str] | None:
+    """Return every NZO id in SABnzbd's queue and history, or None when unreadable."""
+    try:
+        queue_data = _sab_api(s, mode='queue')
+        history_data = _sab_api(s, mode='history', limit=500)
+    except Exception as exc:
+        logger.warning('SABnzbd id listing failed: %s', exc)
+        return None
+    ids: set[str] = set()
+    for slot in (queue_data.get('queue', {}).get('slots', []) or []):
+        nzo_id = str(slot.get('nzo_id') or '').strip()
+        if nzo_id:
+            ids.add(nzo_id)
+    for slot in (history_data.get('history', {}).get('slots', []) or []):
+        nzo_id = str(slot.get('nzo_id') or '').strip()
+        if nzo_id:
+            ids.add(nzo_id)
+    return ids
+
+
+def get_sab_item_category(s: SabnzbdSettings, nzo_id: str) -> str | None:
+    """Return the category of a SABnzbd queue/history item, or None when unknown."""
+    target = str(nzo_id or '').strip()
+    if not target:
+        return None
+    try:
+        queue_data = _sab_api(s, mode='queue')
+        for slot in (queue_data.get('queue', {}).get('slots', []) or []):
+            if str(slot.get('nzo_id') or '').strip() == target:
+                return str(slot.get('cat') or slot.get('category') or '').strip()
+        history_data = _sab_api(s, mode='history', limit=500)
+        for slot in (history_data.get('history', {}).get('slots', []) or []):
+            if str(slot.get('nzo_id') or '').strip() == target:
+                return str(slot.get('category') or slot.get('cat') or '').strip()
+    except Exception as exc:
+        logger.warning('SABnzbd category lookup failed for %s: %s', nzo_id, exc)
+    return None
+
+
+def get_sab_item_name(s: SabnzbdSettings, nzo_id: str) -> str | None:
+    """Return the name of a SABnzbd queue/history item, or None when unknown."""
+    target = str(nzo_id or '').strip()
+    if not target:
+        return None
+    try:
+        queue_data = _sab_api(s, mode='queue')
+        for slot in (queue_data.get('queue', {}).get('slots', []) or []):
+            if str(slot.get('nzo_id') or '').strip() == target:
+                return str(slot.get('filename') or slot.get('name') or '').strip() or None
+        history_data = _sab_api(s, mode='history', limit=500)
+        for slot in (history_data.get('history', {}).get('slots', []) or []):
+            if str(slot.get('nzo_id') or '').strip() == target:
+                return str(slot.get('name') or slot.get('filename') or '').strip() or None
+    except Exception as exc:
+        logger.warning('SABnzbd name lookup failed for %s: %s', nzo_id, exc)
+    return None
+
+
+def get_sab_categories(s: SabnzbdSettings) -> list[str] | None:
+    """Return SABnzbd's configured category names, or None when unreadable."""
+    try:
+        payload = _sab_api(s, mode='get_cats')
+    except Exception as exc:
+        logger.warning('SABnzbd category list failed: %s', exc)
+        return None
+    categories = payload.get('categories') if isinstance(payload, dict) else None
+    if not isinstance(categories, list):
+        return None
+    return [str(item).strip() for item in categories if str(item).strip()]
+
+
+def get_sab_category_folder_names(s: SabnzbdSettings) -> set[str] | None:
+    """Return every SABnzbd category name and category folder, lowercased.
+
+    None when they cannot be read. Used to refuse deleting a category folder.
+    """
+    try:
+        payload = _sab_api(s, mode='get_config', section='categories')
+        categories = payload['config']['categories']
+    except Exception as exc:
+        logger.warning('SABnzbd category folder lookup failed: %s', exc)
+        return None
+    if not isinstance(categories, list):
+        return None
+    names: set[str] = set()
+    for entry in categories:
+        if not isinstance(entry, dict):
+            continue
+        for key in ('name', 'dir'):
+            text = str(entry.get(key) or '').strip().replace('\\', '/').strip('/').lower()
+            if not text or text == '*':
+                continue
+            names.add(text)
+            names.add(text.rsplit('/', 1)[-1])
+    return names
+
+
+def get_sab_completed_dir(s: SabnzbdSettings) -> str | None:
+    """Return SABnzbd's completed-downloads folder, or None when unknown."""
+    try:
+        payload = _sab_api(s, mode='get_config', section='misc', keyword='complete_dir')
+    except Exception as exc:
+        logger.warning('SABnzbd completed folder lookup failed: %s', exc)
+        return None
+    try:
+        value = payload['config']['misc']['complete_dir']
+    except (KeyError, TypeError):
+        return None
+    text = str(value or '').strip()
+    return text or None
 
 
 def _normalize_release_key(value: str) -> str:
@@ -855,7 +1346,7 @@ def get_sab_completed_history_items(s: SabnzbdSettings, limit: int = 500) -> lis
     return items
 
 
-def set_sab_category(s: SabnzbdSettings, nzo_id: str, category: str = 'optimizarr') -> bool:
+def set_sab_category(s: SabnzbdSettings, nzo_id: str, category: str = DEFAULT_DOWNLOAD_CATEGORY) -> bool:
     """Assign category on a SABnzbd job. Returns True if a call succeeded."""
     nzo = str(nzo_id or '').strip()
     cat = str(category or '').strip()
@@ -883,7 +1374,7 @@ def set_sab_category(s: SabnzbdSettings, nzo_id: str, category: str = 'optimizar
 
 # SABnzbd priority values (see sabnzbd/constants.py): assigning a category
 # resets an NZO's priority to that category's configured default unless it is
-# pinned back explicitly. If the 'optimizarr' category has a non-Normal
+# pinned back explicitly. If the configured category has a non-Normal
 # default (e.g. Force/High, a common setup for automation categories), every
 # freshly-categorized job jumps the queue and bumps whatever was already
 # downloading -- which looks like SAB abandoning a partial download to start
@@ -937,7 +1428,7 @@ def set_sab_category_and_priority(
     s: SabnzbdSettings,
     nzo_id: str,
     *,
-    category: str = 'optimizarr',
+    category: str = DEFAULT_DOWNLOAD_CATEGORY,
     priority: int = _SAB_NORMAL_PRIORITY,
 ) -> bool:
     """Assign category/priority without letting a new SAB job briefly jump the queue."""
@@ -990,9 +1481,19 @@ def remove_sab_job(s: SabnzbdSettings, nzo_id: str, *, delete_files: bool = Fals
 def test_sab_connection(s: SabnzbdSettings) -> dict:
     try:
         data = _sab_api(s, mode='version')
-        return {'success': True, 'version': data.get('version', 'unknown')}
+        result: dict = {'success': True, 'version': data.get('version', 'unknown')}
     except Exception as exc:
         return {'success': False, 'error': str(exc)}
+
+    # A warning never fails the test, and the category is never created here.
+    category = configured_category(s)
+    categories = get_sab_categories(s)
+    if categories is not None and category.lower() not in {name.lower() for name in categories}:
+        result['warning'] = (
+            f'SABnzbd has no category named "{category}". Create it in SABnzbd '
+            '(Config > Categories), otherwise downloads keep the category Prowlarr gave them.'
+        )
+    return result
 
 
 # ─────────────────────────────────────────────────────────────────────────────

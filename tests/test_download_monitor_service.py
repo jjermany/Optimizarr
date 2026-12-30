@@ -49,6 +49,52 @@ from app.services.download_monitor_service import (
 )
 
 
+_REAL_GET_ALL_QBT_TORRENTS = download_client_service.get_all_qbt_torrents
+
+
+@pytest.fixture(autouse=True)
+def _download_client_test_defaults(monkeypatch):
+    """No real download client exists in tests.
+
+    The strict listings used before a grab default to whatever the test gave
+    get_all_qbt_torrents (or an empty client), and ownership records start
+    empty so every test states which items Optimizarr owns.
+    """
+    from app.models.download_client_item import DownloadClientItem
+
+    with SessionLocal() as db:
+        db.query(DownloadClientItem).delete()
+        db.commit()
+
+    def _list_qbt_torrents(qbt):
+        current = download_client_service.get_all_qbt_torrents
+        return [] if current is _REAL_GET_ALL_QBT_TORRENTS else current(qbt)
+
+    def _get_qbt_torrent(qbt, torrent_hash):
+        wanted = str(torrent_hash or '').lower()
+        for torrent in _list_qbt_torrents(qbt):
+            if str(torrent.get('hash') or '').lower() == wanted:
+                return torrent
+        return {'hash': wanted}
+
+    monkeypatch.setattr(download_client_service, 'list_qbt_torrents', _list_qbt_torrents)
+    monkeypatch.setattr(download_client_service, 'get_qbt_torrent', _get_qbt_torrent)
+    monkeypatch.setattr(download_client_service, 'list_sab_nzo_ids', lambda _sab: set())
+    monkeypatch.setattr(download_client_service, 'get_sab_item_category', lambda _sab, _nzo_id: None)
+    monkeypatch.setattr(download_client_service, 'get_sab_item_name', lambda _sab, _nzo_id: None)
+    monkeypatch.setattr(download_client_service, 'get_sab_completed_dir', lambda _sab: '/sab/complete')
+    monkeypatch.setattr(download_client_service, 'get_sab_category_folder_names', lambda _sab: set())
+    yield
+
+
+def _own(client_type, client_id, category='optimizarr'):
+    """Record that an Optimizarr grab created this client item."""
+    from app.services import download_ownership_service
+
+    with SessionLocal() as db:
+        download_ownership_service.record_owned_item(db, client_type, client_id, category=category)
+
+
 def test_import_assessment_accepts_single_matching_verified_movie(monkeypatch, tmp_path):
     video = tmp_path / 'When.Harry.Met.Sally.1989.1080p.WEB-DL.mkv'
     video.write_bytes(b'video')
@@ -1356,6 +1402,7 @@ def test_check_download_progress_recovers_hash_when_qbit_title_is_renamed(monkey
 
 
 def test_check_download_progress_recovers_qbit_hash_using_source_when_release_name_is_sparse(monkeypatch):
+    _own('qbittorrent', 'protectorhash', category=None)
     with SessionLocal() as db:
         db.query(DownloadJob).delete()
         db.query(LibraryProfile).delete()
@@ -1790,6 +1837,7 @@ def test_check_download_progress_qbit_elapsed_timeout_retries_search(monkeypatch
 
 
 def test_check_download_progress_sab_elapsed_timeout_removes_orphaned_client_job(monkeypatch):
+    _own('sabnzbd', 'SAB_ORPHAN_NZO', category='optimizarr')
     """Timing out a SAB download must cancel the client-side NZO before retrying.
 
     Otherwise the abandoned partial download keeps sitting in SABnzbd's queue,
@@ -1854,6 +1902,7 @@ def test_check_download_progress_sab_elapsed_timeout_removes_orphaned_client_job
 
 
 def test_check_download_progress_sab_failed_removes_orphaned_client_job(monkeypatch):
+    _own('sabnzbd', 'SAB_FAILED_NZO', category='optimizarr')
     """A client-reported failure must also clean up before retrying, same as a timeout."""
     with SessionLocal() as db:
         db.query(DownloadJob).delete()
@@ -3085,6 +3134,7 @@ def test_tracked_qbt_hashes_by_identity_includes_paused_jobs():
 
 
 def test_reconcile_duplicate_qbt_downloads_removes_incomplete_alternatives(monkeypatch):
+    _own('qbittorrent', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', category=None)
     with SessionLocal() as db:
         db.query(DownloadJob).delete()
         db.query(Library).delete()
@@ -3146,6 +3196,8 @@ def test_reconcile_duplicate_qbt_downloads_removes_incomplete_alternatives(monke
 
 
 def test_cleanup_stale_qbt_torrents_removes_metadata_after_three_strikes(monkeypatch):
+    _own('qbittorrent', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', category=None)
+    _own('qbittorrent', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', category=None)
     with SessionLocal() as db:
         db.query(DownloadJob).delete()
         db.commit()
@@ -3284,6 +3336,7 @@ def test_cleanup_stale_qbt_torrents_ignores_private_slow_downloads(monkeypatch):
 
 
 def test_cleanup_stale_qbt_torrents_removes_public_slow_download_after_strikes(monkeypatch):
+    _own('qbittorrent', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', category=None)
     with SessionLocal() as db:
         db.query(DownloadJob).delete()
         db.commit()
@@ -3314,6 +3367,7 @@ def test_cleanup_stale_qbt_torrents_removes_public_slow_download_after_strikes(m
 
 
 def test_cleanup_stale_qbt_torrents_uses_database_settings(monkeypatch):
+    _own('qbittorrent', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', category=None)
     with SessionLocal() as db:
         db.query(DownloadJob).delete()
         db.query(Settings).delete()
@@ -3352,6 +3406,7 @@ def test_cleanup_stale_qbt_torrents_uses_database_settings(monkeypatch):
 
 
 def test_cleanup_stale_qbt_torrents_retries_once_by_default(monkeypatch):
+    _own('qbittorrent', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', category=None)
     with SessionLocal() as db:
         db.query(DownloadJob).delete()
         db.query(LibraryProfile).delete()
@@ -3407,6 +3462,8 @@ def test_cleanup_stale_qbt_torrents_retries_once_by_default(monkeypatch):
 
 
 def test_reconcile_duplicate_sab_downloads_removes_incomplete_alternatives(monkeypatch):
+    _own('sabnzbd', 'SAB_NZO_ALT1', category='optimizarr')
+    _own('sabnzbd', 'SAB_NZO_ALT2', category='optimizarr')
     with SessionLocal() as db:
         db.query(DownloadJob).delete()
         db.query(Library).delete()
@@ -3468,6 +3525,7 @@ def test_reconcile_duplicate_sab_downloads_removes_incomplete_alternatives(monke
 
 
 def test_reconcile_duplicate_sab_downloads_retargets_to_most_progressed_nzo(monkeypatch):
+    _own('sabnzbd', 'SAB_NZO_QUEUED', category='optimizarr')
     with SessionLocal() as db:
         db.query(DownloadJob).delete()
         db.query(Library).delete()
@@ -5198,7 +5256,7 @@ def test_do_search_defers_download_client_routing_to_prowlarr(monkeypatch):
 
         def _fake_grab(_settings, guid, indexer_id, download_client_id=None):
             grab_calls.append({'guid': guid, 'indexer_id': indexer_id, 'download_client_id': download_client_id})
-            return {'downloadId': 'NZO12345'}
+            return {'downloadId': 'SABnzbd_nzo_12345'}
 
         monkeypatch.setattr(prowlarr_service, 'grab', _fake_grab)
         monkeypatch.setattr(
@@ -5869,7 +5927,8 @@ def test_do_search_reuses_existing_qbit_torrent_by_hash_instead_of_grabbing(monk
         assert dj.download_hash == '0123456789abcdef0123456789abcdef01234567'
         assert dj.release_name == 'Reattach.Existing.Torrent.2025.1080p.WEB-DL'
         assert dj.status == DownloadJobStatus.downloading.value
-        assert tag_calls and tag_calls[0][0] == '0123456789abcdef0123456789abcdef01234567'
+        # Another app added this torrent: it is borrowed, so it is never tagged.
+        assert tag_calls == []
 
 
 def test_do_search_reuses_existing_sab_job_instead_of_grabbing_duplicate(monkeypatch):
@@ -5930,7 +5989,8 @@ def test_do_search_reuses_existing_sab_job_instead_of_grabbing_duplicate(monkeyp
         assert dj.download_hash == 'SABNZBD_NZO_existing'
         assert dj.release_name == 'Reattach.Existing.Sab.Job.2025.1080p.WEB-DL'
         assert dj.status == DownloadJobStatus.downloading.value
-        assert category_calls == [('SABNZBD_NZO_existing', 'optimizarr')]
+        # Another app added this job: it is borrowed, so its category is untouched.
+        assert category_calls == []
 
 
 def test_do_search_rejects_unrelated_episode_title_for_single_word_movie(monkeypatch):
@@ -5993,6 +6053,7 @@ def test_do_search_rejects_unrelated_episode_title_for_single_word_movie(monkeyp
 
 
 def test_import_file_sab_removes_source_video_from_completed_directory(monkeypatch, tmp_path):
+    _own('sabnzbd', 'SABNZBD_NZO_abc123', category='optimizarr')
     monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
     with SessionLocal() as db:
         db.query(DownloadJob).delete()
@@ -6176,6 +6237,7 @@ def test_import_file_unexpected_error_does_not_leave_job_importing(monkeypatch, 
 
 
 def test_import_file_refuses_destination_matching_source(monkeypatch, tmp_path):
+    _own('sabnzbd', 'SABNZBD_NZO_unsafe', category='optimizarr')
     monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
     with SessionLocal() as db:
         db.query(DownloadJob).delete()
@@ -6246,6 +6308,7 @@ def test_import_file_refuses_destination_matching_source(monkeypatch, tmp_path):
 
 
 def test_import_file_sab_falls_back_to_copy_when_rename_hits_cross_device(monkeypatch, tmp_path):
+    _own('sabnzbd', 'SABNZBD_NZO_fallout7', category='optimizarr')
     monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
     with SessionLocal() as db:
         db.query(DownloadJob).delete()
@@ -6443,6 +6506,7 @@ def test_import_file_sends_completion_notification(monkeypatch, tmp_path):
 
 
 def test_import_file_sab_no_video_retries_and_purges_completed_directory(monkeypatch, tmp_path):
+    _own('sabnzbd', 'SABNZBD_NZO_monkey1', category='optimizarr')
     with SessionLocal() as db:
         db.query(DownloadJob).delete()
         db.query(LibraryProfile).delete()

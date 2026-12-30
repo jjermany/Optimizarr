@@ -31,7 +31,7 @@ init_db()
 
 @pytest.fixture(autouse=True)
 def reset_service_runtime_state():
-    from app.services import download_monitor_service
+    from app.services import download_monitor_service, download_ownership_service
     from app.workers import queue
 
     queue.stop_worker()
@@ -52,6 +52,10 @@ def reset_service_runtime_state():
     download_monitor_service._categorized_sab_job_ids.clear()
     download_monitor_service._qbt_strike_state.clear()
     download_monitor_service._startup_grace_until = None
+    download_monitor_service._grab_evidence.clear()
+    download_monitor_service._qbt_last_seen_seeding.clear()
+    download_monitor_service._last_qbt_remove_completed_monotonic = 0.0
+    download_ownership_service.reset_caches()
 
     yield
 
@@ -73,3 +77,7 @@ def reset_service_runtime_state():
     download_monitor_service._categorized_sab_job_ids.clear()
     download_monitor_service._qbt_strike_state.clear()
     download_monitor_service._startup_grace_until = None
+    download_monitor_service._grab_evidence.clear()
+    download_monitor_service._qbt_last_seen_seeding.clear()
+    download_monitor_service._last_qbt_remove_completed_monotonic = 0.0
+    download_ownership_service.reset_caches()

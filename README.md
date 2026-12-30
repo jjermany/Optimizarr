@@ -153,6 +153,16 @@ Recommended layout:
 - Keep completed downloads under `/data/complete/...`.
 - Keep final libraries somewhere under `/data/...`.
 
+Download clients (Settings → qBittorrent / SABnzbd):
+- Grabs go through Prowlarr, so a download first gets the category from Prowlarr's own download client settings. Optimizarr then moves the downloads it added to its own **Category** (default `optimizarr`). Changing the setting only affects new downloads.
+- **qBittorrent category**: created automatically if it does not exist. Optimizarr never edits an existing category or sets a save path, and it keeps adding the `optimizarr` tag. If Automatic Torrent Management is on, qBittorrent may move the files when the category changes; Optimizarr does not switch that setting.
+- **SABnzbd category**: must already exist in SABnzbd (Config → Categories). Optimizarr does not create it; **Test Connection** warns when it is missing.
+- **Remove completed** (qBittorrent): removes a torrent and its files once qBittorrent has reached the seeding limit that applies to it and stopped it, like Sonarr and Radarr's "Remove Completed". The library copy is a hard link or a copy, so it is kept. It is on for new installs and off after an update until you turn it on. The check runs about every 5 minutes.
+  - In qBittorrent, set *When ratio / seeding time is reached* to **Stop torrent**. "Remove torrent" leaves the files behind, and "Remove torrent and its files" can delete a download before it is imported; **Test Connection** warns about both.
+  - A torrent is removed only if Optimizarr added it, it is 100% complete and stopped, a ratio, seeding time or inactive seeding time limit (its own, or the global one) has been reached, and no download job still needs it. A torrent you stopped by hand before its limit is left alone. The inactive limit only counts when Optimizarr saw the torrent still seeding shortly before it stopped, and inactive limits under 12 minutes are ignored, because neither can be told apart from a manual stop.
+  - If another torrent uses the same files, only the torrent is removed and the files stay.
+- Optimizarr only tags, recategorizes, strikes or removes downloads it added itself. A download another app (Radarr, Sonarr, a manual add) added first can still be imported, by hard link or copy, but is otherwise left untouched, even when it shares the configured category. Downloads from before this setting existed count as Optimizarr's only when they have the `optimizarr` tag and the category `optimizarr` or the one set in Prowlarr's qBittorrent client (SABnzbd: the category `optimizarr`).
+
 ---
 
 ## API endpoints

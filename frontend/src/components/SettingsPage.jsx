@@ -502,6 +502,10 @@ function SettingsPage({
   async function saveQbtSettings() {
     if (!qbtSettings) return;
     if (!numbersValid(qbtSettings, [['port', 'qBittorrent port'], ['max_download_retries', 'qBittorrent max download retries']])) return;
+    if (!String(qbtSettings.category ?? '').trim()) {
+      pushToast('qBittorrent category cannot be empty.', 'error');
+      return;
+    }
     setSavingQbtSettings(true);
     try {
       const updated = await updateQBittorrentSettings(qbtSettings);
@@ -521,6 +525,7 @@ function SettingsPage({
       const result = await testQBittorrentConnection();
       if (result?.success) {
         pushToast(`qBittorrent connected. Version: ${result.version ?? 'unknown'}.`, 'success');
+        if (result.warning) pushToast(result.warning, 'warn');
       } else {
         pushToast(result?.error || 'qBittorrent connection failed.', 'error');
       }
@@ -534,6 +539,10 @@ function SettingsPage({
   async function saveSabSettings() {
     if (!sabSettings) return;
     if (!numbersValid(sabSettings, [['port', 'SABnzbd port'], ['max_download_retries', 'SABnzbd max download retries']])) return;
+    if (!String(sabSettings.category ?? '').trim()) {
+      pushToast('SABnzbd category cannot be empty.', 'error');
+      return;
+    }
     setSavingSabSettings(true);
     try {
       const updated = await updateSabnzbdSettings(sabSettings);
@@ -553,6 +562,7 @@ function SettingsPage({
       const result = await testSabnzbdConnection();
       if (result?.success) {
         pushToast(`SABnzbd connected. Version: ${result.version ?? 'unknown'}.`, 'success');
+        if (result.warning) pushToast(result.warning, 'warn');
       } else {
         pushToast(result?.error || 'SABnzbd connection failed.', 'error');
       }
@@ -1064,7 +1074,7 @@ function SettingsPage({
           <div className="mb-4 flex items-center justify-between rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-3">
             <div>
               <p className="text-sm font-medium text-slate-200">Enable qBittorrent</p>
-              <p className="text-xs text-slate-500">Used for torrent releases from Prowlarr. Downloads tagged with "optimizarr" and left to follow qBittorrent's own seeding rules after import.</p>
+              <p className="text-xs text-slate-500">Used for torrent releases from Prowlarr. Downloads Optimizarr adds are tagged "optimizarr" and moved to the category below. They seed under qBittorrent's own rules after import.</p>
             </div>
             <Toggle
               ariaLabel="Enable qBittorrent"
@@ -1108,7 +1118,7 @@ function SettingsPage({
             </FormField>
             <FormField
               label="Automatic Download Retries"
-              hint="Number of alternative torrent releases to try after an incomplete download fails. 0 disables retries; maximum 20. Completed seeds are never removed."
+              hint="Number of alternative torrent releases to try after an incomplete download fails. 0 disables retries; maximum 20. A retry never removes a torrent that is seeding."
             >
               <TextInput
                 type="number"
@@ -1121,6 +1131,28 @@ function SettingsPage({
                 }))}
               />
             </FormField>
+            <FormField
+              label="Category"
+              hint="Set on torrents Optimizarr adds; created in qBittorrent if missing. Changing it only affects new downloads."
+            >
+              <TextInput
+                type="text"
+                value={qbtSettings.category ?? 'optimizarr'}
+                onChange={(e) => setQbtSettings((prev) => ({ ...prev, category: e.target.value }))}
+                placeholder="optimizarr"
+              />
+            </FormField>
+          </div>
+          <div className="mt-4 flex items-center justify-between gap-4 rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-3">
+            <div>
+              <p className="text-sm font-medium text-slate-200">Remove completed</p>
+              <p className="text-xs text-slate-500">Removes the torrent and its files after qBittorrent reaches its seeding limit and stops it. Your library copy is kept. Only torrents Optimizarr added are removed. In qBittorrent, set the seeding limit action to "Stop torrent".</p>
+            </div>
+            <Toggle
+              ariaLabel="Remove completed torrents"
+              checked={Boolean(qbtSettings.remove_completed)}
+              onChange={(e) => setQbtSettings((prev) => ({ ...prev, remove_completed: e.target.checked }))}
+            />
           </div>
           <div className="mt-5 flex flex-wrap gap-3">
             <Btn variant="violet" disabled={savingQbtSettings || !dirtySections.qbittorrent} onClick={saveQbtSettings}>
@@ -1186,6 +1218,17 @@ function SettingsPage({
                   ...prev,
                   max_download_retries: parseNumberInput(e.target.value),
                 }))}
+              />
+            </FormField>
+            <FormField
+              label="Category"
+              hint="Set on downloads Optimizarr adds. The category must already exist in SABnzbd. Changing it only affects new downloads."
+            >
+              <TextInput
+                type="text"
+                value={sabSettings.category ?? 'optimizarr'}
+                onChange={(e) => setSabSettings((prev) => ({ ...prev, category: e.target.value }))}
+                placeholder="optimizarr"
               />
             </FormField>
           </div>
