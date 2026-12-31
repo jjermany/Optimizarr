@@ -80,6 +80,9 @@ _FFPROBE_TIMEOUT_SECS = 60
 _FFMPEG_CONCAT_TIMEOUT_SECS = 3600
 _ACTIVE_FFMPEG_PROCESSES: dict[int, subprocess.Popen] = {}
 _ACTIVE_FFMPEG_POSITIONS: dict[int, float] = {}
+# Video frames encoded so far by each running job. The position above can stand
+# still while these keep rising; see _run_ffmpeg.
+_ACTIVE_FFMPEG_FRAMES: dict[int, int] = {}
 _ACTIVE_RUNS: dict[int, 'ActiveRun'] = {}
 # One lock per job workspace, held by an encode for as long as it runs. Whoever
 # merges or deletes files in a workspace takes it first.
@@ -921,14 +924,21 @@ def _run_ffmpeg_watchdog(
     job_tag: str,
     stop_flag: Event,
 ) -> None:
-    """Background thread that kills FFmpeg if it stops advancing its output position.
+    """Background thread that kills FFmpeg if it stops making progress.
 
     The main readline loop blocks indefinitely on a hung FFmpeg process.  This
-    watchdog polls ``_ACTIVE_FFMPEG_POSITIONS`` every 30 seconds; if the encode
-    position has not moved for ``_FFMPEG_STALL_TIMEOUT_SECS`` it terminates the
-    process, which closes the stdout pipe and unblocks the stalled loop.
+    watchdog checks every 30 seconds; if neither the output position nor the
+    number of encoded frames has moved for ``_FFMPEG_STALL_TIMEOUT_SECS`` it
+    terminates the process, which closes the stdout pipe and unblocks the
+    stalled loop.
+
+    The position alone is not enough. FFmpeg 7 reports the position of the
+    output stream that is furthest behind, and a subtitle track with few lines
+    stays where its last line was, for many minutes, while the video is encoded
+    normally.
     """
     last_position: float = 0.0
+    last_frames: int = 0
     stall_start: float | None = None
 
     while not stop_flag.wait(timeout=_FFMPEG_WATCHDOG_POLL_SECS):
@@ -938,9 +948,11 @@ def _run_ffmpeg_watchdog(
 
         with _ACTIVE_FFMPEG_LOCK:
             current_position = _ACTIVE_FFMPEG_POSITIONS.get(job_id, 0.0)
+            current_frames = _ACTIVE_FFMPEG_FRAMES.get(job_id, 0)
 
-        if current_position > last_position:
-            last_position = current_position
+        if current_position > last_position or current_frames > last_frames:
+            last_position = max(last_position, current_position)
+            last_frames = max(last_frames, current_frames)
             stall_start = None
         else:
             if stall_start is None:
@@ -957,6 +969,25 @@ def _run_ffmpeg_watchdog(
                 except OSError:
                     pass
                 break
+
+
+# "frame=1234" in FFmpeg's -progress output.
+_PROGRESS_FRAME_PATTERN = re.compile(r'^frame=\s*(\d+)')
+
+
+def _source_frame_rate(ffmpeg_command: list[str]) -> float | None:
+    """Frames per second of the video the command reads, or None when it cannot be told."""
+    try:
+        input_path = ffmpeg_command[ffmpeg_command.index('-i') + 1]
+        value = _run_ffprobe_value(input_path, 'stream=avg_frame_rate')
+        if not value:
+            return None
+        numerator, _, denominator = value.partition('/')
+        rate = float(numerator) / float(denominator or 1)
+    except (ValueError, IndexError, ZeroDivisionError, TypeError, OSError):
+        return None
+    # Anything outside this is a misread, and would turn frames into nonsense.
+    return rate if 1.0 <= rate <= 240.0 else None
 
 
 def _run_ffmpeg(
@@ -991,6 +1022,7 @@ def _run_ffmpeg(
         with _ACTIVE_FFMPEG_LOCK:
             _ACTIVE_FFMPEG_PROCESSES[job_id] = process
             _ACTIVE_FFMPEG_POSITIONS[job_id] = 0.0
+            _ACTIVE_FFMPEG_FRAMES[job_id] = 0
         _watchdog_stop = Event()
         Thread(
             target=_run_ffmpeg_watchdog,
@@ -1001,6 +1033,11 @@ def _run_ffmpeg(
 
     current_fps: float | None = None
     processed_seconds = 0.0
+    # What the progress shown to the user is worked out from. FFmpeg's own
+    # position can lag far behind the video (see the watchdog), so the frames
+    # encoded are counted as well, and the further of the two is shown.
+    frame_rate = _source_frame_rate(ffmpeg_command) if progress_callback else None
+    shown_seconds = 0.0
     was_cancelled = False
     started_at = time.monotonic()
     output_lines: list[str] = []
@@ -1037,16 +1074,27 @@ def _run_ffmpeg(
                         with _ACTIVE_FFMPEG_LOCK:
                             _ACTIVE_FFMPEG_POSITIONS[job_id] = processed_seconds + max(0.0, active_position_offset)
                 except ValueError:
+                    # "N/A" until every output stream has written something.
                     processed_seconds = processed_seconds
+                shown_seconds = max(shown_seconds, processed_seconds)
+            else:
+                frame_match = _PROGRESS_FRAME_PATTERN.match(line)
+                if frame_match:
+                    frames = int(frame_match.group(1))
+                    if job_id is not None:
+                        with _ACTIVE_FFMPEG_LOCK:
+                            _ACTIVE_FFMPEG_FRAMES[job_id] = frames
+                    if frame_rate:
+                        shown_seconds = max(shown_seconds, frames / frame_rate)
 
             if progress_callback:
                 progress_percent = 0
                 eta_seconds: int | None = None
                 if duration and duration > 0:
-                    progress_percent = max(0, min(99, int((processed_seconds / duration) * 100)))
-                    remaining = max(0.0, duration - processed_seconds)
+                    progress_percent = max(0, min(99, int((shown_seconds / duration) * 100)))
+                    remaining = max(0.0, duration - shown_seconds)
                     elapsed = max(0.1, time.monotonic() - started_at)
-                    processing_rate = processed_seconds / elapsed
+                    processing_rate = shown_seconds / elapsed
                     eta_seconds = int(remaining / processing_rate) if processing_rate > 0 else int(remaining)
 
                 progress_callback({'progress_percent': progress_percent, 'fps': current_fps, 'eta_seconds': eta_seconds})
@@ -1073,6 +1121,7 @@ def _run_ffmpeg(
             with _ACTIVE_FFMPEG_LOCK:
                 _ACTIVE_FFMPEG_PROCESSES.pop(job_id, None)
                 _ACTIVE_FFMPEG_POSITIONS.pop(job_id, None)
+                _ACTIVE_FFMPEG_FRAMES.pop(job_id, None)
 
     rc = process.returncode
     if rc != 0 and not was_cancelled and should_cancel and should_cancel():
