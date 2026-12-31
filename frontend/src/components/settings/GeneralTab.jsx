@@ -92,17 +92,11 @@ export default function GeneralTab({
           hint="Automatically re-add jobs that were interrupted by an unexpected shutdown."
           {...workspace.bind('requeue_interrupted_jobs')}
         />
-        <ToggleField
-          label="Clean Up Workspaces on Startup"
-          ariaLabel="Clean workspaces on startup"
-          hint="Remove leftover temporary encoding directories on startup."
-          {...workspace.bind('cleanup_workspaces_on_startup')}
-        />
       </SettingsSection>
 
       <SettingsSection
         title="Housekeeping"
-        description="Scheduled tidying of old history and duplicate files."
+        description="How long finished jobs stay in History."
         saveLabel="Save Housekeeping"
         section={form.section('housekeeping')}
       >
@@ -112,21 +106,6 @@ export default function GeneralTab({
             hint="How long to keep completed job history."
             min={1}
             {...housekeeping.input('history_retention_days')}
-          />
-        </FieldGrid>
-        <ToggleField
-          label="Scheduled Duplicate Cleanup"
-          ariaLabel="Enable duplicate cleanup"
-          hint="Automatically remove duplicate optimized/source artifacts on the configured interval."
-          {...housekeeping.bind('duplicate_cleanup_enabled')}
-        />
-        <FieldGrid>
-          <NumberField
-            label="Duplicate Cleanup Interval (hours)"
-            hint="How often scheduled duplicate optimized cleanup runs when enabled."
-            min={1}
-            disabled={!housekeeping.values.duplicate_cleanup_enabled}
-            {...housekeeping.input('duplicate_cleanup_interval_hours')}
           />
         </FieldGrid>
       </SettingsSection>

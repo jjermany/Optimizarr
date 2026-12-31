@@ -54,6 +54,14 @@ describe('SettingsPage', () => {
     expect(order[0]).toBeGreaterThan(-1);
   });
 
+  it('does not offer settings that nothing acts on', () => {
+    const html = renderTab('general');
+    expect(html).toContain('Requeue Interrupted Jobs on Startup');
+    expect(html).toContain('History Retention (days)');
+    expect(html).not.toContain('Clean Up Workspaces on Startup');
+    expect(html).not.toContain('Duplicate Cleanup');
+  });
+
   it('labels the review trigger by what it is about', () => {
     const html = renderTab('notifications');
     expect(html).toContain('Download Needs Review');

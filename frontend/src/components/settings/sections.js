@@ -41,15 +41,15 @@ export const SETTINGS_SECTIONS = {
     tab: 'general',
     source: 'general',
     saved: 'Workspace settings saved.',
-    fields: ['workspace_root', 'min_free_gb', 'requeue_interrupted_jobs', 'cleanup_workspaces_on_startup'],
+    fields: ['workspace_root', 'min_free_gb', 'requeue_interrupted_jobs'],
     numbers: [['min_free_gb', 'Minimum free disk']],
   },
   housekeeping: {
     tab: 'general',
     source: 'general',
     saved: 'Housekeeping settings saved.',
-    fields: ['history_retention_days', 'duplicate_cleanup_enabled', 'duplicate_cleanup_interval_hours'],
-    numbers: [['history_retention_days', 'History retention'], ['duplicate_cleanup_interval_hours', 'Duplicate cleanup interval']],
+    fields: ['history_retention_days'],
+    numbers: [['history_retention_days', 'History retention']],
   },
   prowlarr: {
     tab: 'downloads',
