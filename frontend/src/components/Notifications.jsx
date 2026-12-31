@@ -5,13 +5,25 @@ const TOAST_TONES = {
   info: { edge: 'border-accent-line', dot: 'bg-accent' },
 };
 
-// Both float above the bottom tab bar on small screens.
+function DismissButton({ label, onClick }) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      className="-my-2.5 -mr-3 flex h-10 w-10 shrink-0 items-center justify-center rounded-control text-fg-muted -outline-offset-4 hover:text-fg"
+      onClick={onClick}
+    >
+      ✕
+    </button>
+  );
+}
+
 export function ToastStack({ toasts, onDismiss }) {
   return (
     <div
       aria-label="Notifications"
       aria-live="polite"
-      className="pointer-events-none fixed right-3 bottom-18 left-3 z-50 flex flex-col items-end gap-2 sm:left-auto sm:w-96 lg:right-4 lg:bottom-4"
+      className="flex flex-col items-end gap-2 lg:fixed lg:right-4 lg:bottom-4 lg:z-50 lg:w-96"
     >
       {toasts.map((toast) => {
         const tone = TOAST_TONES[toast.tone] ?? TOAST_TONES.info;
@@ -23,14 +35,7 @@ export function ToastStack({ toasts, onDismiss }) {
           >
             <span className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${tone.dot}`} aria-hidden="true" />
             <span className="min-w-0 flex-1 wrap-break-word">{toast.message}</span>
-            <button
-              type="button"
-              aria-label="Dismiss notification"
-              className="shrink-0 rounded-sm px-1 leading-5 text-fg-muted hover:text-fg"
-              onClick={() => onDismiss(toast.id)}
-            >
-              ✕
-            </button>
+            <DismissButton label="Dismiss notification" onClick={() => onDismiss(toast.id)} />
           </div>
         );
       })}
@@ -45,23 +50,24 @@ const OPERATION_TONES = {
 };
 
 /** The card for one long-running operation (library scan, duplicate cleanup). */
-export function PinnedOperation({ operation }) {
-  if (!operation) return null;
+export function PinnedOperation({ operation, onDismiss }) {
+  if (!operation || operation.dismissed) return null;
   const tone = OPERATION_TONES[operation.tone] ?? OPERATION_TONES.running;
   return (
     <div
       role="status"
       aria-live="polite"
-      className={`fixed right-3 bottom-18 left-3 z-40 rounded-panel border bg-raised p-3 text-fg shadow-overlay sm:right-auto sm:w-96 lg:bottom-4 lg:left-56 ${tone.edge}`}
+      className={`pointer-events-auto rounded-panel border bg-raised p-3 text-fg shadow-overlay lg:fixed lg:bottom-4 lg:left-56 lg:z-40 lg:w-96 ${tone.edge}`}
     >
-      <div className="mb-2 flex items-start justify-between gap-3">
-        <div className="min-w-0">
+      <div className="mb-2 flex items-start gap-3">
+        <div className="min-w-0 flex-1">
           <p className="truncate text-body font-semibold">{operation.title}</p>
-          <p className="mt-0.5 text-meta text-fg-secondary">{operation.detail}</p>
+          <p className="mt-0.5 wrap-break-word text-meta text-fg-secondary">{operation.detail}</p>
         </div>
         <span className="shrink-0 text-body font-semibold tabular-nums">
           {Math.round(operation.progress)}%
         </span>
+        <DismissButton label={operation.tone === 'running' ? 'Hide this card; the work goes on' : 'Dismiss'} onClick={onDismiss} />
       </div>
       <div className="h-1.5 overflow-hidden rounded-full bg-track">
         <div
@@ -69,6 +75,20 @@ export function PinnedOperation({ operation }) {
           style={{ width: `${Math.max(0, Math.min(100, operation.progress))}%` }}
         />
       </div>
+    </div>
+  );
+}
+
+/**
+ * Everything that floats over the page. Below lg it is one column above the
+ * bottom tab bar, toasts on top of the operation card, so neither covers the
+ * other; from lg the card sits left and the toasts right.
+ */
+export default function Notifications({ operation, onDismissOperation, toasts, onDismissToast }) {
+  return (
+    <div className="pointer-events-none fixed inset-x-3 bottom-[calc(4.5rem+env(safe-area-inset-bottom))] z-50 flex flex-col gap-2 sm:left-auto sm:w-96 lg:contents">
+      <ToastStack toasts={toasts} onDismiss={onDismissToast} />
+      <PinnedOperation operation={operation} onDismiss={onDismissOperation} />
     </div>
   );
 }

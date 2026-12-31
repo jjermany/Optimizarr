@@ -55,7 +55,7 @@ import {
   updateSettings,
 } from './api';
 import AppShell from './components/AppShell';
-import { PinnedOperation, ToastStack } from './components/Notifications';
+import Notifications from './components/Notifications';
 import { AuthLoadingScreen, LoginScreen, SetupScreen, WorkspaceLoadingScreen } from './components/AuthScreens';
 import DashboardPage from './components/DashboardPage';
 import LibrariesPage from './components/LibrariesPage';
@@ -64,6 +64,9 @@ import QrCodeModal from './components/QrCodeModal';
 import JobsPage from './components/JobsPage';
 import LogsPage from './components/LogsPage';
 import SettingsPage from './components/SettingsPage';
+import { buildAttentionItems, buildNowItems, buildWaitingCounts, showInJobsQueue } from './lib/dashboard';
+import { detailsPayload, profilePayload, scrollToLibraryEditor, validateLibraryEditor } from './lib/libraryProfile';
+import { carryDismissal, pinnedOperationTtl } from './lib/pinnedOperation';
 import useEventCallback from './lib/useEventCallback';
 import { buildUnifiedQueueItems } from './queueSorting';
 import { isWithinWindow } from './scheduleWindow';
@@ -79,7 +82,6 @@ import {
   QUEUE_RECONCILE_POLL_MS,
   RECONNECT_BASE_DELAY_MS,
   RECONNECT_MAX_DELAY_MS,
-  PROFILE_SECTIONS_DEFAULT,
   PAGE_KEYS,
   TARGET_RESOLUTION_PRESETS,
   MIN_SOURCE_RESOLUTION_PRESETS,
@@ -94,10 +96,6 @@ import {
   buildQrCodeDataUrl,
   normalizeDownloadJob,
   extractTitleYear,
-  LIBRARIES_UI_PREFS_KEY,
-  loadJobsUiPrefs,
-  loadLibrariesUiPrefs,
-  validateLibraryDraft,
   validateLibraryForm,
   libraryDetailsHaveChanges,
   libraryProfileHasChanges,
@@ -124,7 +122,6 @@ export default function App() {
   const [queueState, setQueueState] = useState({ jobs: [], downloadJobs: [], jobTombstones: {}, downloadTombstones: {} });
   const { jobs, downloadJobs } = queueState;
   const [libraries, setLibraries] = useState([]);
-  const [libraryBaselines, setLibraryBaselines] = useState({});
   const [libraryProfiles, setLibraryProfiles] = useState({});
   const [settings, setSettings] = useState();
   const [accountSettings, setAccountSettings] = useState();
@@ -140,17 +137,13 @@ export default function App() {
   const [selectedLibraryId, setSelectedLibraryId] = useState(null);
   const [profileDraft, setProfileDraft] = useState(null);
   const [profileBaseline, setProfileBaseline] = useState(null);
-  const [profileSectionsOpen, setProfileSectionsOpen] = useState(() => ({
-    ...PROFILE_SECTIONS_DEFAULT,
-    // Fall back to the legacy combined prefs key so saved section states survive.
-    ...(loadJobsUiPrefs().profileSectionsOpen ?? {}),
-    ...(loadLibrariesUiPrefs().profileSectionsOpen ?? {}),
-  }));
   const [targetResolutionCustom, setTargetResolutionCustom] = useState(false);
   const [minimumResolutionCustom, setMinimumResolutionCustom] = useState(false);
   const [profileErrors, setProfileErrors] = useState({});
-  const [selectedPreset, setSelectedPreset] = useState('balanced');
+  const [librarySaveError, setLibrarySaveError] = useState(null);
   const [savingProfile, setSavingProfile] = useState(false);
+  // Unsaved name, path and enabled edits for the selected library.
+  const [libraryEdits, setLibraryEdits] = useState({});
   const [libraryDraft, setLibraryDraft] = useState({ name: '', path: '/data/', enabled: true });
   const [libraryFormErrors, setLibraryFormErrors] = useState({});
   const [savingLibrary, setSavingLibrary] = useState(false);
@@ -210,6 +203,9 @@ export default function App() {
   const intentionallyClosedRef = useRef(false);
   const toastTimersRef = useRef({});
   const pinnedOperationTimerRef = useRef();
+  // Library refreshes overlap; an older reply must not replace a newer one.
+  const librariesRequestIdRef = useRef(0);
+  const librariesAppliedIdRef = useRef(0);
 
   // Mirror of queue state for timer callbacks that need the latest list
   // without re-subscribing (realtime batch flush).
@@ -295,13 +291,21 @@ export default function App() {
       + activeDlQueueItems.filter((job) => workingDownloadStatuses.has(String(job.status ?? '').toLowerCase())).length,
   });
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    window.localStorage.setItem(
-      LIBRARIES_UI_PREFS_KEY,
-      JSON.stringify({ profileSectionsOpen }),
-    );
-  }, [profileSectionsOpen]);
+  const manualScanRunning = pinnedOperation?.operation === 'library_scan' && pinnedOperation.tone === 'running';
+  const dashboardWork = useMemo(() => (activePage !== 'dashboard' ? {} : {
+    attentionItems: buildAttentionItems({
+      jobs,
+      downloadJobs,
+      libraries,
+      queuePaused,
+      manualScanRunning,
+      workerStatus,
+      connectionStatus,
+      optimizerEnabled: settings?.enable_optimizer,
+    }),
+    nowItems: buildNowItems({ jobs, downloadJobs }),
+    waitingCounts: buildWaitingCounts({ jobs, downloadJobs }),
+  }), [activePage, jobs, downloadJobs, libraries, queuePaused, manualScanRunning, workerStatus, connectionStatus, settings?.enable_optimizer]);
 
   const selectedLibrary = useMemo(
     () => libraries.find((library) => library.id === selectedLibraryId) ?? null,
@@ -309,8 +313,11 @@ export default function App() {
   );
 
   const selectedLibraryProfile = selectedLibraryId ? libraryProfiles[selectedLibraryId] : null;
-  const selectedLibraryBaseline = selectedLibraryId ? libraryBaselines[selectedLibraryId] : null;
-  const libraryDetailsDirty = libraryDetailsHaveChanges(selectedLibrary, selectedLibraryBaseline);
+  const editedLibrary = useMemo(
+    () => (selectedLibrary ? { ...selectedLibrary, ...libraryEdits } : null),
+    [selectedLibrary, libraryEdits],
+  );
+  const libraryDetailsDirty = libraryDetailsHaveChanges(editedLibrary, selectedLibrary);
   const libraryProfileDirty = libraryProfileHasChanges(profileDraft, profileBaseline);
   const hasUnsavedLibraryChanges = libraryDetailsDirty || libraryProfileDirty;
   const libraryProfileOverview = useMemo(
@@ -339,12 +346,14 @@ export default function App() {
 
   useEffect(() => {
     selectedLibraryIdRef.current = selectedLibraryId;
+    setLibraryEdits({});
+    setLibrarySaveError(null);
   }, [selectedLibraryId]);
 
   const libraryRuntimeStates = useMemo(() => {
     return libraries.map((library) => {
       const profile = libraryProfiles[library.id];
-      let state = 'Running';
+      let state = 'Active';
       if (!library.enabled) {
         state = 'Paused (library disabled)';
       } else if (queuePaused) {
@@ -714,19 +723,13 @@ export default function App() {
   }
 
   async function refreshLibrariesAndProfiles({ showToast = true } = {}) {
+    librariesRequestIdRef.current += 1;
+    const requestId = librariesRequestIdRef.current;
     try {
       const nextLibraries = await fetchLibraries();
-      setLibraries((prev) => {
-        if (!unsavedLibraryChangesRef.current || !selectedLibraryIdRef.current) return nextLibraries;
-        const editedLibrary = prev.find((library) => library.id === selectedLibraryIdRef.current);
-        if (!editedLibrary) return nextLibraries;
-        return nextLibraries.map((library) => (
-          library.id === editedLibrary.id
-            ? { ...library, name: editedLibrary.name, path: editedLibrary.path }
-            : library
-        ));
-      });
-      setLibraryBaselines(Object.fromEntries(nextLibraries.map((library) => [library.id, { ...library }])));
+      if (requestId < librariesAppliedIdRef.current) return true;
+      librariesAppliedIdRef.current = requestId;
+      setLibraries(nextLibraries);
       setSelectedLibraryId((prevSelectedLibraryId) => {
         if (nextLibraries.length === 0) return null;
         if (prevSelectedLibraryId == null) return nextLibraries[0].id;
@@ -739,6 +742,7 @@ export default function App() {
           return [library.id, profile];
         }),
       );
+      if (requestId < librariesAppliedIdRef.current) return true;
       const nextProfiles = Object.fromEntries(profileEntries);
       setLibraryProfiles((prev) => {
         const editedLibraryId = selectedLibraryIdRef.current;
@@ -772,22 +776,23 @@ export default function App() {
 
   function discardSelectedLibraryChanges() {
     unsavedLibraryChangesRef.current = false;
-    if (selectedLibraryId && selectedLibraryBaseline) {
-      setLibraries((prev) => prev.map((library) => (
-        library.id === selectedLibraryId ? { ...selectedLibraryBaseline } : library
-      )));
+    setLibraryEdits({});
+    if (profileBaseline) {
+      setProfileDraft({ ...profileBaseline });
+      setTargetResolutionCustom(!TARGET_RESOLUTION_PRESETS.includes(Number(profileBaseline.target_resolution)));
+      setMinimumResolutionCustom(!MIN_SOURCE_RESOLUTION_PRESETS.includes(Number(profileBaseline.minimum_source_resolution)));
     }
-    if (profileBaseline) setProfileDraft({ ...profileBaseline });
     setProfileErrors({});
-    setLibraryFormErrors({});
+    setLibrarySaveError(null);
   }
   discardSelectedLibraryChangesRef.current = discardSelectedLibraryChanges;
 
   function selectLibrary(libraryId) {
-    if (libraryId === selectedLibraryId) return;
-    if (unsavedLibraryChangesRef.current && !window.confirm('Discard unsaved changes to this library?')) return;
+    if (libraryId === selectedLibraryId) return true;
+    if (unsavedLibraryChangesRef.current && !window.confirm('Discard unsaved changes to this library?')) return false;
     if (unsavedLibraryChangesRef.current) discardSelectedLibraryChanges();
     setSelectedLibraryId(libraryId);
+    return true;
   }
 
   function pushToast(messageText, tone = 'info', options = {}) {
@@ -865,11 +870,6 @@ export default function App() {
       if (libraryId != null && String(prev.libraryId) !== String(libraryId)) return prev;
       return { ...prev, detail, progress: 100, tone: 'success' };
     });
-    window.setTimeout(() => setPinnedOperation((prev) => {
-      if (operation && prev?.operation !== operation) return prev;
-      if (libraryId != null && String(prev?.libraryId) !== String(libraryId)) return prev;
-      return null;
-    }), 2200);
   }
 
   function failPinnedOperation(detail, { operation, libraryId } = {}) {
@@ -880,12 +880,20 @@ export default function App() {
       if (libraryId != null && String(prev.libraryId) !== String(libraryId)) return prev;
       return { ...prev, detail, tone: 'error' };
     });
-    window.setTimeout(() => setPinnedOperation((prev) => {
-      if (operation && prev?.operation !== operation) return prev;
-      if (libraryId != null && String(prev?.libraryId) !== String(libraryId)) return prev;
-      return null;
-    }), 7000);
   }
+
+  function dismissPinnedOperation() {
+    setPinnedOperation((prev) => (prev?.tone === 'running' ? { ...prev, dismissed: true } : null));
+  }
+
+  // However an operation ended (here or through a server event), its card goes
+  // away by itself.
+  useEffect(() => {
+    const ttl = pinnedOperationTtl(pinnedOperation);
+    if (ttl == null) return undefined;
+    const timer = window.setTimeout(() => setPinnedOperation((prev) => (prev === pinnedOperation ? null : prev)), ttl);
+    return () => window.clearTimeout(timer);
+  }, [pinnedOperation]);
 
   function mergeJobUpdate(nextJob) {
     const previous = queueStateRef.current.jobs.find((job) => job.id === nextJob.id);
@@ -1220,7 +1228,7 @@ export default function App() {
           if (payload.type === 'system_event') {
             const systemEvent = payload.data?.event;
             if (systemEvent === 'manual_library_scan_progress') {
-              setPinnedOperation((prev) => mergeLibraryScanProgress(prev, payload.data));
+              setPinnedOperation((prev) => carryDismissal(prev, mergeLibraryScanProgress(prev, payload.data)));
               return;
             }
             if (systemEvent === 'duplicate_optimized_cleanup_progress') {
@@ -1231,13 +1239,13 @@ export default function App() {
                   const nextProgress = Math.max(0, Math.min(100, Math.round(progress)));
                   const previousProgress = prev?.title === 'Duplicate Output Cleanup' ? Number(prev.progress ?? 0) : 0;
                   const displayedProgress = Math.max(previousProgress, nextProgress);
-                  return {
+                  return carryDismissal(prev, {
                     operation: 'duplicate_cleanup',
                     title: 'Duplicate Output Cleanup',
                     detail,
                     progress: displayedProgress,
                     tone: displayedProgress >= 100 ? 'success' : 'running',
-                  };
+                  });
                 });
               }
               return;
@@ -1474,11 +1482,11 @@ export default function App() {
   }
 
   async function handleCreateLibrary() {
-    if (unsavedLibraryChangesRef.current && !window.confirm('Discard unsaved changes to the selected library and add a new library?')) return;
+    if (unsavedLibraryChangesRef.current && !window.confirm('Discard unsaved changes to the selected library and add a new library?')) return false;
     if (unsavedLibraryChangesRef.current) discardSelectedLibraryChanges();
     const nextErrors = validateLibraryForm(libraryDraft);
     setLibraryFormErrors(nextErrors);
-    if (Object.keys(nextErrors).length > 0) return;
+    if (Object.keys(nextErrors).length > 0) return false;
     setSavingLibrary(true);
     try {
       const created = await createLibrary({ name: libraryDraft.name.trim(), path: libraryDraft.path.trim(), enabled: libraryDraft.enabled });
@@ -1487,8 +1495,10 @@ export default function App() {
       setLibraryDraft({ name: '', path: '/data/', enabled: true });
       setLibraryFormErrors({});
       pushToast(`Added library ${created.name}.`, 'success');
+      return true;
     } catch (createError) {
       pushToast(createError.message || 'Could not create library.', 'error');
+      return false;
     } finally {
       setSavingLibrary(false);
     }
@@ -1502,6 +1512,7 @@ export default function App() {
       await deleteLibrary(libraryId);
       const remaining = libraries.filter((library) => library.id !== libraryId);
       setLibraries(remaining);
+      if (libraryId === selectedLibraryId) discardSelectedLibraryChanges();
       setSelectedLibraryId((prev) => prev !== libraryId ? prev : (remaining[0]?.id ?? null));
       pushToast('Library deleted.', 'success');
       await refreshLibrariesAndProfiles();
@@ -1509,25 +1520,6 @@ export default function App() {
       pushToast(deleteError.message || 'Could not delete library.', 'error');
     } finally {
       setDeletingLibraryId(null);
-    }
-  }
-
-  async function handleSaveLibraryDetails() {
-    if (!selectedLibrary) return;
-    const nextErrors = validateLibraryForm(selectedLibrary);
-    setLibraryFormErrors(nextErrors);
-    if (Object.keys(nextErrors).length > 0) return;
-    setSavingLibrary(true);
-    try {
-      const updated = await updateLibrary(selectedLibrary.id, { name: selectedLibrary.name.trim(), path: selectedLibrary.path.trim(), enabled: selectedLibrary.enabled });
-      setLibraries((prev) => prev.map((library) => (library.id === updated.id ? updated : library)));
-      setLibraryBaselines((prev) => ({ ...prev, [updated.id]: { ...updated } }));
-      setLibraryFormErrors({});
-      pushToast('Library details saved.', 'success');
-    } catch (saveError) {
-      pushToast(saveError.message || 'Failed to save library details.', 'error');
-    } finally {
-      setSavingLibrary(false);
     }
   }
 
@@ -1539,17 +1531,19 @@ export default function App() {
     if (dirBrowser.target === 'new') {
       setLibraryDraft((prev) => ({ ...prev, path }));
     } else {
-      setLibraries((prev) => prev.map((lib) => lib.id === dirBrowser.target ? { ...lib, path } : lib));
+      setLibraryEdits((prev) => ({ ...prev, path }));
     }
   }
 
   async function handleLibraryToggle(libraryId, enabled) {
-    const previous = libraries;
-    setLibraries((prev) => prev.map((library) => (library.id === libraryId ? { ...library, enabled } : library)));
+    const show = (value) => setLibraries((prev) => prev.map((library) => (library.id === libraryId ? { ...library, enabled: value } : library)));
+    show(enabled);
+    // The switch in the list wins over an unsaved one in the editor.
+    if (libraryId === selectedLibraryId) setLibraryEdits(({ enabled: _replaced, ...rest }) => rest);
     try {
       await updateLibrary(libraryId, { enabled });
     } catch (updateError) {
-      setLibraries(previous);
+      show(!enabled);
       pushToast(updateError.message || 'Failed to update library state.', 'error');
     }
   }
@@ -1585,25 +1579,49 @@ export default function App() {
     }
   }
 
-  async function handleSaveLibraryProfile() {
-    if (!selectedLibrary || !profileDraft) return;
-    const nextErrors = validateLibraryDraft(profileDraft, selectedLibrary.enabled);
+  // One Save for the whole editor. The details and the profile are separate
+  // requests; whichever fails stays marked as unsaved.
+  async function handleSaveLibrary() {
+    if (!editedLibrary || !profileDraft || savingProfile) return;
+    const nextErrors = validateLibraryEditor(editedLibrary, profileDraft);
     setProfileErrors(nextErrors);
+    setLibrarySaveError(null);
     if (Object.keys(nextErrors).length > 0) return;
     setSavingProfile(true);
+    // Refreshes already on their way hold the values from before this save.
+    const markSaved = () => {
+      librariesRequestIdRef.current += 1;
+      librariesAppliedIdRef.current = librariesRequestIdRef.current;
+    };
     try {
-      const updated = await updateLibraryProfile(selectedLibrary.id, profileDraft);
-      setLibraryProfiles((prev) => ({ ...prev, [selectedLibrary.id]: updated }));
-      setProfileDraft({ ...updated });
-      setProfileBaseline({ ...updated });
-      setTargetResolutionCustom(!TARGET_RESOLUTION_PRESETS.includes(Number(updated.target_resolution)));
-      setMinimumResolutionCustom(!MIN_SOURCE_RESOLUTION_PRESETS.includes(Number(updated.minimum_source_resolution)));
-      pushToast('Library profile saved.', 'success');
+      if (libraryDetailsDirty) {
+        const updated = await updateLibrary(editedLibrary.id, detailsPayload(editedLibrary, selectedLibrary));
+        markSaved();
+        setLibraries((prev) => prev.map((library) => (library.id === updated.id ? updated : library)));
+        setLibraryEdits({});
+      }
+      if (libraryProfileDirty) {
+        const updated = await updateLibraryProfile(editedLibrary.id, profilePayload(profileDraft));
+        markSaved();
+        setLibraryProfiles((prev) => ({ ...prev, [editedLibrary.id]: updated }));
+      }
+      pushToast('Library saved.', 'success');
     } catch (saveError) {
-      pushToast(saveError.message || 'Failed to save library profile.', 'error');
+      setLibrarySaveError(saveError.message || 'Could not save the library.');
     } finally {
       setSavingProfile(false);
     }
+  }
+
+  function handleAttentionAction(action) {
+    if (action.type === 'review') {
+      showInJobsQueue(action.path);
+      navigate('jobs');
+    } else if (action.type === 'retry-encode') handleJobAction('retry', action.id);
+    else if (action.type === 'retry-download') handleRetryDownloadJob(action.id);
+    else if (action.type === 'resume-queue') handleQueueAction('resume');
+    else if (action.type === 'navigate') navigate(action.page);
+    else if (action.type === 'reload') window.location.reload();
   }
 
   useEffect(() => {
@@ -1918,64 +1936,55 @@ export default function App() {
           <DashboardPage
             status={dashboardStatus}
             metrics={metrics}
-            queuePaused={queuePaused}
-            queueCount={queueCount}
-            libraries={libraries}
+            {...dashboardWork}
             libraryRuntimeStates={libraryRuntimeStates}
-            onResumeQueue={() => handleQueueAction('resume')}
+            logs={logs}
+            pendingJobActions={pendingJobActions}
+            pendingDownloadActions={pendingDownloadActions}
+            onAttentionAction={handleAttentionAction}
             onNavigate={navigate}
             onScanLibrary={handleLibraryScan}
-            onEditLibrary={(libraryId) => { setSelectedLibraryId(libraryId); navigate('libraries'); }}
+            onEditLibrary={(libraryId) => { setSelectedLibraryId(libraryId); navigate('libraries'); scrollToLibraryEditor(); }}
           />
         )}
 
         {/* ── Libraries ──────────────────────────────────────────────────────── */}
         {activePage === 'libraries' && (
           <LibrariesPage
-            libraries={libraries}
-            jobs={jobs}
-            downloadJobs={downloadJobs}
+            libraryStates={libraryRuntimeStates}
+            libraryProfiles={libraryProfiles}
             selectedLibraryId={selectedLibraryId}
             libraryDraft={libraryDraft}
             setLibraryDraft={setLibraryDraft}
             libraryFormErrors={libraryFormErrors}
             savingLibrary={savingLibrary}
-            deletingLibraryId={deletingLibraryId}
             onCreateLibrary={handleCreateLibrary}
             onSelectLibrary={selectLibrary}
             onToggleLibrary={handleLibraryToggle}
             onScanLibrary={handleLibraryScan}
-            onDeleteLibrary={handleDeleteLibrary}
             onBrowse={openDirBrowser}
           >
             <LibraryProfileEditor
-              selectedLibrary={selectedLibrary}
-              setLibraries={setLibraries}
+              details={editedLibrary}
+              onDetailsChange={(values) => setLibraryEdits((prev) => ({ ...prev, ...values }))}
               runtimeState={libraryRuntimeStates.find((item) => item.library.id === selectedLibraryId)?.state}
               profileDraft={profileDraft}
               setProfileDraft={setProfileDraft}
-              profileErrors={profileErrors}
+              errors={profileErrors}
+              saveError={librarySaveError}
               profileOverview={libraryProfileOverview}
-              detailsDirty={libraryDetailsDirty}
-              profileDirty={libraryProfileDirty}
-              savingLibrary={savingLibrary}
-              savingProfile={savingProfile}
+              dirty={hasUnsavedLibraryChanges}
+              saving={savingProfile}
               deletingLibraryId={deletingLibraryId}
-              selectedPreset={selectedPreset}
-              setSelectedPreset={setSelectedPreset}
               targetResolutionCustom={targetResolutionCustom}
               setTargetResolutionCustom={setTargetResolutionCustom}
               minimumResolutionCustom={minimumResolutionCustom}
               setMinimumResolutionCustom={setMinimumResolutionCustom}
-              sectionsOpen={profileSectionsOpen}
-              setSectionsOpen={setProfileSectionsOpen}
               availableEncodersByCodec={availableEncodersByCodec}
               plexSettings={plexSettings}
               plexLibraries={plexLibraries}
-              onToggleLibrary={handleLibraryToggle}
               onDeleteLibrary={handleDeleteLibrary}
-              onSaveDetails={handleSaveLibraryDetails}
-              onSaveProfile={handleSaveLibraryProfile}
+              onSave={handleSaveLibrary}
               onDiscardChanges={discardSelectedLibraryChanges}
               onBrowse={openDirBrowser}
             />
@@ -2062,8 +2071,12 @@ export default function App() {
         onSelect={handleDirSelect}
         onClose={() => setDirBrowser((prev) => ({ ...prev, open: false }))}
       />
-      <PinnedOperation operation={pinnedOperation} />
-      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      <Notifications
+        operation={pinnedOperation}
+        onDismissOperation={dismissPinnedOperation}
+        toasts={toasts}
+        onDismissToast={dismissToast}
+      />
       {qrCodeModal}
     </>
   );
