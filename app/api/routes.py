@@ -1644,7 +1644,14 @@ def update_library_profile(
     library = _get_library_or_404(db, library_id)
     profile = _get_or_create_library_profile(db, library)
 
-    updates = payload.model_dump(exclude_none=True)
+    # A field sent as null is cleared, a field left out is kept. Null for a
+    # column that must have a value is ignored rather than written.
+    columns = LibraryProfile.__table__.columns
+    updates = {
+        field_name: value
+        for field_name, value in payload.model_dump(exclude_unset=True).items()
+        if value is not None or columns[field_name].nullable
+    }
 
     target_resolution = int(updates.get('target_resolution', profile.target_resolution))
     minimum_source_resolution = int(updates.get('minimum_source_resolution', profile.minimum_source_resolution))
