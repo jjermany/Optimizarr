@@ -83,6 +83,7 @@ from app.services.monitoring_service import (
 from app.services.realtime_service import broker, next_message
 from app.services.discovery_service import scan_enabled_libraries, scan_library
 from app.services.recovery_service import requeue_interrupted_job, run_startup_recovery, run_workspace_cleanup
+from app.services import audio_language as audio_language_service
 from app.services.output_naming import normalize_output_naming, remember_output_suffix, resolution_suffix
 from app.workers import queue as worker_queue
 
@@ -1241,6 +1242,7 @@ class LibraryProfileResponse(BaseModel):
     codec: CodecEnum
     container: ContainerEnum
     audio_mode: AudioModeEnum
+    audio_language: str = ''
     bitrate_mode: BitrateModeEnum
     bitrate_mbps: int | None
     crf: int | None
@@ -1272,6 +1274,7 @@ class LibraryProfileResponse(BaseModel):
             codec=profile.codec,
             container=profile.container,
             audio_mode=profile.audio_mode,
+            audio_language=audio_language_service.normalize_preference(getattr(profile, 'audio_language', '')),
             bitrate_mode=profile.bitrate_mode,
             bitrate_mbps=profile.bitrate_mbps,
             crf=profile.crf,
@@ -1312,6 +1315,7 @@ class LibraryProfileUpdateRequest(BaseModel):
     codec: CodecEnum | None = None
     container: ContainerEnum | None = None
     audio_mode: AudioModeEnum | None = None
+    audio_language: Literal['', *audio_language_service.SUPPORTED_CODES] | None = None
     bitrate_mode: BitrateModeEnum | None = None
     bitrate_mbps: int | None = Field(default=None, ge=1)
     crf: int | None = Field(default=None, ge=18, le=30)

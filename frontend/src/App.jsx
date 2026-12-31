@@ -86,6 +86,7 @@ import {
   TERMINAL_DL_STATUSES,
   QUEUE_DEDUPE_DL_STATUSES,
   LOG_REFRESH_SYSTEM_EVENTS,
+  AUDIO_LANGUAGE_OPTIONS,
   isActiveEncodeStatus,
   reconcileQueueState,
   libraryQueueCount,
@@ -2672,6 +2673,19 @@ export default function App() {
                         <option value="aac">AAC</option>
                         <option value="ac3">AC3</option>
                         <option value="eac3">EAC3</option>
+                      </SelectInput>
+                    </FormField>
+
+                    <FormField
+                      label="Audio Language"
+                      hint={profileDraft.audio_language
+                        ? 'Encodes keep the track in this language, and a file without one is not encoded. Downloads skip releases in another language only; multi-language releases are fine.'
+                        : 'Encodes keep whichever track the file marks as default, whatever its language.'}
+                    >
+                      <SelectInput value={profileDraft.audio_language ?? ''} onChange={(e) => setProfileDraft((prev) => ({ ...prev, audio_language: e.target.value }))}>
+                        {AUDIO_LANGUAGE_OPTIONS.map((option) => (
+                          <option key={option.value} value={option.value}>{option.label}</option>
+                        ))}
                       </SelectInput>
                     </FormField>
 

@@ -30,6 +30,7 @@ def _profile_snapshot(profile: LibraryProfile | None) -> str | None:
             'codec': profile.codec.value,
             'container': profile.container.value,
             'audio_mode': profile.audio_mode.value,
+            'audio_language': str(getattr(profile, 'audio_language', '') or ''),
             'bitrate_mode': profile.bitrate_mode.value,
             'bitrate_mbps': profile.bitrate_mbps,
             'crf': profile.crf,

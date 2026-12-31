@@ -13,6 +13,7 @@ import time
 from typing import Any, Callable
 
 from app.core.security import coerce_workspace_root
+from app.services import audio_language
 from app.services.output_naming import output_path_for_source, resolution_suffix
 
 logger = logging.getLogger(__name__)
@@ -440,7 +441,47 @@ def _probe_audio_streams(input_path: str) -> list[dict[str, Any]]:
     return streams if isinstance(streams, list) else []
 
 
-def _select_primary_audio_index(input_path: str) -> int:
+class AudioLanguageMissing(Exception):
+    """The source has no audio track in the language the library asks for."""
+
+
+def audio_language_problem(input_path: str, profile: dict[str, Any]) -> str | None:
+    """Say why the source cannot be encoded in the library's audio language, if so."""
+    preference = audio_language.normalize_preference(profile.get('audio_language'))
+    if not preference:
+        return None
+    outcome, _ordinal = audio_language.pick_audio_track(_probe_audio_streams(input_path), preference)
+    if outcome != 'missing':
+        return None
+    return f'No {audio_language.language_label(preference)} audio track in the source file; nothing was encoded.'
+
+
+def _select_primary_audio_index(input_path: str, preference: str = '') -> int:
+    """Return the 0-based ordinal (among audio streams) of the track to keep.
+
+    With a preferred language the track in that language wins, whichever track
+    the file marks as default. A file with no such track is refused.
+    """
+    preference = audio_language.normalize_preference(preference)
+    if preference:
+        streams = _probe_audio_streams(input_path)
+        outcome, ordinal = audio_language.pick_audio_track(streams, preference)
+        label = audio_language.language_label(preference)
+        if outcome == 'missing':
+            raise AudioLanguageMissing(f'No {label} audio track in the source file; nothing was encoded.')
+        if outcome == 'matched':
+            logger.info('Selected %s audio track %d from %s', label, ordinal, input_path)
+            return ordinal
+        if outcome == 'untagged':
+            logger.warning(
+                'No audio track is tagged %s but some carry no language; keeping the default track %d from %s',
+                label, ordinal, input_path,
+            )
+            return ordinal
+    return _select_default_audio_index(input_path)
+
+
+def _select_default_audio_index(input_path: str) -> int:
     """Return the 0-based ordinal (among audio streams) of the source's primary track.
 
     Without explicit mapping, FFmpeg selects the audio stream with the most
@@ -532,7 +573,8 @@ def _subtitle_map_args(input_path: str) -> list[str]:
 
 def _stream_map_args(input_path: str, output_path: str, profile: dict[str, Any]) -> list[str]:
     container = Path(output_path).suffix.lstrip('.').lower() or _container_from_profile(profile)
-    args = ['-map', '0:v:0', '-map', f'0:a:{_select_primary_audio_index(input_path)}?']
+    audio_index = _select_primary_audio_index(input_path, str(profile.get('audio_language') or ''))
+    args = ['-map', '0:v:0', '-map', f'0:a:{audio_index}?']
     if container == 'mkv':
         # MKV can hold nearly any subtitle codec plus font attachments; keep them.
         args.extend(_subtitle_map_args(input_path))
@@ -1890,6 +1932,14 @@ def optimize_video(
     if height is None:
         metrics.status = 'failed'
         metrics.skipped_reason = 'ffprobe_failed'
+        return metrics
+
+    language_problem = audio_language_problem(input_path, profile)
+    if language_problem:
+        logger.warning('[%s] %s', job_tag, language_problem)
+        metrics.status = 'failed'
+        metrics.skipped_reason = 'audio_language_missing'
+        metrics.error_message = language_problem
         return metrics
 
     tone_map_hdr = bool(profile.get('tone_map_hdr'))

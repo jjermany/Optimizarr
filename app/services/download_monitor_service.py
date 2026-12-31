@@ -24,7 +24,7 @@ from app.models.download_open_submission import DownloadOpenSubmission
 from app.models.job import Job
 from app.models.library import DownloadQualityProfileEnum, Library, LibraryProfile
 from app.models.settings import QueueSortEnum, Settings
-from app.services import download_client_service, notification_service, prowlarr_service, release_fetch_service
+from app.services import audio_language, download_client_service, notification_service, prowlarr_service, release_fetch_service
 from app.services import download_ownership_service as ownership
 from app.services.job_service import (
     cleanup_replaced_optimized_outputs,
@@ -2799,6 +2799,8 @@ def _select_best_release(
     filtered_by_client = 0
     filtered_by_edition = 0
     filtered_by_codec = 0
+    filtered_by_language = 0
+    audio_language_preference = str(getattr(profile, 'audio_language', '') or '')
     allowed_codecs = _allowed_download_codecs(profile)
     expected_edition = _expected_movie_edition(source_path)
 
@@ -2819,6 +2821,11 @@ def _select_best_release(
 
         if not _release_matches_edition(title, expected_edition):
             filtered_by_edition += 1
+            continue
+
+        # A release in another language only is no use; MULTI and dual-language ones are fine.
+        if audio_language.release_is_in_another_language(title, audio_language_preference):
+            filtered_by_language += 1
             continue
 
         # Codec filter: if codec is detectable and doesn't match the library
@@ -2878,7 +2885,7 @@ def _select_best_release(
     logger.info(
         'Download filtering produced no candidates: total=%d filtered_resolution=%d '
         'filtered_tone_map_hdr=%d filtered_quality=%d '
-        'filtered_edition=%d filtered_codec=%d '
+        'filtered_edition=%d filtered_codec=%d filtered_language=%d '
         'filtered_client=%d profile={target_resolution=%s quality=%s tone_map_hdr=%s} '
         'clients={qbt=%s sab=%s}',
         len(releases),
@@ -2887,6 +2894,7 @@ def _select_best_release(
         filtered_by_quality,
         filtered_by_edition,
         filtered_by_codec,
+        filtered_by_language,
         filtered_by_client,
         getattr(profile, 'target_resolution', None),
         quality_val,

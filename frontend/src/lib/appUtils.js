@@ -1184,3 +1184,20 @@ export function appLogLevelTextClass(level) {
   if (normalized === 'DEBUG') return 'text-slate-400';
   return 'text-cyan-300';
 }
+
+// Must match SUPPORTED_CODES in app/services/audio_language.py.
+export const AUDIO_LANGUAGE_OPTIONS = [
+  { value: '', label: "Keep the file's default track" },
+  { value: 'eng', label: 'English' },
+  { value: 'ger', label: 'German' },
+  { value: 'fre', label: 'French' },
+  { value: 'spa', label: 'Spanish' },
+  { value: 'ita', label: 'Italian' },
+  { value: 'por', label: 'Portuguese' },
+  { value: 'dut', label: 'Dutch' },
+  { value: 'rus', label: 'Russian' },
+  { value: 'jpn', label: 'Japanese' },
+  { value: 'kor', label: 'Korean' },
+  { value: 'chi', label: 'Chinese' },
+  { value: 'hin', label: 'Hindi' },
+];

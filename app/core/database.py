@@ -321,6 +321,13 @@ def init_db() -> None:
             'output_naming',
             "output_naming VARCHAR(16) NOT NULL DEFAULT 'source'",
         )
+        # Empty keeps the file's default audio track, as before the setting existed.
+        _add_column_if_missing(
+            connection,
+            'library_profiles',
+            'audio_language',
+            "audio_language VARCHAR(8) NOT NULL DEFAULT ''",
+        )
         _add_column_if_missing(
             connection,
             'library_profiles',

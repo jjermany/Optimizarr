@@ -104,6 +104,9 @@ class LibraryProfile(Base):
     codec: Mapped[CodecEnum] = mapped_column(SqlEnum(CodecEnum), default=CodecEnum.hevc, nullable=False)
     container: Mapped[ContainerEnum] = mapped_column(SqlEnum(ContainerEnum), default=ContainerEnum.mkv, nullable=False)
     audio_mode: Mapped[AudioModeEnum] = mapped_column(SqlEnum(AudioModeEnum), default=AudioModeEnum.copy, nullable=False)
+    # Language code of the audio to keep and to download ('eng', ...). Empty
+    # keeps whichever track the file marks as its default.
+    audio_language: Mapped[str] = mapped_column(String(8), default='', nullable=False)
     bitrate_mode: Mapped[BitrateModeEnum] = mapped_column(SqlEnum(BitrateModeEnum), default=BitrateModeEnum.vbr_crf, nullable=False)
     bitrate_mbps: Mapped[int | None] = mapped_column(Integer, nullable=True)
     crf: Mapped[int | None] = mapped_column(Integer, nullable=True)
