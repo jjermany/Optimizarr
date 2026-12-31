@@ -135,10 +135,11 @@ function FileRow({ row, libraryName, downloadEnabled, waitText = null, waitTone 
     resolution?.label,
     job?.source_is_hdr != null && formatHdrIndicator(job.source_is_hdr),
   ].filter(Boolean).join(' ');
-  const ids = [
-    job && `Encode #${job.id}`,
-    downloadJob && `Download #${downloadJob.id}`,
-  ].filter(Boolean).join(' · ');
+  // Only the record the file is on now: "Download #" beside an encode reads as
+  // if something were downloading. The other is named when that one is missing.
+  const encodeId = job && `Encode #${job.id}`;
+  const downloadId = downloadJob && `Download #${downloadJob.id}`;
+  const ids = (life.route === 'download' ? downloadId || encodeId : encodeId || downloadId) || '';
   const release = life.route === 'download' ? downloadJob.release_name : null;
   const detailLine = (
     <>

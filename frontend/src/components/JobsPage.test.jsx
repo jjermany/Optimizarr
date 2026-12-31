@@ -88,3 +88,31 @@ describe('ConfirmDialog', () => {
     for (const text of ['Stop this encode?', 'Dune', '42% is deleted.', 'Stop encode', 'Cancel']) expect(html).toContain(text);
   });
 });
+
+describe('the record number on a row', () => {
+  const path = '/m/The Toxic Avenger (2025).mkv';
+  const encode = { id: 18, status: 'running', source_path: path, library_id: 1, progress_percent: 5 };
+
+  it('names only the encode while a fallback encode runs', () => {
+    const html = page({ jobs: [encode], downloadJobs: [{ id: 1010, status: 'waiting_encode', source_file_path: path, library_id: 1 }] });
+
+    expect(html).toContain('Encode #18');
+    expect(html).not.toContain('Download #1010');
+  });
+
+  it('names only the download while the file is downloading', () => {
+    const html = page({
+      jobs: [{ ...encode, status: 'cancelled' }],
+      downloadJobs: [{ id: 1010, status: 'downloading', source_file_path: path, library_id: 1, progress_percent: 40 }],
+    });
+
+    expect(html).toContain('Download #1010');
+    expect(html).not.toContain('Encode #18');
+  });
+
+  it('names the search when no encode exists yet', () => {
+    const html = page({ downloadJobs: [{ id: 1010, status: 'waiting_encode', source_file_path: path, library_id: 1 }] });
+
+    expect(html).toContain('Download #1010');
+  });
+});
