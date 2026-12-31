@@ -2023,8 +2023,32 @@ def _retry_from_review(db, dj):
     routes.retry_reviewed_download(dj.id, None, db)
 
 
-_DELETIONS = [_delete_one, _delete_all, _clear_history, _clear_queue, _remove_library, _removed_as_duplicate]
-_RESETS = [_cancel, _retry, _retry_from_review]
+def _promoted_from_encode(db, dj):
+    # A cancelled encode is turned back into a download, reusing the old (failed) download job.
+    dj.status = DownloadJobStatus.failed.value
+    db.commit()
+    encode_job = SimpleNamespace(id=4242, library_id=dj.library_id, source_path=dj.source_file_path)
+    assert routes._promote_encode_to_download(db, encode_job) is True
+
+
+def _delete_file_and_retry(db, dj):
+    dj.status = DownloadJobStatus.complete.value
+    db.commit()
+    routes.delete_downloaded_file(dj.id, routes.DeleteDownloadedFileRequest(retry=True), None, db)
+
+
+def _fallback_from_review(db, dj):
+    dj.status = DownloadJobStatus.needs_review.value
+    db.commit()
+    routes.fallback_reviewed_download(dj.id, None, db)
+
+
+# Actions that leave a tracked download in the client, and actions that take it out.
+_DELETIONS = [
+    _delete_one, _delete_all, _clear_history, _clear_queue, _remove_library, _removed_as_duplicate,
+    _promoted_from_encode, _delete_file_and_retry,
+]
+_RESETS = [_cancel, _retry, _retry_from_review, _fallback_from_review]
 
 
 @pytest.fixture
@@ -2032,6 +2056,7 @@ def _quiet_routes(monkeypatch):
     monkeypatch.setattr(routes, '_record_log_event', lambda *_a, **_k: None)
     monkeypatch.setattr(routes.broker, 'publish_system_event', lambda *_a, **_k: None)
     monkeypatch.setattr(routes.broker, 'publish_library_update', lambda *_a, **_k: None)
+    monkeypatch.setattr(download_monitor_service, 'can_attempt_download', lambda _db: True)
     # A job that was reset searches again; unless a test says otherwise the indexers have nothing.
     monkeypatch.setattr(prowlarr_service, 'search', lambda *_a, **_k: [])
     monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_a, **_k: [], raising=False)
@@ -2081,7 +2106,7 @@ def test_qbt_download_of_a_reset_job_is_recorded_and_then_removed_like_a_tracked
         dj = _job(db, pending_submission=json.dumps(_qbt_pending(token, hashes=['a' * 40])))
         reset(db, dj)
         db.refresh(dj)
-        assert dj.status == DownloadJobStatus.pending.value and dj.pending_submission is None
+        assert dj.pending_submission is None
         assert fake.torrents != []                          # nothing is removed on a guess
 
         _settle(db)
@@ -2169,7 +2194,10 @@ def test_parked_qbt_add_that_never_shows_up_is_dropped_after_the_normal_wait(mon
     assert fake.torrents == [] and fake.adds == []
 
 
-@pytest.mark.parametrize(('action', 'left_in_sabnzbd'), [(_delete_one, True), (_remove_library, True), (_cancel, False)])
+@pytest.mark.parametrize(
+    ('action', 'left_in_sabnzbd'),
+    [(action, True) for action in _DELETIONS] + [(action, False) for action in _RESETS],
+)
 def test_sab_download_of_a_deleted_or_reset_job_is_found_and_handled(
     monkeypatch, _quiet_routes, action, left_in_sabnzbd,
 ):
@@ -2179,6 +2207,8 @@ def test_sab_download_of_a_deleted_or_reset_job_is_found_and_handled(
     with SessionLocal() as db:
         dj = _job(db, pending_submission=json.dumps(_sab_pending()))
         action(db, dj)
+        db.expire_all()
+        assert db.query(DownloadJob).filter(DownloadJob.pending_submission.is_not(None)).count() == 0
         fake.queue = [
             {'nzo_id': 'SABnzbd_nzo_ours', 'filename': TITLE, 'cat': 'opt-usenet', 'percentage': '5', 'status': 'Downloading'},
         ]
@@ -2489,6 +2519,183 @@ def test_an_open_add_on_a_client_that_was_switched_off_is_kept_but_does_not_hold
 
         assert again.client_type == 'sabnzbd' and len(sab_fake.uploads) == 1
         assert len(_parked_rows(db)) == 1          # still on record for when qBittorrent is back
+
+
+
+def test_sab_same_file_searched_again_settles_the_old_upload_first_and_does_not_upload_twice(
+    monkeypatch, _quiet_routes,
+):
+    fake = FakeSabnzbd(monkeypatch)
+    searches = _prowlarr(monkeypatch, [USENET_RELEASE])
+    fetch_calls = _fetch(monkeypatch, FetchedRelease(kind='nzb', content=NZB))
+    _monitor_settings(monkeypatch, qbt=_qbt(enabled=False), sab=_sab(category='opt-usenet'))
+
+    with SessionLocal() as db:
+        deleted = _job(db, pending_submission=json.dumps(_sab_pending()))
+        library_id, source = deleted.library_id, deleted.source_file_path
+        _delete_one(db, deleted)
+
+        again = DownloadJob(library_id=library_id, source_file_path=source, status=DownloadJobStatus.searching.value)
+        db.add(again)
+        db.commit()
+        for _poll in range(3):
+            download_monitor_service._search_not_before.clear()
+            _process_searching_jobs(db)
+        db.refresh(again)
+        assert searches == [] and fetch_calls == [] and fake.uploads == []
+        assert again.error_message == 'Waiting for SABnzbd to confirm an earlier download'
+
+        # The upload did arrive: it is recorded as ours and the new job uses it.
+        fake.queue.append(
+            {'nzo_id': 'SABnzbd_nzo_ours', 'filename': TITLE, 'cat': 'opt-usenet', 'percentage': '5', 'status': 'Downloading'},
+        )
+        download_monitor_service._search_not_before.clear()
+        _process_searching_jobs(db)
+        db.refresh(again)
+
+        assert ownership.get_owned_item(db, 'sabnzbd', 'SABnzbd_nzo_ours') is not None and _parked_rows(db) == []
+        assert again.download_hash == 'SABnzbd_nzo_ours'
+    assert fake.uploads == [] and len(fake.queue) == 1
+
+
+@pytest.mark.parametrize('delete', [_delete_one, _delete_all])
+def test_an_add_saved_just_as_its_job_is_deleted_is_still_kept_on_record(monkeypatch, _quiet_routes, delete):
+    token = download_client_service.new_qbt_one_time_tag()
+    fake = FakeSabnzbd(monkeypatch)
+    _monitor_settings(monkeypatch, qbt=_qbt(enabled=False), sab=_sab(category='opt-usenet'))
+    real_delete = download_monitor_service.delete_download_jobs
+
+    def delete_after_the_monitor_saved_an_add(db, job_ids):
+        # The request has already looked at the job; only now does the monitor save the add it is making.
+        with SessionLocal() as monitor:
+            monitor.query(DownloadJob).update({DownloadJob.pending_submission: json.dumps(_sab_pending(token=token))})
+            monitor.commit()
+        return real_delete(db, job_ids)
+
+    monkeypatch.setattr(download_monitor_service, 'delete_download_jobs', delete_after_the_monitor_saved_an_add)
+
+    with SessionLocal() as db:
+        dj = _job(db)
+        assert dj.pending_submission is None        # what the request's session believes
+        delete(db, dj)
+        assert db.query(DownloadJob).count() == 0 and len(_parked_rows(db)) == 1
+
+        # SABnzbd, which cannot be recovered by a tag, still gets its upload recorded.
+        fake.queue = [{'nzo_id': 'SABnzbd_nzo_ours', 'filename': TITLE, 'cat': 'opt-usenet'}]
+        _settle(db)
+        assert ownership.get_owned_item(db, 'sabnzbd', 'SABnzbd_nzo_ours') is not None and _parked_rows(db) == []
+
+
+@pytest.mark.parametrize('state', ['paused', 'stopped'])
+def test_parked_adds_are_settled_while_the_queue_is_paused_or_stopped(monkeypatch, _quiet_routes, state):
+    token = download_client_service.new_qbt_one_time_tag()
+    fake = FakeQbittorrent(monkeypatch, [_our_torrent(token)])
+    searches = _prowlarr(monkeypatch, [TORRENT_RELEASE])
+    _monitor_settings(monkeypatch)
+
+    with SessionLocal() as db:
+        dj = _job(db, pending_submission=json.dumps(_qbt_pending(token, hashes=['a' * 40])))
+        _cancel(db, dj)
+        if state == 'paused':
+            monkeypatch.setattr('app.workers.queue.is_queue_paused', lambda: True)
+        else:
+            monkeypatch.setattr(download_monitor_service, '_download_queue_stopped', True)
+        _settle(db)
+        db.refresh(dj)
+
+        assert _parked_rows(db) == [] and fake.torrents == []     # the cancelled download does not keep running
+        assert dj.status == DownloadJobStatus.pending.value and searches == []   # and nothing is searched
+
+
+@pytest.mark.parametrize('ended_as', ['failed', 'waiting_encode', 'fallback_queued', 'complete'])
+def test_an_open_add_left_on_a_job_that_has_ended_holds_up_a_new_job_for_the_same_file(
+    monkeypatch, _quiet_routes, ended_as,
+):
+    fetched, hashes = _fetched_torrent()
+    token = download_client_service.new_qbt_one_time_tag()
+    fake = FakeQbittorrent(monkeypatch)
+    _prowlarr(monkeypatch, [TORRENT_RELEASE])
+    fetch_calls = _fetch(monkeypatch, fetched)
+
+    with SessionLocal() as db:
+        ended = _job(
+            db, status=ended_as, pending_submission=json.dumps(_qbt_pending(token, hashes=[hashes['v1']])),
+        )
+        again = DownloadJob(
+            library_id=ended.library_id, source_file_path='/media/Direct Movie 2025.mp4',
+            status=DownloadJobStatus.searching.value,
+        )
+        db.add(again)
+        db.commit()
+        _do_search(db, again, PROWLARR, _qbt(), _sab(enabled=False))
+        db.refresh(again)
+        db.refresh(ended)
+
+        assert again.error_message == 'Waiting for qBittorrent to confirm an earlier download'
+        assert fetch_calls == [] and fake.adds == []
+        assert ended.pending_submission is None and ended.status == ended_as and len(_parked_rows(db)) == 1
+
+        # When it shows up it is recorded as ours and left in the client, as for any ended job.
+        fake.torrents.append(_our_torrent(token, hashes['v1']))
+        download_monitor_service._settle_parked_submissions(db, _qbt(), _sab(enabled=False))
+        assert _owned(db, hashes['v1']) is not None and _parked_rows(db) == []
+    assert fake.adds == [] and len(fake.torrents) == 1 and fake.one_time_tags() == []
+
+
+@pytest.mark.parametrize('client', ['qbittorrent', 'sabnzbd'])
+def test_parked_add_survives_a_restart_with_startup_recovery(monkeypatch, _quiet_routes, client):
+    token = download_client_service.new_qbt_one_time_tag()
+    is_qbt = client == 'qbittorrent'
+    qbt_fake = FakeQbittorrent(monkeypatch, [_our_torrent(token)])
+    sab_fake = FakeSabnzbd(monkeypatch, [
+        {'nzo_id': 'SABnzbd_nzo_ours', 'filename': TITLE, 'cat': 'opt-usenet', 'percentage': '5', 'status': 'Downloading'},
+    ])
+    _monitor_settings(
+        monkeypatch, qbt=_qbt(enabled=is_qbt), sab=_sab(enabled=not is_qbt, category='opt-usenet'),
+    )
+
+    with SessionLocal() as db:
+        pending = _qbt_pending(token, hashes=['a' * 40]) if is_qbt else _sab_pending()
+        dj = _job(db, pending_submission=json.dumps(pending))
+        _cancel(db, dj)
+        # A job that is tracking something else, so startup recovery has work to do.
+        other_id = HASH_OTHER if is_qbt else 'SABnzbd_nzo_other'
+        ownership.record_owned_item(db, client, other_id, category='optimizarr')
+        db.add(DownloadJob(
+            library_id=dj.library_id, source_file_path='/media/Unrelated 2019.mkv',
+            status=DownloadJobStatus.downloading.value, client_type=client, download_hash=other_id,
+            release_name='Unrelated.2019.1080p.WEB-DL', download_started_at=datetime.now(UTC),
+        ))
+        db.commit()
+    qbt_fake.torrents.append({
+        'hash': HASH_OTHER, 'name': 'Unrelated.2019.1080p.WEB-DL', 'tags': ['optimizarr'], 'category': 'optimizarr',
+        'added_on': 500, 'state': 'downloading', 'progress': 0.4,
+    })
+    sab_fake.queue.append({
+        'nzo_id': 'SABnzbd_nzo_other', 'filename': 'Unrelated.2019.1080p.WEB-DL', 'cat': 'opt-usenet',
+        'percentage': '40', 'status': 'Downloading',
+    })
+
+    # Restart: everything held in memory is gone, and startup recovery runs first.
+    for state in (
+        download_monitor_service._client_unreadable_until, download_monitor_service._search_not_before,
+        download_monitor_service._pending_settle_retry_at, download_monitor_service._tagged_job_ids,
+        download_monitor_service._categorized_sab_job_ids,
+    ):
+        state.clear()
+    with SessionLocal() as db:
+        download_monitor_service.run_download_startup_recovery(db)
+        assert len(_parked_rows(db)) == 1           # recovery leaves it for the settle loop
+        _settle(db)
+
+        assert _parked_rows(db) == []
+        assert ownership.get_owned_item(db, client, 'a' * 40 if is_qbt else 'SABnzbd_nzo_ours') is None
+        assert ownership.get_owned_item(db, client, other_id) is not None
+    # The cancelled job's download is removed; the unrelated tracked one is untouched.
+    if is_qbt:
+        assert [t['hash'] for t in qbt_fake.torrents] == [HASH_OTHER]
+    else:
+        assert [slot['nzo_id'] for slot in sab_fake.queue] == ['SABnzbd_nzo_other']
 
 
 # ─────────────────────────────────────────────────────────────────────────────

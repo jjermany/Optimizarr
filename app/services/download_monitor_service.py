@@ -3315,6 +3315,13 @@ def _recover_qbt_hash_for_job(dj: DownloadJob, torrents: list[dict]) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _process_searching_jobs(db: Session) -> None:
+    qbt = download_client_service.get_or_create_qbt_settings(db)
+    sab = download_client_service.get_or_create_sab_settings(db)
+    # Adds whose job was deleted or reset are settled even while the queue is
+    # paused or stopped: this searches for nothing, and a cancelled download
+    # should not keep running until the queue is resumed.
+    _settle_parked_submissions(db, qbt, sab)
+
     if _download_queue_stopped:
         return
     if _scan_recovery_event.is_set():
@@ -3326,13 +3333,10 @@ def _process_searching_jobs(db: Session) -> None:
         return
 
     prowlarr = prowlarr_service.get_or_create_prowlarr_settings(db)
-    qbt = download_client_service.get_or_create_qbt_settings(db)
-    sab = download_client_service.get_or_create_sab_settings(db)
 
     # Releases already handed to a download client are settled on their own,
     # so a job waiting for its client's answer never holds up the others.
     _settle_open_submissions(db, qbt, sab)
-    _settle_parked_submissions(db, qbt, sab)
 
     if not prowlarr.enabled or (not qbt.enabled and not sab.enabled):
         return
@@ -3904,6 +3908,63 @@ def park_open_submissions(db: Session, jobs_query, *, on_found: str = PARKED_KEE
     return parked
 
 
+def delete_download_jobs(db: Session, job_ids) -> None:
+    """Delete download jobs, keeping any add that is still open on one of them on record.
+
+    The monitor can save an open add on a job at any moment, so "look, then
+    delete" could delete a job whose add was saved in between. The first
+    delete only takes jobs without one, and from that write on the database
+    lets nobody else write: whatever is left then has an open add that cannot
+    change any more, and is parked before it is deleted. The caller commits.
+    """
+    ids = [int(job_id) for job_id in job_ids]
+    if not ids:
+        return
+    db.flush()
+    db.query(DownloadJob).filter(
+        DownloadJob.id.in_(ids), DownloadJob.pending_submission.is_(None),
+    ).delete(synchronize_session=False)
+    remaining = (
+        db.query(DownloadJob)
+        .filter(DownloadJob.id.in_(ids))
+        .populate_existing()
+        .with_for_update()
+        .all()
+    )
+    for dj in remaining:
+        park_open_submission(db, dj, on_found=PARKED_KEEP)
+    db.flush()
+    db.query(DownloadJob).filter(DownloadJob.id.in_(ids)).delete(synchronize_session=False)
+    # The session must not keep objects for rows that are gone.
+    deleted_ids = set(ids)
+    for key, obj in list(db.identity_map.items()):
+        if key[0] is DownloadJob and key[1][0] in deleted_ids:
+            db.expunge(obj)
+
+
+def _park_open_adds_of_closed_jobs(db: Session, dj: DownloadJob) -> None:
+    """Put the open add of a job that has ended (failed, sent to encoding, finished) on record apart from it.
+
+    Such a job no longer stands for its file, so nothing would keep a new job
+    for the same title from downloading it again while that add is unanswered.
+    """
+    closed = (
+        db.query(DownloadJob)
+        .filter(
+            DownloadJob.id != dj.id,
+            DownloadJob.pending_submission.is_not(None),
+            DownloadJob.status.notin_([
+                *_ACTIVE_DOWNLOAD_POLL_STATUSES,
+                DownloadJobStatus.pending.value,
+                DownloadJobStatus.searching.value,
+            ]),
+        )
+        .all()
+    )
+    if sum(int(park_open_submission(db, other, on_found=PARKED_KEEP)) for other in closed):
+        db.commit()
+
+
 def _settle_parked_submissions(db: Session, qbt, sab) -> None:
     for row in db.query(DownloadOpenSubmission).order_by(DownloadOpenSubmission.id.asc()).all():
         row_id = row.id
@@ -4070,6 +4131,7 @@ def _parked_submission_in_the_way(
     searching now could download the same thing a second time. An add whose
     client has been switched off cannot be settled and does not hold the job up.
     """
+    _park_open_adds_of_closed_jobs(db, dj)
     source_path = str(dj.source_file_path or '')
     identity_key = media_identity_key(source_path)
     title_key = _normalize_release_key(release_title)

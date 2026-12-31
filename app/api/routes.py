@@ -2203,8 +2203,7 @@ def remove_all_jobs_endpoint(_: None = Depends(require_ui_auth), db: Session = D
     ]
     if removed_download_job_ids:
         from app.services import download_monitor_service as _open_adds
-        _open_adds.park_open_submissions(db, db.query(DownloadJob).filter(DownloadJob.id.in_(removed_download_job_ids)))
-        db.query(DownloadJob).filter(DownloadJob.id.in_(removed_download_job_ids)).delete(synchronize_session=False)
+        _open_adds.delete_download_jobs(db, removed_download_job_ids)
     db.commit()
     _record_log_event(
         db,
@@ -2281,8 +2280,7 @@ def clear_queue_endpoint(_: None = Depends(require_ui_auth), db: Session = Depen
     ]
     if removed_download_job_ids:
         from app.services import download_monitor_service as _open_adds
-        _open_adds.park_open_submissions(db, db.query(DownloadJob).filter(DownloadJob.id.in_(removed_download_job_ids)))
-        db.query(DownloadJob).filter(DownloadJob.id.in_(removed_download_job_ids)).delete(synchronize_session=False)
+        _open_adds.delete_download_jobs(db, removed_download_job_ids)
 
     db.commit()
 
@@ -2942,8 +2940,7 @@ def delete_all_download_jobs(_: None = Depends(require_ui_auth), db: Session = D
     removed_ids = [row[0] for row in db.query(DownloadJob.id).all()]
     if removed_ids:
         from app.services import download_monitor_service as _open_adds
-        _open_adds.park_open_submissions(db, db.query(DownloadJob).filter(DownloadJob.id.in_(removed_ids)))
-        db.query(DownloadJob).filter(DownloadJob.id.in_(removed_ids)).delete(synchronize_session=False)
+        _open_adds.delete_download_jobs(db, removed_ids)
     db.commit()
     for download_job_id in removed_ids:
         broker.publish_system_event('download_job_removed', download_job_id=download_job_id)
@@ -2962,8 +2959,7 @@ def delete_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Ses
     if dj is None:
         raise HTTPException(status_code=404, detail='Download job not found')
     from app.services import download_monitor_service as _open_adds
-    _open_adds.park_open_submission(db, dj, on_found=_open_adds.PARKED_KEEP)
-    db.delete(dj)
+    _open_adds.delete_download_jobs(db, [job_id])
     db.commit()
     _record_log_event(
         db,
