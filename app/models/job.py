@@ -30,7 +30,9 @@ class Job(Base):
     used_fallback: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     fallback_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The source's height in pixels, and its width where it was measured.
     source_resolution: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_width: Mapped[int | None] = mapped_column(Integer, nullable=True)
     source_is_hdr: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     resume_position_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
     encode_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

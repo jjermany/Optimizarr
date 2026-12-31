@@ -297,6 +297,7 @@ def init_db() -> None:
         _add_column_if_missing(connection, 'jobs', 'fallback_reason', 'fallback_reason TEXT')
         _add_column_if_missing(connection, 'jobs', 'error_message', 'error_message TEXT')
         _add_column_if_missing(connection, 'jobs', 'source_resolution', 'source_resolution INTEGER')
+        _add_column_if_missing(connection, 'jobs', 'source_width', 'source_width INTEGER')
         _add_column_if_missing(connection, 'jobs', 'source_is_hdr', 'source_is_hdr BOOLEAN')
         _add_column_if_missing(connection, 'jobs', 'resume_position_seconds', 'resume_position_seconds REAL')
         _add_column_if_missing(connection, 'jobs', 'encode_started_at', 'encode_started_at DATETIME')

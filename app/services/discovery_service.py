@@ -15,6 +15,7 @@ from typing import Callable
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
+from app.core.resolution import meets_minimum_resolution, resolution_class
 from app.models.discovery_index import DiscoveryFileIndex
 from app.models.job import Job
 from app.models.library import Library, LibraryProfile
@@ -29,6 +30,7 @@ from app.services.media_extras import has_extra_suffix, is_extra_media_file, is_
 from app.services.movie_edition import movie_path_edition
 from app.services.optimization_service import (
     dimensions_match_target_box,
+    exceeds_target_box,
     is_hdr_video,
     probe_video_height,
     probe_video_width,
@@ -53,7 +55,6 @@ except ImportError:  # pragma: no cover - dependency-driven behavior
 logger = logging.getLogger(__name__)
 MEDIA_SUFFIXES = {'.mkv', '.mp4'}
 STABILITY_WINDOW_SECONDS = 60
-_NEAR_4K_HEIGHT_FLOOR = 2000
 _active_library_scans: dict[int, int] = {}
 _active_library_scans_lock = threading.Lock()
 ScanProgressCallback = Callable[[int, str], None]
@@ -84,6 +85,7 @@ class DiscoveryProbeResult:
     source_resolution: int | None
     source_is_hdr: bool | None
     has_existing_target_sdr_sibling: bool = False
+    source_width: int | None = None
 
 
 @dataclass(frozen=True)
@@ -613,15 +615,21 @@ def _release_matches_target_resolution_label(path: Path, target_resolution: int)
     return False
 
 
-def _meets_minimum_source_resolution(media_file: Path, source_resolution: int | None, minimum_source_resolution: int) -> bool:
-    """Accept strict min resolution, plus near-4K/labelled-4K variants for UHD libraries."""
-    if source_resolution is not None and source_resolution >= minimum_source_resolution:
+def _meets_minimum_source_resolution(
+    media_file: Path,
+    source_resolution: int | None,
+    minimum_source_resolution: int,
+    source_width: int | None = None,
+) -> bool:
+    """Whether the source is at least the library's minimum resolution.
+
+    Judged by the whole frame, so a film cropped to 3840x1600 counts as 2160p.
+    A UHD library also accepts a file whose name says it is 4K.
+    """
+    if meets_minimum_resolution(source_width, source_resolution, minimum_source_resolution):
         return True
 
     if int(minimum_source_resolution) >= 2160:
-        # Real-world UHD releases can report slightly below 2160 after crop/matte.
-        if source_resolution is not None and source_resolution >= _NEAR_4K_HEIGHT_FLOOR:
-            return True
         if _release_matches_target_resolution_label(media_file, 2160):
             return True
 
@@ -707,6 +715,8 @@ def _discovery_signature(profile: LibraryProfile) -> str:
         'minimum_source_resolution': int(getattr(profile, 'minimum_source_resolution', 2160) or 2160),
         'hdr_only': bool(getattr(profile, 'hdr_only', False)),
         'tone_map_hdr': bool(getattr(profile, 'tone_map_hdr', False)),
+        # Raise when the eligibility rules change, so every file is judged again.
+        'rules': 2,
     }
     return json.dumps(payload, sort_keys=True, separators=(',', ':'))
 
@@ -936,24 +946,34 @@ def _prepare_probe_candidate(
     return DiscoveryProbeCandidate(media_file=media_file, source_path=source_path)
 
 
+def _probe_frame(source_path: str) -> tuple[int | None, int | None]:
+    """Height and width of the source's video; the width only where a height was read."""
+    height = probe_video_height(source_path)
+    width = probe_video_width(source_path) if height is not None else None
+    return height, width
+
+
 def _probe_candidate_metadata(candidate: DiscoveryProbeCandidate, probe_plan: DiscoveryProbePlan) -> DiscoveryProbeResult:
     if probe_plan.hdr_required:
         source_is_hdr = is_hdr_video(candidate.source_path)
         if not source_is_hdr:
             return DiscoveryProbeResult(source_resolution=None, source_is_hdr=False)
 
-        source_resolution = probe_video_height(candidate.source_path)
+        source_resolution, source_width = _probe_frame(candidate.source_path)
         has_existing_target_sdr_sibling = False
-        if _meets_minimum_source_resolution(candidate.media_file, source_resolution, probe_plan.minimum_source_resolution):
+        if _meets_minimum_source_resolution(
+            candidate.media_file, source_resolution, probe_plan.minimum_source_resolution, source_width,
+        ):
             has_existing_target_sdr_sibling = _has_existing_target_sdr_sibling(candidate.media_file, probe_plan.target_resolution)
         return DiscoveryProbeResult(
             source_resolution=source_resolution,
             source_is_hdr=True,
             has_existing_target_sdr_sibling=has_existing_target_sdr_sibling,
+            source_width=source_width,
         )
 
-    source_resolution = probe_video_height(candidate.source_path)
-    return DiscoveryProbeResult(source_resolution=source_resolution, source_is_hdr=None)
+    source_resolution, source_width = _probe_frame(candidate.source_path)
+    return DiscoveryProbeResult(source_resolution=source_resolution, source_is_hdr=None, source_width=source_width)
 
 
 def _finalize_candidate_with_probe(
@@ -967,6 +987,7 @@ def _finalize_candidate_with_probe(
     download_enabled = getattr(profile, 'download_enabled', False)
     route_to_download = False
     source_resolution = probe_result.source_resolution
+    source_width = probe_result.source_width
     source_is_hdr = probe_result.source_is_hdr
     hdr_required = bool(getattr(profile, 'hdr_only', False) or getattr(profile, 'tone_map_hdr', False))
     minimum_source_resolution = int(getattr(profile, 'minimum_source_resolution', 2160) or 2160)
@@ -974,16 +995,16 @@ def _finalize_candidate_with_probe(
     if hdr_required:
         if not source_is_hdr:
             return None
-        if not _meets_minimum_source_resolution(candidate.media_file, source_resolution, minimum_source_resolution):
+        if not _meets_minimum_source_resolution(candidate.media_file, source_resolution, minimum_source_resolution, source_width):
             return None
         if probe_result.has_existing_target_sdr_sibling:
             return None
     else:
         if source_resolution is None:
             return None
-        if not _meets_minimum_source_resolution(candidate.media_file, source_resolution, minimum_source_resolution):
+        if not _meets_minimum_source_resolution(candidate.media_file, source_resolution, minimum_source_resolution, source_width):
             return None
-        if source_resolution <= profile.target_resolution:
+        if not exceeds_target_box(source_width, source_resolution, profile.target_resolution):
             return None
 
     if download_enabled:
@@ -1038,6 +1059,7 @@ def _finalize_candidate_with_probe(
         library_id=library.id,
         profile=profile,
         source_resolution=source_resolution,
+        source_width=source_width,
         source_is_hdr=source_is_hdr,
         status='paused' if not library.enabled else 'queued',
     )
@@ -1059,6 +1081,8 @@ def _finalize_candidate_with_probe(
             'fallback_reason': job.fallback_reason,
             'error_message': job.error_message,
             'source_resolution': job.source_resolution,
+            'source_width': job.source_width,
+            'source_resolution_class': resolution_class(job.source_width, job.source_resolution),
             'source_is_hdr': job.source_is_hdr,
             'library_id': job.library_id,
             'encode_duration_seconds': job.encode_duration_seconds,

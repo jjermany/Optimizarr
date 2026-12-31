@@ -13,6 +13,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
+from app.core.resolution import resolution_class
 from app.core.security import coerce_workspace_root
 from app.models.download_job import DownloadJob, DownloadJobStatus
 from app.models.job import Job
@@ -136,6 +137,8 @@ def _publish_job(job: Job, *, throttle_progress: bool = True) -> None:
             'fallback_reason': job.fallback_reason,
             'error_message': job.error_message,
             'source_resolution': job.source_resolution,
+            'source_width': job.source_width,
+            'source_resolution_class': resolution_class(job.source_width, job.source_resolution),
             'source_is_hdr': job.source_is_hdr,
             'encode_duration_seconds': job.encode_duration_seconds,
             'completed_at': job.completed_at.isoformat() if job.completed_at else None,

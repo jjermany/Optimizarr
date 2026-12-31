@@ -13,6 +13,7 @@ from threading import Event, Lock, RLock, Thread
 import time
 from typing import Any, Callable, Iterator
 
+from app.core.resolution import meets_minimum_resolution, standard_width
 from app.core.security import coerce_workspace_root
 from app.services import audio_language
 from app.services.output_naming import output_path_for_source, resolution_suffix
@@ -1143,7 +1144,7 @@ def _probe_width(input_path: str) -> int | None:
 
 def _target_max_width(target_height: int) -> int:
     # Treat named heights as a standard 16:9 bounding box: 1080p => 1920x1080.
-    return int(round((int(target_height) * 16 / 9) / 2) * 2)
+    return standard_width(target_height)
 
 
 def _should_scale_to_target_box(source_width: int | None, source_height: int | None, target_height: int) -> bool:
@@ -1173,6 +1174,11 @@ def probe_video_height(input_path: str) -> int | None:
 
 def probe_video_width(input_path: str) -> int | None:
     return _probe_width(input_path)
+
+
+def exceeds_target_box(width: int | None, height: int | None, target_height: int) -> bool:
+    """Whether a frame is larger than the target's frame in either direction."""
+    return _should_scale_to_target_box(width, height, target_height)
 
 
 def dimensions_match_target_box(
@@ -2460,11 +2466,14 @@ def _run_optimization(
 
     minimum_source_resolution = int(profile.get('minimum_source_resolution') or 0)
     target_resolution = int(profile.get('target_resolution') or 1080)
-    if minimum_source_resolution and height < minimum_source_resolution:
+    # Judged by the whole frame: a 3840x1600 film is 2160p, and a 2560x1066 one
+    # is larger than a 1080p target although it is not as tall.
+    width = _probe_width(input_path)
+    if minimum_source_resolution and not meets_minimum_resolution(width, height, minimum_source_resolution):
         metrics.status = 'skipped'
         metrics.skipped_reason = 'source_height_below_threshold'
         return metrics
-    if not (tone_map_hdr and source_is_hdr) and height <= target_resolution:
+    if not (tone_map_hdr and source_is_hdr) and not _should_scale_to_target_box(width, height, target_resolution):
         metrics.status = 'skipped'
         metrics.skipped_reason = 'source_height_below_target'
         return metrics

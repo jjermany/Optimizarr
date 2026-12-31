@@ -4,7 +4,7 @@ import {
   extractTitleYear,
   formatHdrIndicator,
   formatHistoryCompletedAt,
-  formatResolution,
+  sourceResolution,
 } from '../../lib/appUtils';
 import { Btn } from '../ui';
 import { fileLifecycle } from './lifecycle';
@@ -124,8 +124,9 @@ function FileRow({ row, libraryName, downloadEnabled, waitText = null, waitTone 
     wait: waitText ? { text: waitText, tone: waitTone } : null,
     nowMs,
   });
+  const resolution = sourceResolution(job);
   const source = [
-    job?.source_resolution != null && formatResolution(job.source_resolution),
+    resolution?.label,
     job?.source_is_hdr != null && formatHdrIndicator(job.source_is_hdr),
   ].filter(Boolean).join(' ');
   const ids = [
@@ -143,7 +144,7 @@ function FileRow({ row, libraryName, downloadEnabled, waitText = null, waitTone 
         </h3>
         <p className="mt-0.5 flex flex-wrap gap-x-2 text-meta text-fg-muted">
           <span>{libraryName}</span>
-          {source && <span>{source}</span>}
+          {source && <span title={resolution?.detail ?? undefined}>{source}</span>}
           <span>{ids}</span>
         </p>
       </div>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { appLogText, filterAppLog, findInvalidNumberField, parseNumberInput, resolutionSuffix } from './appUtils';
+import { appLogText, filterAppLog, findInvalidNumberField, parseNumberInput, resolutionSuffix, sourceResolution } from './appUtils';
 
 describe('numeric input helpers', () => {
   it('parses empty and invalid input to an empty string', () => {
@@ -67,5 +67,27 @@ describe('application log helpers', () => {
     expect(appLogText(entries.slice(0, 1))).toBe(
       '2026-12-30 21:00:36 INFO [app.services.download_monitor_service] Download job 673 match',
     );
+  });
+});
+
+describe('sourceResolution', () => {
+  it('names a cropped film by its class and adds its real size', () => {
+    expect(sourceResolution({ source_resolution: 1600, source_width: 3840, source_resolution_class: 2160 }))
+      .toEqual({ label: '2160p (3840\u00d71600)', detail: '3840\u00d71600' });
+  });
+
+  it('leaves a full-height frame as its plain name', () => {
+    expect(sourceResolution({ source_resolution: 2160, source_width: 3840, source_resolution_class: 2160 }).label)
+      .toBe('2160p');
+  });
+
+  it('shows only the height for a job recorded without a width', () => {
+    expect(sourceResolution({ source_resolution: 1600, source_width: null, source_resolution_class: 1440 }))
+      .toEqual({ label: '1600p', detail: null });
+  });
+
+  it('has nothing to show when the source was never measured', () => {
+    expect(sourceResolution({ source_resolution: null })).toBeNull();
+    expect(sourceResolution(undefined)).toBeNull();
   });
 });

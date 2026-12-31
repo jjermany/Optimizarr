@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal, get_db
+from app.core.resolution import resolution_class
 from app.core.security import (
     BOOTSTRAP_TOKEN_HEADER_NAME,
     get_bootstrap_token,
@@ -673,6 +674,8 @@ class JobResponse(BaseModel):
     fallback_reason: str | None = None
     error_message: str | None = None
     source_resolution: int | None = None
+    source_width: int | None = None
+    source_resolution_class: int | None = None
     source_is_hdr: bool | None = None
     library_id: int | None = None
     encode_duration_seconds: int | None = None
@@ -697,6 +700,8 @@ class JobResponse(BaseModel):
             fallback_reason=job.fallback_reason,
             error_message=job.error_message,
             source_resolution=job.source_resolution,
+            source_width=job.source_width,
+            source_resolution_class=resolution_class(job.source_width, job.source_resolution),
             source_is_hdr=job.source_is_hdr,
             library_id=job.library_id,
             encode_duration_seconds=job.encode_duration_seconds,

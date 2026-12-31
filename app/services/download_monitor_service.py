@@ -6522,6 +6522,7 @@ def _import_file(
                 library_id=library.id,
                 profile=profile,
                 source_resolution=height,
+                source_width=probe_video_width(str(dest)),
                 source_is_hdr=True,
             )
             dj.encode_job_id = encode_job.id
@@ -7265,6 +7266,7 @@ def _fallback_to_encode_inner(db: Session, dj: DownloadJob, library: Library, pr
             library_id=library.id,
             profile=profile,
             source_resolution=height,
+            source_width=probe_video_width(dj.source_file_path),
             source_is_hdr=hdr,
         )
         if dj.encode_job_id is None:

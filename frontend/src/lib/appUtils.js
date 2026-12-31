@@ -519,6 +519,21 @@ export function formatResolution(height) {
   return Number.isInteger(height) ? `${height}p` : 'Unknown';
 }
 
+/**
+ * How a job's source is named and measured: a film cropped to 3840x1600 is
+ * "2160p (3840\u00d71600)"; the size is added only where the name alone would
+ * hide it. Jobs recorded before the width was measured have only a height,
+ * which is all that can be shown.
+ */
+export function sourceResolution(job) {
+  const height = job?.source_resolution;
+  if (!Number.isInteger(height)) return null;
+  const width = Number.isInteger(job.source_width) ? job.source_width : null;
+  const named = width && Number.isInteger(job.source_resolution_class) ? job.source_resolution_class : height;
+  const detail = width ? `${width}\u00d7${height}` : null;
+  return { label: named === height || !detail ? `${named}p` : `${named}p (${detail})`, detail };
+}
+
 export function formatHdrIndicator(sourceIsHdr) {
   if (sourceIsHdr === true) return 'HDR';
   if (sourceIsHdr === false) return 'SDR';

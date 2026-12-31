@@ -60,6 +60,7 @@ def create_job(
     source_resolution: int | None = None,
     source_is_hdr: bool | None = None,
     status: str = 'queued',
+    source_width: int | None = None,
 ) -> Job:
     existing = get_existing_job_for_source(
         db, source_path, library_id=library_id)
@@ -73,6 +74,9 @@ def create_job(
             changed = True
         if existing.source_resolution is None and source_resolution is not None:
             existing.source_resolution = source_resolution
+            changed = True
+        if existing.source_width is None and source_width is not None:
+            existing.source_width = source_width
             changed = True
         if existing.source_is_hdr is None and source_is_hdr is not None:
             existing.source_is_hdr = source_is_hdr
@@ -88,6 +92,7 @@ def create_job(
         library_id=library_id,
         profile_snapshot_json=_profile_snapshot(profile),
         source_resolution=source_resolution,
+        source_width=source_width,
         source_is_hdr=source_is_hdr,
     )
     db.add(job)
