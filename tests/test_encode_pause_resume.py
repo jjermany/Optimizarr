@@ -4,6 +4,7 @@ The fakes work at the process level. Each "media file" is a small JSON document
 listing which source seconds it holds, so a test can state exactly which parts
 of the film ended up in the committed output.
 """
+from datetime import datetime
 import json
 from pathlib import Path
 import subprocess
@@ -15,16 +16,17 @@ import pytest
 
 from app.core.database import SessionLocal
 from app.models.job import Job
+from app.models.library import Library, LibraryProfile, SchedulePolicyEnum
 from app.models.settings import Settings
-from app.services import job_service, optimization_service as svc
+from app.services import job_service, optimization_service as svc, recovery_service
 from app.services.optimization_service import OptimizationMetrics
 from app.workers import queue
 
 SOURCE_SECONDS = 100.0
 
 
-def _write_media(path, spans, finalised=True):
-    Path(path).write_text(json.dumps({'spans': spans, 'finalised': finalised}))
+def _write_media(path, spans, finalised=True, layout=None):
+    Path(path).write_text(json.dumps({'spans': spans, 'finalised': finalised, 'layout': layout}))
 
 
 def _spans(path):
@@ -46,13 +48,19 @@ class FakeFfmpeg:
         self.stop_at = []  # source second each successive encode is stopped at
         self.finalised = True  # False: ffmpeg was SIGKILLed before the trailer
         self.on_encode = None
+        self.broken_encoders = set()  # these stop halfway with an error
+        self.probe_fails = False  # ffprobe times out on every saved encode
+        self.on_concat = None
 
     def popen(self, command, **_kwargs):
         self.encodes.append(command)
         start = float(command[command.index('-ss') + 1]) if '-ss' in command else 0.0
         stop_at = self.stop_at.pop(0) if self.stop_at else None
+        encoder = command[command.index('-c:v') + 1]
+        broken = encoder in self.broken_encoders
         end = SOURCE_SECONDS if stop_at is None else stop_at
-        _write_media(command[-1], [[start, end]], finalised=stop_at is None or self.finalised)
+        layout = [encoder, *(command[command.index('-vf') + 1:command.index('-vf') + 2] if '-vf' in command else [])]
+        _write_media(command[-1], [[start, end]], stop_at is None or self.finalised, layout)
         fake = self
 
         class Process:
@@ -65,7 +73,7 @@ class FakeFfmpeg:
                 yield f'out_time_ms={int((end - start) * 1_000_000)}\n'
                 if fake.on_encode:
                     fake.on_encode()
-                self.returncode = 0 if stop_at is None else 255
+                self.returncode = 1 if broken else 0 if stop_at is None else 255
 
             def poll(self):
                 return self.returncode
@@ -82,22 +90,39 @@ class FakeFfmpeg:
 
     def run(self, command, **_kwargs):
         if command[0] == 'ffmpeg':
-            return self._concat(command)
-        document = json.loads(Path(command[-1]).read_text())
+            return self._close(command) if '-bsf:v' in command else self._concat(command)
+        if self.probe_fails:
+            raise subprocess.TimeoutExpired(cmd='ffprobe', timeout=60)
+        try:
+            document = json.loads(Path(command[-1]).read_text())
+        except ValueError:
+            return SimpleNamespace(returncode=1, stdout='', stderr='Invalid data found when processing input')
         real_length = _length(document['spans'])
         entries = command[command.index('-show_entries') + 1]
         if 'packet=' in entries:
-            out = f'{real_length - 1},1.0\n'
+            seconds = [float(second) for second in range(int(real_length))]
+            rows = [f'{second},{min(1.0, real_length - second)}' for second in seconds]
+            if not document['finalised']:
+                # The frame after two that were reordered behind it and never written.
+                rows.append(f'{real_length + 2},1.0')
+            out = '\n'.join(rows)
         elif 'format=' in entries:
             # The Matroska header of a killed encode still announces the full
             # length of the source.
             out = f"{real_length if document['finalised'] else SOURCE_SECONDS}\n"
+        elif 'codec_name' in entries:
+            out = json.dumps({'streams': [{'codec_type': 'video', 'codec_name': str(document['layout'])}]})
         else:
-            tags = {'DURATION': f'00:00:{real_length:012.9f}'} if real_length < 60 else {
-                'DURATION': f'00:01:{real_length - 60:012.9f}'}
-            stream = {'tags': tags} if document['finalised'] else {}
-            out = json.dumps({'streams': [stream]})
+            minutes, seconds = divmod(real_length, 60)
+            tags = {'DURATION': f'00:{int(minutes):02d}:{seconds:012.9f}'}
+            out = json.dumps({'streams': [{'tags': tags} if document['finalised'] else {}]})
         return SimpleNamespace(returncode=0, stdout=out, stderr='')
+
+    def _close(self, command):
+        document = json.loads(Path(command[command.index('-i') + 1]).read_text())
+        assert command[command.index('-bsf:v') + 1] == f"noise=drop=gte(n\\,{int(_length(document['spans']))})"
+        _write_media(command[-1], document['spans'], True, document['layout'])
+        return SimpleNamespace(returncode=0, stdout='', stderr='')
 
     def _concat(self, command):
         self.concats.append(command)
@@ -106,11 +131,23 @@ class FakeFfmpeg:
         if not self.concat_ok:
             Path(command[-1]).write_text('half-written')
             return SimpleNamespace(returncode=1, stdout='', stderr='boom')
-        spans = []
+        spans, layout, files = [], None, []
         for line in listing.splitlines():
             if line.startswith('file '):
-                spans += _spans(line[len("file '"):-1])
-        _write_media(command[-1], spans)
+                files.append([line[len("file '"):-1], None])
+            elif line.startswith('outpoint '):
+                files[-1][1] = float(line.split()[1])
+        for name, outpoint in files:
+            document = json.loads(Path(name).read_text())
+            layout = layout or document['layout']
+            left = float('inf') if outpoint is None else outpoint
+            for start, end in document['spans']:
+                if left > 0:
+                    spans.append([start, min(end, start + left)])
+                    left -= end - start
+        _write_media(command[-1], spans, True, layout)
+        if self.on_concat:
+            self.on_concat()
         return SimpleNamespace(returncode=0, stdout='', stderr='')
 
 
@@ -127,6 +164,7 @@ def ffmpeg(monkeypatch):
     monkeypatch.setattr(svc, '_probe_audio_streams', lambda _: [])
     monkeypatch.setattr(svc, '_probe_subtitle_codecs', lambda _: [])
     monkeypatch.setattr(svc, '_encoded_output_passes_size_floor', lambda *_a: (True, None))
+    monkeypatch.setattr(svc, '_PROBE_RETRY_WAIT_SECS', 0)
     return fake
 
 
@@ -144,6 +182,8 @@ def encode(tmp_path):
         return svc.optimize_video(str(source), settings, job_id=job_id, **kwargs)
 
     run.workspace = tmp_path / 'ws' / '1'
+    run.settings = settings
+    run.source = source
     return run
 
 
@@ -184,8 +224,8 @@ def test_resume_uses_the_real_length_of_an_encode_that_was_killed(ffmpeg, encode
     assert metrics.status == 'complete'
     assert _seek(ffmpeg.encodes[1]) == 40.0
     assert _spans(metrics.output_path) == [[0.0, 40.0], [40.0, 100.0]]
-    # Without this the second segment is placed after the length in the header.
-    assert 'outpoint 40.0' in ffmpeg.concat_lists[-1]
+    # Without this a subtitle that outlasts the video would push the second segment back.
+    assert ffmpeg.concat_lists[-1].splitlines()[1] == 'outpoint 40.0'
 
 
 def test_failed_merge_goes_back_to_what_the_first_segment_holds(ffmpeg, encode):
@@ -193,16 +233,182 @@ def test_failed_merge_goes_back_to_what_the_first_segment_holds(ffmpeg, encode):
     _pause_at(ffmpeg, encode, 70.0, resume_position_seconds=40.0)
     ffmpeg.concat_ok = False
     assert svc.recover_resume_position(encode.workspace, 1) == 40.0
-    assert sorted(p.name for p in encode.workspace.iterdir()) == ['output.partial.mkv', 'output.resume.mkv']
+    assert sorted(p.name for p in encode.workspace.iterdir()) == [
+        'encode_state.json', 'output.partial.mkv', 'output.resume.mkv']
 
 
-def test_unreadable_partial_restarts_from_the_beginning(ffmpeg, encode, monkeypatch):
+def test_unreadable_partial_restarts_from_the_beginning(ffmpeg, encode):
     _pause_at(ffmpeg, encode, 40.0)
-    monkeypatch.setattr(svc, '_probe_encoded_end', lambda _path: None)
+    (encode.workspace / 'output.partial.mkv').write_text('garbage')
     metrics = encode(resume_position_seconds=40.0)
 
     assert '-ss' not in ffmpeg.encodes[1]
     assert _spans(metrics.output_path) == [[0.0, 100.0]]
+
+
+def test_failing_ffprobe_does_not_cost_the_saved_progress(ffmpeg, encode):
+    _pause_at(ffmpeg, encode, 40.0)
+    ffmpeg.probe_fails = True
+    metrics = encode(resume_position_seconds=40.0)
+
+    assert (metrics.status, metrics.skipped_reason) == ('failed', 'progress_probe_failed')
+    assert len(ffmpeg.encodes) == 1
+    position = svc.saved_resume_position(encode.workspace)
+    assert position == svc.UNMEASURED_RESUME_POSITION
+
+    ffmpeg.probe_fails = False
+    metrics = encode(resume_position_seconds=position)
+    assert _spans(metrics.output_path) == [[0.0, 40.0], [40.0, 100.0]]
+
+
+# --- segments that do not belong together ----------------------------------
+
+
+@pytest.mark.parametrize('change', [
+    {'target_resolution': 720}, {'codec': 'hevc'}, {'speed_preset': 'slow'}, {'crf': 30, 'bitrate_mode': 'crf'},
+    {'audio_mode': 'aac'},
+])
+def test_changed_settings_start_over_instead_of_mixing(ffmpeg, encode, change):
+    _pause_at(ffmpeg, encode, 40.0)
+    encode.settings.profile_snapshot_json = json.dumps(
+        {**json.loads(encode.settings.profile_snapshot_json), **change})
+    metrics = encode(resume_position_seconds=40.0)
+
+    assert metrics.status == 'complete'
+    assert ffmpeg.concats == []
+    assert _spans(metrics.output_path) == [[0.0, 100.0]]
+
+
+def test_settings_that_do_not_touch_the_output_keep_the_progress(ffmpeg, encode):
+    _pause_at(ffmpeg, encode, 40.0)
+    encode.settings.profile_snapshot_json = json.dumps(
+        {**json.loads(encode.settings.profile_snapshot_json), 'schedule_enabled': True})
+    assert _spans(encode(resume_position_seconds=40.0).output_path) == [[0.0, 40.0], [40.0, 100.0]]
+
+
+def test_replaced_source_file_starts_over(ffmpeg, encode):
+    _pause_at(ffmpeg, encode, 40.0)
+    encode.source.write_text('a different release')
+    assert _spans(encode(resume_position_seconds=40.0).output_path) == [[0.0, 100.0]]
+
+
+def test_partial_without_a_record_starts_over(ffmpeg, encode):
+    _pause_at(ffmpeg, encode, 40.0)
+    (encode.workspace / 'encode_state.json').unlink()
+    assert _spans(encode(resume_position_seconds=40.0).output_path) == [[0.0, 100.0]]
+
+
+def test_fallback_during_a_resume_starts_over(ffmpeg, encode, qsv):
+    _pause_at(ffmpeg, encode, 40.0)
+    ffmpeg.broken_encoders = {'h264_qsv'}
+    metrics = encode(resume_position_seconds=40.0)
+
+    assert metrics.status == 'complete'
+    assert metrics.encoder_used == 'h264_vaapi'
+    assert '-ss' not in ffmpeg.encodes[-1]
+    assert _spans(metrics.output_path) == [[0.0, 100.0]]
+
+
+def test_resume_stays_with_the_fallback_that_wrote_the_partial(ffmpeg, encode, qsv):
+    ffmpeg.broken_encoders = {'h264_qsv'}
+    ffmpeg.stop_at = [5.0, 40.0]
+    ffmpeg.on_encode = lambda: len(ffmpeg.encodes) == 2 and svc.stop_active_ffmpeg(1)
+    assert encode().status == 'cancelled'
+    ffmpeg.on_encode = None
+
+    metrics = encode(resume_position_seconds=40.0)
+    assert metrics.encoder_used == 'h264_vaapi'
+    assert _spans(metrics.output_path) == [[0.0, 40.0], [40.0, 100.0]]
+
+
+def test_segments_with_different_streams_are_never_joined(ffmpeg, tmp_path):
+    partial, resume = tmp_path / 'output.partial.mkv', tmp_path / 'output.resume.mkv'
+    _write_media(partial, [[0.0, 40.0]], layout=['a'])
+    _write_media(resume, [[40.0, 100.0]], layout=['b'])
+    assert not svc._concat_partial_and_resume(tmp_path, partial, resume, tmp_path / 'out.mkv', 1)
+    assert ffmpeg.concats == []
+
+
+# --- crashes around a merge ------------------------------------------------
+
+
+def test_crash_after_the_merge_does_not_merge_the_segment_again(ffmpeg, encode):
+    _pause_at(ffmpeg, encode, 40.0)
+    _pause_at(ffmpeg, encode, 70.0, resume_position_seconds=40.0)
+    leftover = (encode.workspace / 'output.resume.mkv').read_text()
+    assert svc.recover_resume_position(encode.workspace, 1) == 70.0
+    (encode.workspace / 'output.resume.mkv').write_text(leftover)  # died before deleting it
+
+    metrics = encode(resume_position_seconds=70.0)
+    assert _spans(metrics.output_path) == [[0.0, 40.0], [40.0, 70.0], [70.0, 100.0]]
+
+
+def test_resume_segment_without_its_partial_is_not_used(ffmpeg, encode):
+    _pause_at(ffmpeg, encode, 40.0)
+    _pause_at(ffmpeg, encode, 70.0, resume_position_seconds=40.0)
+    (encode.workspace / 'output.partial.mkv').unlink()
+
+    assert svc.recover_resume_position(encode.workspace, 1) is None
+    assert _spans(encode(resume_position_seconds=70.0).output_path) == [[0.0, 100.0]]
+
+
+def test_half_finished_merge_is_not_taken_for_the_partial(tmp_path):
+    (tmp_path / 'output.partial.recovered.mkv').write_text('')
+    assert svc._find_partial(tmp_path) is None
+    (tmp_path / 'output.partial.mkv').write_text('')
+    assert svc._find_partial(tmp_path) == tmp_path / 'output.partial.mkv'
+
+
+def test_join_that_lost_the_second_segment_is_refused(ffmpeg, tmp_path):
+    partial, resume, joined = (tmp_path / name for name in ('output.partial.mkv', 'output.resume.mkv', 'out.mkv'))
+    _write_media(partial, [[0.0, 40.0]])
+    _write_media(resume, [[40.0, 100.0]])
+    ffmpeg.on_concat = lambda: _write_media(joined, [[0.0, 40.0]])
+    assert not svc._concat_partial_and_resume(tmp_path, partial, resume, joined, 1)
+    assert '-xerror' in ffmpeg.concats[0]
+
+
+# --- nothing left to encode ------------------------------------------------
+
+
+@pytest.mark.parametrize('end', [100.0, 99.7])
+def test_finished_encode_is_committed_without_encoding_again(ffmpeg, encode, end):
+    _pause_at(ffmpeg, encode, end)
+    metrics = encode(resume_position_seconds=end)
+
+    assert metrics.status == 'complete'
+    assert len(ffmpeg.encodes) == 1
+    assert _spans(metrics.output_path) == [[0.0, end]]
+    assert not encode.workspace.exists()
+
+
+def test_restart_during_the_final_join_finishes_the_job(ffmpeg, encode):
+    _pause_at(ffmpeg, encode, 40.0)
+    ffmpeg.on_concat = lambda: svc.stop_active_ffmpeg(1)
+    metrics = encode(resume_position_seconds=40.0)
+    assert metrics.status == 'cancelled'
+    assert not Path(metrics.output_path).exists()
+
+    ffmpeg.on_concat = None
+    metrics = encode(resume_position_seconds=40.0)
+    assert metrics.status == 'complete'
+    assert len(ffmpeg.encodes) == 2
+    assert _spans(metrics.output_path) == [[0.0, 40.0], [40.0, 100.0]]
+
+
+def test_finished_encode_that_is_rejected_is_not_offered_again(ffmpeg, encode, monkeypatch):
+    _pause_at(ffmpeg, encode, 100.0)
+    monkeypatch.setattr(svc, '_encoded_output_passes_size_floor', lambda *_a: (False, 'too small'))
+    assert encode(resume_position_seconds=100.0).status == 'failed'
+    assert svc.saved_resume_position(encode.workspace) is None
+
+
+def test_stop_while_copying_to_the_library_leaves_no_output(tmp_path, monkeypatch):
+    partial, final = tmp_path / 'partial.mkv', tmp_path / 'library' / 'film.mkv'
+    partial.write_text('film')
+    monkeypatch.setattr(svc, '_is_same_filesystem', lambda *_a: False)
+    assert svc._commit_output_file(partial, final, 1, lambda: True) is False
+    assert partial.exists() and list(final.parent.iterdir()) == []
 
 
 def test_pause_before_a_resumed_encode_reports_progress_keeps_the_position(ffmpeg, encode, monkeypatch):
@@ -401,11 +607,190 @@ def test_status_is_committed_before_ffmpeg_is_stopped(monkeypatch, tmp_path, act
     job_id = _running_job(tmp_path, status='running')
     seen = []
 
-    def stop(_job_id):
+    def stop(_job_id, **_kwargs):
         with SessionLocal() as other:
             seen.append(other.get(Job, job_id).status)
 
     monkeypatch.setattr(svc, 'stop_active_ffmpeg', stop)
+    monkeypatch.setattr(svc, 'get_active_run', lambda _id: svc.ActiveRun())
     with SessionLocal() as db:
         action(db, job_id)
     assert seen == [expected]
+
+
+def _add_library_job(status, **fields):
+    with SessionLocal() as db:
+        for model in (Job, LibraryProfile, Library, Settings):
+            db.query(model).delete()
+        db.add(Settings(max_workers=1, **fields))
+        library = Library(name='Movies', path='/media/movies', enabled=True)
+        db.add(library)
+        db.commit()
+        db.add(LibraryProfile(
+            library_id=library.id, schedule_enabled=True, schedule_start_hour=1, schedule_end_hour=2,
+            schedule_policy=SchedulePolicyEnum.pause_current,
+        ))
+        db.add(Job(input_path='/media/movies/a.mkv', status=status, library_id=library.id))
+        db.commit()
+        return db.query(Job).one().id
+
+
+def test_schedule_pause_is_committed_before_ffmpeg_is_stopped(monkeypatch):
+    job_id = _add_library_job('running')
+    seen = []
+
+    def stop(_job_id):
+        with SessionLocal() as other:
+            seen.append(other.get(Job, job_id).status)
+
+    monkeypatch.setattr(queue, 'stop_active_ffmpeg', stop)
+    with SessionLocal() as db:
+        queue._enforce_library_schedule_policies(db, db.query(Settings).one(), datetime(2024, 1, 1, 12))
+    assert seen == ['paused_schedule']
+
+
+def test_schedule_resume_finds_saved_progress_that_was_never_reported(monkeypatch, tmp_path):
+    job_id = _add_library_job('paused_schedule', workspace_root=str(tmp_path))
+    monkeypatch.setattr(svc, 'recover_resume_position', lambda workspace: 33.0 if workspace.name == str(job_id) else None)
+    with SessionLocal() as db:
+        queue._enforce_library_schedule_policies(db, db.query(Settings).one(), datetime(2024, 1, 1, 1))
+    with SessionLocal() as db:
+        job = db.get(Job, job_id)
+        assert (job.status, job.resume_position_seconds) == ('queued', 33.0)
+
+
+def test_manual_start_commits_the_pause_before_ffmpeg_is_stopped(monkeypatch, tmp_path):
+    running_id = _running_job(tmp_path, status='running')
+    with SessionLocal() as db:
+        db.query(Settings).one().max_workers = 1
+        db.add(Job(input_path='/media/b.mkv', status='queued'))
+        db.commit()
+        queued_id = db.query(Job).filter(Job.status == 'queued').one().id
+    seen = []
+
+    def stop(_job_id):
+        with SessionLocal() as other:
+            seen.append(other.get(Job, running_id).status)
+
+    monkeypatch.setattr(queue, 'stop_active_ffmpeg', stop)
+    monkeypatch.setattr(queue, 'Thread', lambda **_k: SimpleNamespace(start=lambda: None))
+    queue._active_workers[running_id] = object()
+    try:
+        assert queue.start_queued_job(queued_id, manual=True) == (True, None)
+    finally:
+        queue._active_workers.clear()
+    assert seen == ['paused']
+
+
+def test_abort_all_leaves_a_run_that_started_meanwhile_alone(monkeypatch, tmp_path):
+    job_id = _running_job(tmp_path, status='running')
+    old_run, new_run = svc.ActiveRun(), svc.ActiveRun()
+    monkeypatch.setitem(svc._ACTIVE_RUNS, job_id, old_run)
+    (tmp_path / 'ws' / str(job_id)).mkdir(parents=True)
+    real_stop = svc.stop_active_ffmpeg
+
+    def retried_first(stopped_id, **kwargs):
+        svc._ACTIVE_RUNS[job_id] = new_run
+        with SessionLocal() as other:
+            other.get(Job, job_id).status = 'running'
+            other.commit()
+        return real_stop(stopped_id, **kwargs)
+
+    monkeypatch.setattr(svc, 'stop_active_ffmpeg', retried_first)
+    with SessionLocal() as db:
+        job_service.abort_all_jobs(db)
+    assert not new_run.stop_requested.is_set()
+    assert (tmp_path / 'ws' / str(job_id)).exists()
+
+
+@pytest.mark.parametrize('status', ['paused', 'aborting'])
+def test_stop_after_the_commit_records_the_job_as_complete(worker, monkeypatch, tmp_path, status):
+    job_id = _running_job(tmp_path)
+    output = tmp_path / 'film-out.mkv'
+
+    def committed_then_stopped(*_a, **_k):
+        output.write_text('film')
+        with SessionLocal() as db:
+            db.get(Job, job_id).status = status
+            db.commit()
+        return OptimizationMetrics(input_path='', output_path=str(output), status='complete', stop_requested=True)
+
+    monkeypatch.setattr(queue, 'optimize_video', committed_then_stopped)
+    monkeypatch.setattr(queue, 'trigger_scan_after_job', lambda *_a: None)
+    queue._process_job(job_id)
+    with SessionLocal() as db:
+        assert db.get(Job, job_id).status == 'complete'
+    assert worker == ['complete']
+
+
+# --- workspace cleanup -----------------------------------------------------
+
+
+def _workspace_with_segments(tmp_path, job_id, position):
+    with SessionLocal() as db:
+        db.get(Job, job_id).resume_position_seconds = position
+        db.commit()
+    workspace = tmp_path / 'ws' / str(job_id)
+    workspace.mkdir(parents=True)
+    (workspace / 'output.resume.mkv').write_text('live')
+    return workspace
+
+
+@pytest.mark.parametrize('position', [40.0, None])
+def test_cleanup_leaves_a_workspace_in_use_alone(monkeypatch, tmp_path, position):
+    job_id = _running_job(tmp_path)
+    workspace = _workspace_with_segments(tmp_path, job_id, position)
+    monkeypatch.setattr(recovery_service, '_probe_partial_duration', lambda *_a: pytest.fail('must not touch it'))
+    held, done = threading.Event(), threading.Event()
+
+    def run_encode():
+        with svc.workspace_lock(workspace):
+            held.set()
+            done.wait(10)
+
+    encode_thread = threading.Thread(target=run_encode)
+    encode_thread.start()
+    held.wait(10)
+    try:
+        with SessionLocal() as db:
+            recovery_service.run_workspace_cleanup(db)
+    finally:
+        done.set()
+        encode_thread.join()
+    assert (workspace / 'output.resume.mkv').exists()
+
+
+def test_cleanup_checks_the_status_again_before_touching_a_job(monkeypatch, tmp_path):
+    job_id = _running_job(tmp_path)
+    workspace = _workspace_with_segments(tmp_path, job_id, 40.0)
+    real_lock = svc.workspace_lock
+
+    def started_just_before(path, timeout=None):
+        with SessionLocal() as other:
+            other.get(Job, job_id).status = 'starting'
+            other.commit()
+        return real_lock(path, timeout)
+
+    monkeypatch.setattr(svc, 'workspace_lock', started_just_before)
+    monkeypatch.setattr(recovery_service, '_probe_partial_duration', lambda *_a: pytest.fail('must not touch it'))
+    with SessionLocal() as db:
+        recovery_service.run_workspace_cleanup(db)
+    assert (workspace / 'output.resume.mkv').exists()
+
+
+def test_encode_holds_its_workspace(ffmpeg, encode):
+    free = []
+
+    def try_to_take():
+        with svc.workspace_lock(encode.workspace, 0) as acquired:
+            free.append(acquired)
+
+    def from_another_thread():
+        thread = threading.Thread(target=try_to_take)
+        thread.start()
+        thread.join()
+
+    ffmpeg.on_encode = from_another_thread
+    encode()
+    from_another_thread()
+    assert free == [False, True]

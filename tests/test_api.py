@@ -1976,7 +1976,7 @@ def test_discard_progress_reuses_terminal_download_job_for_search_instead(monkey
         assert updated_download.encode_job_id == encode_job_id
 
 
-def test_recovery_endpoint_marks_interrupted_requeues_and_cleans_workspace(tmp_path):
+def test_recovery_endpoint_marks_interrupted_requeues_and_cleans_workspace(tmp_path, monkeypatch):
     from app.core.database import SessionLocal
     from app.models.job import Job
 
@@ -2008,6 +2008,8 @@ def test_recovery_endpoint_marks_interrupted_requeues_and_cleans_workspace(tmp_p
         workspace = workspace_root / str(job_id)
         workspace.mkdir(parents=True, exist_ok=True)
         (workspace / 'output.partial.mkv').write_text('partial')
+        # ffprobe ran and found no media in the file.
+        monkeypatch.setattr('app.services.optimization_service._run_probe', lambda *_a: '')
 
         recovery_response = client.post('/recovery/run')
         assert recovery_response.status_code == 200

@@ -20,6 +20,7 @@ STALE_WORKSPACE_ARTIFACT_PATTERNS = (
     'output.resume.*',
     'output.combined.*',
     'output.partial.recovered*',
+    'output.closing.*',
     'concat_list.txt',
 )
 
@@ -83,7 +84,7 @@ def _workspace_path(settings: Settings, job_id: int) -> Path:
 
 
 def _probe_partial_duration(workspace: Path) -> float | None:
-    return optimization_service.recover_resume_position(workspace)
+    return optimization_service.saved_resume_position(workspace)
 
 
 def _cleanup_stale_workspace_artifacts(workspace: Path) -> int:
@@ -267,22 +268,34 @@ def run_workspace_cleanup(db: Session) -> dict[str, int | list[int]]:
         )
         .all()
     )
-    for job in resumable_queued_jobs:
-        workspace = _workspace_path(settings, job.id)
-        partial_duration = _probe_partial_duration(workspace) if workspace.exists() else None
-        if partial_duration and partial_duration > 0:
-            job.resume_position_seconds = partial_duration
-            resumable_queued_ids.add(job.id)
-            cleaned_workspace_artifacts += _cleanup_stale_workspace_artifacts(workspace)
-            continue
-
-        job.resume_position_seconds = None
-        job.progress_percent = 0
-        changed_resume_state = True
-        if workspace.exists():
-            shutil.rmtree(workspace, ignore_errors=True)
-            cleaned_workspaces += 1
-            cleaned_workspace_job_ids.append(job.id)
+    for job_id in [job.id for job in resumable_queued_jobs]:
+        workspace = _workspace_path(settings, job_id)
+        # A worker can start any of these jobs while this loop runs. It holds the
+        # workspace for the whole encode, so a free one stays untouched until the
+        # block ends.
+        with optimization_service.workspace_lock(workspace, 0) as free:
+            job = db.query(Job).populate_existing().filter(Job.id == job_id).first()
+            if job is None:
+                continue
+            if not free or job.status != 'queued' or not job.resume_position_seconds:
+                resumable_queued_ids.add(job_id)
+                continue
+            partial_duration = _probe_partial_duration(workspace) if workspace.exists() else None
+            if partial_duration and partial_duration > 0:
+                resumable_queued_ids.add(job_id)
+                if partial_duration == optimization_service.UNMEASURED_RESUME_POSITION:
+                    continue
+                job.resume_position_seconds = partial_duration
+                cleaned_workspace_artifacts += _cleanup_stale_workspace_artifacts(workspace)
+            else:
+                job.resume_position_seconds = None
+                job.progress_percent = 0
+                changed_resume_state = True
+                if workspace.exists():
+                    shutil.rmtree(workspace, ignore_errors=True)
+                    cleaned_workspaces += 1
+                    cleaned_workspace_job_ids.append(job_id)
+            db.commit()
 
     protected_job_ids = active_job_ids | resumable_queued_ids
 
@@ -296,9 +309,13 @@ def run_workspace_cleanup(db: Session) -> dict[str, int | list[int]]:
         if job_id in protected_job_ids:
             continue
 
-        shutil.rmtree(workspace, ignore_errors=True)
-        cleaned_workspaces += 1
-        cleaned_workspace_job_ids.append(job_id)
+        with optimization_service.workspace_lock(workspace, 0) as free:
+            status = db.query(Job.status).filter(Job.id == job_id).scalar()
+            if not free or status in ACTIVE_WORKSPACE_STATUSES:
+                continue
+            shutil.rmtree(workspace, ignore_errors=True)
+            cleaned_workspaces += 1
+            cleaned_workspace_job_ids.append(job_id)
 
     if cleaned_workspaces or cleaned_workspace_artifacts or changed_resume_state:
         db.commit()

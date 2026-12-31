@@ -439,7 +439,10 @@ def _process_job(job_id: int) -> None:
         if job is None:
             logger.info('Encode worker for deleted job %s stopped without restoring the queue row', job_id)
             return
-        if job.status in {'paused', 'paused_schedule'}:
+        # A stop that arrives once the output is in the library is too late: the
+        # job is done, and resuming it would find its own output in the way.
+        finished = metrics.status == 'complete' and bool(metrics.output_path) and Path(metrics.output_path).exists()
+        if job.status in {'paused', 'paused_schedule'} and not finished:
             db.commit()
             _publish_job(job, throttle_progress=False)
             return
@@ -454,8 +457,9 @@ def _process_job(job_id: int) -> None:
             _publish_job(job, throttle_progress=False)
             return
         # If an abort/cancel request landed while optimize_video was running,
-        # never allow final metrics to overwrite it as complete.
-        if job.cancel_requested or job.status in {'aborting', 'cancelled'}:
+        # never allow final metrics to overwrite it as complete, unless the output
+        # was already committed.
+        if (job.cancel_requested or job.status in {'aborting', 'cancelled'}) and not finished:
             job.status = 'cancelled'
             job.error_message = job.error_message or 'Aborted by user'
             job.eta_seconds = None
@@ -520,6 +524,9 @@ def _process_job(job_id: int) -> None:
         elif metrics.status == 'complete':
             job.progress_percent = 100
             job.eta_seconds = 0
+            job.error_message = None
+            job.cancel_requested = False
+            job.resume_position_seconds = None
             _mark_finished(job)
             removed_duplicates, duplicate_job_ids, duplicate_download_job_ids = cleanup_replaced_optimized_outputs(
                 db,

@@ -202,6 +202,8 @@ def test_recover_resume_position_merges_partial_and_resume_segments(monkeypatch,
     resume = workspace / 'output.resume.mkv'
     partial.write_text('partial')
     resume.write_text('resume')
+    (workspace / 'encode_state.json').write_text('{"resume_start": 100.0}')
+    merged = []
 
     def fake_concat(workspace_path, partial_path, resume_path, combined_path, job_id):
         assert workspace_path == workspace
@@ -210,10 +212,12 @@ def test_recover_resume_position_merges_partial_and_resume_segments(monkeypatch,
         assert job_id == 42
         combined_path.write_text('merged')
         (workspace / 'concat_list.txt').write_text('temporary')
+        merged.append(True)
         return True
 
     monkeypatch.setattr(optimization_service, '_concat_partial_and_resume', fake_concat)
-    monkeypatch.setattr(optimization_service, '_probe_encoded_end', lambda path: 155.5 if Path(path).name == 'output.partial.mkv' else None)
+    monkeypatch.setattr(optimization_service, '_finalise_segment', lambda path: 100.0)
+    monkeypatch.setattr(optimization_service, '_probe_encoded_end', lambda path: 155.5 if merged else 100.0)
 
     recovered = optimization_service.recover_resume_position(workspace, job_id=42)
 
@@ -1706,7 +1710,10 @@ def test_resume_success_without_vaapi_retry_still_concats(monkeypatch, tmp_path)
     workspace.mkdir(parents=True)
     existing_partial = workspace / 'output.partial.mkv'
     existing_partial.write_text('first half')
-    monkeypatch.setattr(optimization_service, '_probe_encoded_end', lambda _path: 40.0)
+    monkeypatch.setattr(optimization_service, 'recover_resume_position', lambda *_a: 40.0)
+    monkeypatch.setattr(
+        optimization_service, '_selection_matching_partial', lambda _in, _out, _profile, selection: selection)
+    monkeypatch.setattr(optimization_service, '_is_fully_encoded', lambda *_a: False)
 
     monkeypatch.setattr(optimization_service, '_run_ffmpeg', lambda *_a, **_k: (0, 60.0, 20.0, False, []))
     concat_calls = []
@@ -1732,15 +1739,17 @@ def _raise_timeout(*args, **kwargs):
 
 def test_ffprobe_helpers_time_out_instead_of_hanging(monkeypatch, tmp_path):
     monkeypatch.setattr(optimization_service.subprocess, 'run', _raise_timeout)
+    monkeypatch.setattr(optimization_service, '_PROBE_RETRY_WAIT_SECS', 0)
 
     assert optimization_service._run_ffprobe_value('/media/in.mkv', 'stream=height') is None
     assert optimization_service._probe_media_duration('/media/in.mkv') is None
     assert optimization_service._probe_audio_streams('/media/in.mkv') == []
     assert optimization_service._probe_subtitle_codecs('/media/in.mkv') is None
     assert optimization_service._run_ffprobe_stream_json('/media/in.mkv') is None
-    assert optimization_service._concat_partial_and_resume(
-        tmp_path, tmp_path / 'a.mkv', tmp_path / 'b.mkv', tmp_path / 'c.mkv', 1,
-    ) is False
+    with pytest.raises(optimization_service.ProbeFailed):
+        optimization_service._concat_partial_and_resume(
+            tmp_path, tmp_path / 'a.mkv', tmp_path / 'b.mkv', tmp_path / 'c.mkv', 1,
+        )
     optimization_service.refresh_encoder_cache()
 
 

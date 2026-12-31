@@ -101,7 +101,9 @@ def refresh_queued_job_snapshots(db: Session, library_id: int, profile: LibraryP
 
     Called after a library profile is updated so that jobs waiting in the queue
     pick up the new settings (e.g. speed_preset, codec, bitrate) rather than
-    the stale snapshot that was taken when they were originally created.
+    the stale snapshot that was taken when they were originally created. That
+    includes jobs with a saved partial encode: the encoder continues it only if
+    the new settings would produce matching streams, and starts over otherwise.
 
     Returns the number of jobs updated.
     """
@@ -265,7 +267,7 @@ def _get_settings(db: Session) -> Settings:
 
 
 def _probe_partial_duration(workspace: Path) -> float | None:
-    return optimization_service.recover_resume_position(workspace)
+    return optimization_service.saved_resume_position(workspace)
 
 
 def cancel_job(db: Session, job_id: int) -> Job | None:
@@ -1091,6 +1093,9 @@ def abort_all_jobs(db: Session) -> list[Job]:
 
     settings = _get_settings(db)
     now = datetime.now(UTC)
+    # Stopping takes seconds per job. A job retried in the meantime has a new run
+    # that must survive, so remember which runs this call is about.
+    runs = {job.id: optimization_service.get_active_run(job.id) for job in targets}
     for job in targets:
         job.status = 'cancelled'
         job.progress_percent = 0
@@ -1106,8 +1111,11 @@ def abort_all_jobs(db: Session) -> list[Job]:
     # soon as the process exits.
     db.commit()
     for job in targets:
-        optimization_service.stop_active_ffmpeg(job.id)
-        optimization_service.delete_workspace(settings, job.id)
+        if runs[job.id] is not None:
+            optimization_service.stop_active_ffmpeg(job.id, only_run=runs[job.id])
+        db.refresh(job)
+        if job.status == 'cancelled':
+            optimization_service.delete_workspace(settings, job.id)
     for job in targets:
         db.refresh(job)
     return targets
