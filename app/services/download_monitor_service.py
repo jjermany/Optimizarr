@@ -7369,6 +7369,34 @@ def run_download_startup_recovery(db: Session) -> dict:
     }
 
 
+# Recovery runs every 30 seconds while idle. A job whose only match is a
+# finished download of the wrong quality would be matched, refused and logged
+# on every pass, so a refusal is remembered until something it depended on
+# changes, or for an hour at most.
+_RECOVERY_REFUSAL_SECONDS = 3600
+_recovery_refusals: dict[int, tuple[tuple, float]] = {}
+
+
+def _recovery_refusal_signature(dj: DownloadJob, qbt_map: dict, qbt_completed_root: str | None) -> tuple:
+    return (
+        frozenset(qbt_map),
+        str(dj.download_hash or ''),
+        str(dj.release_name or ''),
+        str(dj.status or ''),
+        str(qbt_completed_root or ''),
+    )
+
+
+def _recovery_was_refused(dj: DownloadJob, signature: tuple) -> bool:
+    remembered = _recovery_refusals.get(dj.id)
+    if remembered is None:
+        return False
+    if remembered[0] == signature and time.monotonic() - remembered[1] < _RECOVERY_REFUSAL_SECONDS:
+        return True
+    _recovery_refusals.pop(dj.id, None)
+    return False
+
+
 def _import_completed_qbt_candidates(
     db: Session,
     qbt,
@@ -7398,6 +7426,10 @@ def _import_completed_qbt_candidates(
         if dj.client_type != 'qbittorrent' or not qbt.enabled:
             continue
 
+        refusal_signature = _recovery_refusal_signature(dj, qbt_map, qbt_completed_root)
+        if _recovery_was_refused(dj, refusal_signature):
+            continue
+
         stored_hash = (dj.download_hash or '').lower()
         torrent_info = qbt_map.get(stored_hash) if stored_hash else None
 
@@ -7416,6 +7448,7 @@ def _import_completed_qbt_candidates(
                     completed_name,
                     dj.id,
                 )
+                _recovery_refusals[dj.id] = (refusal_signature, time.monotonic())
                 continue
             logger.info(
                 'Download %s: job %s matched completed-root path %r; importing now',
@@ -7440,6 +7473,7 @@ def _import_completed_qbt_candidates(
                 'Download %s: job %s completed release %r does not match profile; skipping import',
                 context, dj.id, release_title,
             )
+            _recovery_refusals[dj.id] = (refusal_signature, time.monotonic())
             continue
 
         save_path = torrent_info.get('content_path') or torrent_info.get('save_path')
