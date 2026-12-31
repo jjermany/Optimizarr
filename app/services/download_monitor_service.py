@@ -34,6 +34,7 @@ from app.services.job_service import (
     media_identity_key,
     resume_job,
 )
+from app.services.media_extras import has_extra_suffix, is_extras_directory_name
 from app.services.movie_edition import movie_path_edition, split_movie_edition
 from app.services.optimization_service import (
     dimensions_match_target_box,
@@ -5901,23 +5902,53 @@ def _cleanup_replaced_after_download_import(db: Session, dj: DownloadJob) -> tup
     return removed_files, affected_download_job_ids
 
 
+# A sample or extra is only set aside when it is this small next to the
+# largest video of the payload; a marked file of similar size stays a candidate.
+_SAMPLE_MAX_SIZE_RATIO = 0.3
+
+
+def _is_sample_or_extra_video(candidate: Path, root: Path) -> bool:
+    try:
+        folders = candidate.relative_to(root).parts[:-1]
+    except ValueError:
+        folders = ()
+    if any(is_extras_directory_name(folder) for folder in folders):
+        return True
+    if has_extra_suffix(candidate):
+        return True
+    return bool(re.search(r'(?:^|[^a-z0-9])(?:sample|trailer)(?:$|[^a-z0-9])', candidate.stem.lower()))
+
+
 def _video_candidates_in_path(save_path: str) -> list[Path]:
+    """Video files of a completed payload, largest first.
+
+    Release samples and extras next to a much larger video are left out, so
+    they neither count as a second candidate nor get imported.
+    """
     root = Path(save_path)
     if root.is_file():
         return [root] if root.suffix.lower() in download_client_service.MEDIA_SUFFIXES else []
     if not root.is_dir():
         return []
     try:
-        return sorted(
+        sized = sorted(
             (
-                candidate
+                (candidate.stat().st_size, candidate)
                 for candidate in root.rglob('*')
                 if candidate.is_file() and candidate.suffix.lower() in download_client_service.MEDIA_SUFFIXES
             ),
-            key=lambda candidate: (-candidate.stat().st_size, str(candidate).lower()),
+            key=lambda entry: (-entry[0], str(entry[1]).lower()),
         )
     except OSError:
         return []
+    if not sized:
+        return []
+    size_limit = sized[0][0] * _SAMPLE_MAX_SIZE_RATIO
+    return [
+        candidate
+        for index, (size, candidate) in enumerate(sized)
+        if index == 0 or size > size_limit or not _is_sample_or_extra_video(candidate, root)
+    ]
 
 
 def _assess_download_for_import(
@@ -5999,7 +6030,15 @@ def _assess_download_for_import(
         and selected['edition_matches']
         and selected['resolution_matches']
     )
+    # Reasons that make the payload itself wrong, as opposed to unclear: a
+    # release for other media, or a video that is not the wanted resolution.
+    definitive_mismatch = bool(
+        not release_matches
+        or not release_edition_matches
+        or (selected is not None and not selected['resolution_matches'])
+    )
     review = {
+        'definitive_mismatch': definitive_mismatch,
         'confidence': 'high' if high_confidence else ('low' if any(
             'does not confidently match' in reason or 'Actual video resolution' in reason
             for reason in reasons
@@ -6031,6 +6070,38 @@ def _hold_download_for_review(db: Session, dj: DownloadJob, review: dict) -> Non
     logger.warning('Download job %s held for manual import review: %s', dj.id, '; '.join(reasons))
     if not already_awaiting_review:
         notification_service.enqueue_download_needs_review(dj, review)
+
+
+def _path_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _hold_failed_import_for_review(
+    db: Session,
+    dj: DownloadJob,
+    review: dict | None,
+    video_file: Path,
+    save_path: str,
+    exc: Exception,
+) -> None:
+    held = dict(review) if isinstance(review, dict) else {}
+    candidates = [candidate for candidate in held.get('candidates') or [] if isinstance(candidate, dict)]
+    if str(video_file) not in {str(candidate.get('path') or '') for candidate in candidates}:
+        candidates.append({'path': str(video_file), 'name': video_file.name})
+    held.update(
+        {
+            'confidence': 'medium',
+            'definitive_mismatch': False,
+            'source_file_path': dj.source_file_path,
+            'save_path': held.get('save_path') or save_path,
+            'reasons': [f'File import failed: {exc}'],
+            'candidates': candidates,
+        }
+    )
+    _hold_download_for_review(db, dj, held)
 
 
 def _import_temp_path(dj: DownloadJob, dest: Path) -> Path:
@@ -6171,7 +6242,9 @@ def _import_file(
                 )
                 return
             client_type = str(dj.client_type or '').strip().lower()
-            if client_type == 'sabnzbd':
+            # An unclear SABnzbd payload (several videos, an obfuscated file
+            # name) is held for review below; only a wrong one is replaced.
+            if client_type == 'sabnzbd' and review.get('definitive_mismatch', True):
                 reasons = '; '.join(str(reason) for reason in review.get('reasons', []))
                 _cleanup_download_client(dj, qbt, sab, save_path=save_path, delete_files=True)
                 _retry_failed_download(
@@ -6267,6 +6340,13 @@ def _import_file(
         # 'importing' is not polled, so the row would otherwise be stuck.
         logger.error('Download job %s: failed to import %r → %r: %s', dj.id, video_file, dest, exc)
         db.rollback()
+        if _path_is_file(video_file):
+            # The finished download is still there. A full or read-only
+            # library disk is not a reason to delete it: keep it and let the
+            # import be tried again from the review screen.
+            _hold_failed_import_for_review(db, dj, review, video_file, save_path, exc)
+            _stop_download_queue(f'Import error for job {dj.id}: {exc}')
+            return
         _cleanup_download_client(dj, qbt, sab, save_path=save_path, delete_files=True)
         _mark_failed(db, dj, f'File import failed: {exc}')
         _stop_download_queue(f'Import error for job {dj.id}: {exc}')

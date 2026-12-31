@@ -6145,8 +6145,12 @@ def test_import_file_overwrite_keeps_existing_dest_when_placement_fails(monkeypa
 
         monkeypatch.setattr(os, 'replace', _failing_replace)
         monkeypatch.setattr(shutil, 'copy2', lambda *_a, **_k: (_ for _ in ()).throw(OSError('copy failed')))
-        monkeypatch.setattr(download_client_service, 'remove_sab_job', lambda *_a, **_k: True)
-        monkeypatch.setattr(notification_service, 'enqueue_download_job_failed', lambda *_a, **_k: None)
+        removed_sab = []
+        monkeypatch.setattr(
+            download_client_service, 'remove_sab_job',
+            lambda _sab, nzo_id, **_k: removed_sab.append(nzo_id) or True,
+        )
+        monkeypatch.setattr(notification_service, 'enqueue_download_needs_review', lambda *_a, **_k: None)
         fallbacks = []
         monkeypatch.setattr(
             'app.services.download_monitor_service._fallback_to_encode',
@@ -6160,8 +6164,15 @@ def test_import_file_overwrite_keeps_existing_dest_when_placement_fails(monkeypa
         db.refresh(dj)
 
         assert dest.read_bytes() == b'old-optimized'
-        assert dj.status == DownloadJobStatus.failed.value
-        assert fallbacks == [dj.id]
+        # The finished download is kept so the import can be tried again.
+        assert _completed_video.read_bytes() == b'downloaded-video'
+        assert removed_sab == []
+        assert fallbacks == []
+        assert dj.status == DownloadJobStatus.needs_review.value
+        assert 'File import failed' in (dj.error_message or '')
+        review = json.loads(dj.review_data)
+        assert review['save_path'] == str(completed_dir)
+        assert [candidate['path'] for candidate in review['candidates']] == [str(_completed_video)]
 
 
 def test_import_file_overwrite_replaces_existing_dest(monkeypatch, tmp_path):
@@ -6207,6 +6218,46 @@ def test_import_file_unexpected_error_does_not_leave_job_importing(monkeypatch, 
             raise RuntimeError('unexpected destination failure')
 
         monkeypatch.setattr('app.services.download_monitor_service._download_import_destination', _boom)
+        removed_sab = []
+        monkeypatch.setattr(
+            download_client_service, 'remove_sab_job',
+            lambda _sab, nzo_id, **_k: removed_sab.append(nzo_id) or True,
+        )
+        monkeypatch.setattr(notification_service, 'enqueue_download_needs_review', lambda *_a, **_k: None)
+        fallbacks = []
+        monkeypatch.setattr(
+            'app.services.download_monitor_service._fallback_to_encode',
+            lambda _db, job, *_a: fallbacks.append(job.id),
+        )
+
+        _import_file(
+            db, dj, str(completed_dir), library, library.profile,
+            SimpleNamespace(enabled=False), SimpleNamespace(enabled=True),
+        )
+        db.refresh(dj)
+
+        assert dj.status == DownloadJobStatus.needs_review.value
+        assert 'unexpected destination failure' in (dj.error_message or '')
+        assert _completed_video.exists()
+        assert removed_sab == []
+        assert fallbacks == []
+
+
+def test_import_file_error_after_payload_is_gone_still_fails_the_job(monkeypatch, tmp_path):
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+
+        library, _source, completed_dir, completed_video, dj = _seed_sab_import_job(db, tmp_path)
+
+        def _vanish(_source_path, _profile):
+            completed_video.unlink()
+            raise RuntimeError('payload vanished')
+
+        monkeypatch.setattr('app.services.download_monitor_service._download_import_destination', _vanish)
         monkeypatch.setattr(download_client_service, 'remove_sab_job', lambda *_a, **_k: True)
         monkeypatch.setattr(notification_service, 'enqueue_download_job_failed', lambda *_a, **_k: None)
         fallbacks = []
@@ -6222,7 +6273,6 @@ def test_import_file_unexpected_error_does_not_leave_job_importing(monkeypatch, 
         db.refresh(dj)
 
         assert dj.status == DownloadJobStatus.failed.value
-        assert 'unexpected destination failure' in (dj.error_message or '')
         assert fallbacks == [dj.id]
 
 
@@ -6805,3 +6855,138 @@ def test_import_file_post_placement_error_still_completes(monkeypatch, tmp_path)
         assert dj.status == DownloadJobStatus.complete.value
         assert dj.imported_file_path
         assert fallbacks == []
+
+
+def test_video_candidates_skip_samples_and_extras_beside_the_main_file(tmp_path):
+    from app.services.download_monitor_service import _video_candidates_in_path
+
+    root = tmp_path / 'The.Gorge.2025.1080p.WEB-DL'
+    (root / 'Sample').mkdir(parents=True)
+    (root / 'Featurettes').mkdir()
+    main = root / 'The.Gorge.2025.1080p.WEB-DL.mkv'
+    main.write_bytes(b'x' * 1000)
+    (root / 'Sample' / 'the.gorge.2025.1080p.web-dl.mkv').write_bytes(b'x' * 20)
+    (root / 'the.gorge.2025.sample.mkv').write_bytes(b'x' * 20)
+    (root / 'The.Gorge.2025-trailer.mp4').write_bytes(b'x' * 50)
+    (root / 'Featurettes' / 'Making.Of.mkv').write_bytes(b'x' * 100)
+
+    assert _video_candidates_in_path(str(root)) == [main]
+
+
+def test_video_candidates_keep_files_that_are_not_clearly_extras(tmp_path):
+    from app.services.download_monitor_service import _video_candidates_in_path
+
+    root = tmp_path / 'payload'
+    root.mkdir()
+    first = root / 'Movie.2025.Part1.mkv'
+    second = root / 'Movie.2025.Part2.mkv'
+    small = root / 'Movie.2025.Bonus.mkv'
+    first.write_bytes(b'x' * 1000)
+    second.write_bytes(b'x' * 900)
+    small.write_bytes(b'x' * 50)   # small, but nothing marks it as a sample
+    assert _video_candidates_in_path(str(root)) == [first, second, small]
+
+    # A large file is kept even when its folder or name says "sample".
+    (root / 'Sample').mkdir()
+    large_sample = root / 'Sample' / 'Movie.2025.mkv'
+    large_sample.write_bytes(b'x' * 800)
+    assert large_sample in _video_candidates_in_path(str(root))
+
+    # A payload that is only a sample still reports it.
+    only = tmp_path / 'only'
+    only.mkdir()
+    lone = only / 'movie-sample.mkv'
+    lone.write_bytes(b'x' * 10)
+    assert _video_candidates_in_path(str(only)) == [lone]
+
+
+def test_import_file_sab_imports_main_file_when_a_sample_is_present(monkeypatch, tmp_path):
+    _own('sabnzbd', 'SABNZBD_NZO_import', category='optimizarr')
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+
+        library, _source, completed_dir, completed_video, dj = _seed_sab_import_job(db, tmp_path)
+        completed_video.write_bytes(b'v' * 1000)
+        (completed_dir / 'Sample').mkdir()
+        (completed_dir / 'Sample' / 'sample.mkv').write_bytes(b'v' * 20)
+        monkeypatch.setattr(download_client_service, 'remove_sab_job', lambda *_a, **_k: True)
+
+        _import_file(
+            db, dj, str(completed_dir), library, library.profile,
+            SimpleNamespace(enabled=False), SimpleNamespace(enabled=True),
+        )
+        db.refresh(dj)
+
+        assert dj.status == DownloadJobStatus.complete.value
+        assert Path(dj.imported_file_path).read_bytes() == b'v' * 1000
+
+
+def test_import_file_sab_holds_an_unclear_payload_for_review_instead_of_deleting(monkeypatch, tmp_path):
+    _own('sabnzbd', 'SABNZBD_NZO_import', category='optimizarr')
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+
+        library, _source, completed_dir, completed_video, dj = _seed_sab_import_job(db, tmp_path)
+        obfuscated = completed_dir / 'a8f3c0de91b2.mkv'
+        completed_video.rename(obfuscated)
+        removed_sab = []
+        monkeypatch.setattr(
+            download_client_service, 'remove_sab_job',
+            lambda _sab, nzo_id, **_k: removed_sab.append(nzo_id) or True,
+        )
+        monkeypatch.setattr(notification_service, 'enqueue_download_needs_review', lambda *_a, **_k: None)
+        retries = []
+        monkeypatch.setattr(
+            'app.services.download_monitor_service._retry_failed_download',
+            lambda _db, job, *_a, **_k: retries.append(job.id),
+        )
+
+        _import_file(
+            db, dj, str(completed_dir), library, library.profile,
+            SimpleNamespace(enabled=False), SimpleNamespace(enabled=True),
+        )
+        db.refresh(dj)
+
+        assert dj.status == DownloadJobStatus.needs_review.value
+        assert obfuscated.exists()
+        assert removed_sab == []
+        assert retries == []
+
+
+def test_import_file_sab_still_replaces_a_payload_of_the_wrong_resolution(monkeypatch, tmp_path):
+    _own('sabnzbd', 'SABNZBD_NZO_import', category='optimizarr')
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 480)
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_width', lambda _path: 720)
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+
+        library, _source, completed_dir, _completed_video, dj = _seed_sab_import_job(db, tmp_path)
+        removed_sab = []
+        monkeypatch.setattr(
+            download_client_service, 'remove_sab_job',
+            lambda _sab, nzo_id, **_k: removed_sab.append(nzo_id) or True,
+        )
+        retries = []
+        monkeypatch.setattr(
+            'app.services.download_monitor_service._retry_failed_download',
+            lambda _db, job, *_a, **_k: retries.append(job.id),
+        )
+
+        _import_file(
+            db, dj, str(completed_dir), library, library.profile,
+            SimpleNamespace(enabled=False), SimpleNamespace(enabled=True),
+        )
+
+        assert removed_sab == ['SABNZBD_NZO_import']
+        assert retries == [dj.id]
