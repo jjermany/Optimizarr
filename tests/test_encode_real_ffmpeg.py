@@ -1,5 +1,10 @@
-"""Pause and resume against a real ffmpeg. Skipped where it is not installed."""
+"""Pause and resume against a real ffmpeg. Skipped where it is not installed.
+
+These tests stop a live encoder on a timer, so the image build does not
+depend on them: the workflow sets OPTIMIZARR_SKIP_REAL_FFMPEG_TESTS.
+"""
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -11,7 +16,9 @@ import pytest
 from app.services import optimization_service as svc
 
 pytestmark = pytest.mark.skipif(
-    not (shutil.which('ffmpeg') and shutil.which('ffprobe')), reason='needs ffmpeg and ffprobe',
+    bool(os.environ.get('OPTIMIZARR_SKIP_REAL_FFMPEG_TESTS'))
+    or not (shutil.which('ffmpeg') and shutil.which('ffprobe')),
+    reason='needs ffmpeg and ffprobe',
 )
 SECONDS = 24
 FPS = 25

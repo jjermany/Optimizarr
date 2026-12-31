@@ -34,6 +34,9 @@ jobs:
 
       - name: Run backend tests
         run: python -m pytest -q
+        env:
+          # Timing-based tests against a live encoder; run them locally.
+          OPTIMIZARR_SKIP_REAL_FFMPEG_TESTS: "1"
 
       - name: Set up Node
         uses: actions/setup-node@v4
