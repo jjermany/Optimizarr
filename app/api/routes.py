@@ -2779,6 +2779,9 @@ def import_reviewed_download(
         logger.exception('Manual review import failed for download job %s', job_id)
         db.rollback()
         raise HTTPException(status_code=500, detail=f'Import failed: {exc}') from exc
+    if dj.status == DownloadJobStatus.needs_review.value:
+        # The import failed again and the job is held for review once more.
+        raise HTTPException(status_code=409, detail=dj.error_message or 'Import failed')
     return DownloadJobResponse.from_orm(dj)
 
 

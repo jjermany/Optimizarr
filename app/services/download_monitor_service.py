@@ -558,7 +558,38 @@ def _client_item_identity_key(name: str | None) -> str | None:
     shared by different films of one year ("Star Trek Beyond" and "Star Wars
     Rogue One", both 2016), and items grouped by this key are deleted.
     """
+    if _name_has_unreadable_letters(name):
+        return None
     return _tv_download_identity_key(name) or _release_identity_key(name) or media_identity_key(name)
+
+
+def _name_has_unreadable_letters(value: str | None) -> bool:
+    """True for a title in a script the identity keys cannot represent.
+
+    The keys keep only a-z and 0-9, so "Брат 2 (2000)" and "Такси 2 (2000)"
+    both reduce to "2" and would look like the same film.
+    """
+    name = Path(str(value or '')).name
+    folded = unicodedata.normalize('NFKD', name)
+    return any(char.isalpha() and not char.isascii() for char in folded if not unicodedata.combining(char))
+
+
+def _years_named(value: str | None) -> set[int]:
+    return {int(year) for year in re.findall(r'\b(?:19|20)\d{2}\b', re.sub(r'[._]', ' ', str(value or '')))}
+
+
+def _names_disagree_on_year(names: list[str | None]) -> bool:
+    """True when two of the names each give a year and none is shared.
+
+    A show and its remake ("Ghosts (2019)", "Ghosts (2021)") share every
+    identity key for an episode; only the year tells them apart.
+    """
+    year_sets = [years for years in (_years_named(name) for name in names) if years]
+    return any(
+        first.isdisjoint(second)
+        for index, first in enumerate(year_sets)
+        for second in year_sets[index + 1:]
+    )
 
 
 def _torrent_identity_key(torrent: dict) -> str | None:
@@ -571,11 +602,13 @@ def _client_item_name_matches_download_job(name: str, dj: DownloadJob) -> bool:
     A shared loose key alone is not enough; then the name must also pass the
     release title check against the job's source file.
     """
+    if _names_disagree_on_year([name, dj.source_file_path]):
+        return False
     job_keys = _download_identity_keys(dj.source_file_path) | _download_identity_keys(dj.release_name)
     shared = job_keys & _download_identity_keys(name)
     if not shared:
         return False
-    if any(not key.startswith('loose:') for key in shared):
+    if any(not key.startswith('loose:') for key in shared) and not _name_has_unreadable_letters(name):
         return True
     return _release_matches_source_title(name, dj.source_file_path)
 
@@ -914,11 +947,7 @@ def _duplicate_download_groups(db: Session) -> dict[str, str]:
     """
     groups: dict[str, str] = {}
     for dj in _active_download_job_rows(db):
-        keys = sorted(
-            key
-            for key in _download_identity_keys(dj.source_file_path) | _download_identity_keys(dj.release_name)
-            if not key.startswith('loose:')
-        )
+        keys = sorted(_strict_job_identity_keys(dj))
         if not keys:
             continue
         known = {groups[key] for key in keys if key in groups}
@@ -929,6 +958,25 @@ def _duplicate_download_groups(db: Session) -> dict[str, str]:
         for key in keys:
             groups[key] = group
     return groups
+
+
+def _strict_job_identity_keys(dj: DownloadJob) -> set[str]:
+    return {
+        key
+        for value in (dj.source_file_path, dj.release_name)
+        if not _name_has_unreadable_letters(value)
+        for key in _download_identity_keys(value)
+        if not key.startswith('loose:')
+    }
+
+
+def _duplicate_group_sources(db: Session, groups: dict[str, str]) -> dict[str, list[str]]:
+    """Source files of the active jobs behind each duplicate group."""
+    sources: dict[str, list[str]] = {}
+    for dj in _active_download_job_rows(db):
+        for group in {groups[key] for key in _strict_job_identity_keys(dj) if key in groups}:
+            sources.setdefault(group, []).append(str(dj.source_file_path or ''))
+    return sources
 
 
 def _active_download_job_rows(db: Session) -> list[DownloadJob]:
@@ -1084,9 +1132,13 @@ def _reconcile_duplicate_qbt_downloads(db: Session, qbt) -> int:
         torrents_by_group.setdefault(group, []).append(torrent)
 
     tracked_hashes = _tracked_qbt_hashes_by_identity(db)
+    group_sources = _duplicate_group_sources(db, groups)
     removed = 0
-    for torrents in torrents_by_group.values():
+    for group, torrents in torrents_by_group.items():
         if len(torrents) <= 1:
+            continue
+        if _names_disagree_on_year([str(torrent.get('name') or '') for torrent in torrents] + group_sources.get(group, [])):
+            # Same name, different years: a remake, not a duplicate.
             continue
         tracked: set[str] = set()
         for torrent in torrents:
@@ -1165,9 +1217,13 @@ def _reconcile_duplicate_sab_downloads(db: Session, sab) -> int:
         items_by_group.setdefault(group, []).append(item)
 
     tracked_nzos = _tracked_sab_nzos_by_identity(db)
+    group_sources = _duplicate_group_sources(db, groups)
     removed = 0
-    for items in items_by_group.values():
+    for group, items in items_by_group.items():
         if len(items) <= 1:
+            continue
+        if _names_disagree_on_year([str(item.get('name') or '') for item in items] + group_sources.get(group, [])):
+            # Same name, different years: a remake, not a duplicate.
             continue
         tracked: set[str] = set()
         for item in items:
@@ -2621,8 +2677,10 @@ def _source_year_position(clean_stem: str) -> tuple[int | None, int | None]:
     """Locate the release year in a file name; returns (position, year).
 
     A title can itself be or contain a year ("1917 (2019)", "Blade Runner
-    2049 (2017)", "2001 A Space Odyssey 1968"). The year in parentheses wins;
-    otherwise the last one, and never a number that starts the name.
+    2049 (2017)", "Wonder Woman 1984 2020"). The year in parentheses wins.
+    Otherwise it is the first year that does not start the name, unless
+    another year follows it directly: then the first belongs to the title.
+    A later year after other words is a remaster date ("1982 Remastered 2007").
     """
     paren_match = re.search(r'\(((?:19|20)\d{2})\)', clean_stem)
     if paren_match and clean_stem[:paren_match.start()].strip():
@@ -2634,7 +2692,12 @@ def _source_year_position(clean_stem: str) -> tuple[int | None, int | None]:
     ]
     if not matches:
         return None, None
-    return matches[-1].start(), int(matches[-1].group(0))
+    chosen = matches[0]
+    for following in matches[1:]:
+        if clean_stem[chosen.end():following.start()].strip(' ._-'):
+            break
+        chosen = following
+    return chosen.start(), int(chosen.group(0))
 
 
 def _extract_source_title_and_year(source_path: str) -> tuple[str, int | None]:
@@ -2652,22 +2715,23 @@ def _extract_source_title_and_year(source_path: str) -> tuple[str, int | None]:
     return title, year
 
 
-def _fold_title_for_matching(value: str) -> str:
+def _fold_title_for_matching(value: str, *, split_apostrophes: bool = False) -> str:
     """Normalize a title so spelling variants of one title compare equal.
 
-    Accents are folded ("Amélie" = "Amelie") and apostrophes dropped
-    ("Schindler's" = "Schindlers"), including a possessive whose apostrophe
-    was written as a separator ("Schindler.s.List").
+    Accents are folded ("Amélie" = "Amelie") and dotted acronyms joined
+    ("S.H.I.E.L.D." = "SHIELD", "9-1-1" = "911"). Apostrophes are dropped
+    ("Schindler's" = "Schindlers") or, with ``split_apostrophes``, treated as
+    a separator ("Don.t.Look.Up"); release names use both forms.
     """
     text = unicodedata.normalize('NFKD', str(value or ''))
     text = ''.join(char for char in text if not unicodedata.combining(char))
-    text = re.sub(r"['\u2018\u2019\u02bc`\u00b4]", '', text)
-    text = _normalize_release_title(text)
-    return re.sub(r'\b([a-z]{2,}) s\b', r'\1s', text)
+    text = re.sub(r"['\u2018\u2019\u02bc`\u00b4]", ' ' if split_apostrophes else '', text)
+    text = re.sub(r'\s+', ' ', _normalize_release_title(text))
+    return re.sub(r'\b[a-z0-9](?: [a-z0-9])+\b', lambda match: match.group(0).replace(' ', ''), text)
 
 
-def _title_tokens_for_matching(value: str) -> list[str]:
-    normalized = _fold_title_for_matching(value)
+def _title_tokens_for_matching(value: str, *, split_apostrophes: bool = False) -> list[str]:
+    normalized = _fold_title_for_matching(value, split_apostrophes=split_apostrophes)
     raw_tokens = re.findall(r'[a-z0-9]+', normalized)
     stopwords = {'the', 'a', 'an', 'and', 'movie'}
     tokens = [token for token in raw_tokens if len(token) > 2 and token not in stopwords]
@@ -2727,67 +2791,110 @@ def _release_has_multi_episode_marker(release_title: str) -> bool:
     return len(set(episode_codes)) > 1
 
 
-def _release_matches_short_source_title(
-    release_title: str,
-    source_title: str,
-    source_year: int | None,
-    source_season: int | None,
-    source_episode: int | None,
-) -> bool:
-    """Match a title that has no word longer than two letters ("Up", "It", "24").
-
-    Word overlap cannot identify such a title, so the release must start with
-    exactly the title, followed directly by its year (movie) or its episode
-    code (TV). A title with no readable words at all cannot be verified.
-    """
-    title_words = re.findall(r'[^\W_]+', _fold_title_for_matching(source_title))
-    if not title_words:
-        return False
-    release_words = re.findall(r'[^\W_]+', _fold_title_for_matching(release_title))
-    rest = release_words[len(title_words):]
-    if release_words[:len(title_words)] != title_words or not rest:
-        return False
-
-    year_pattern = r'(?:19|20)\d{2}'
-    if source_season is not None and source_episode is not None:
-        if _release_has_multi_episode_marker(release_title):
-            return False
-        if _extract_season_episode(release_title) != (source_season, source_episode):
-            return False
-        if re.fullmatch(year_pattern, rest[0]) and len(rest) > 1:
-            rest = rest[1:]
-        return bool(re.fullmatch(r's\d{1,2}e\d{1,3}|\d{1,2}x\d{1,3}', rest[0]))
-
-    if _is_probable_tv_episode_title(release_title):
-        return False
-    if not re.fullmatch(year_pattern, rest[0]):
-        return False
-    return source_year is None or int(rest[0]) == source_year
+_YEAR_TOKEN_PATTERN = r'(?:19|20)\d{2}'
 
 
-def _release_matches_source_title(release_title: str, source_path: str) -> bool:
+def _source_identity_for_matching(source_path: str) -> tuple[str, int | None, int | None, int | None]:
+    """Title, year, season and episode a release must agree with."""
     source_season, source_episode = _extract_season_episode(source_path)
     source_title, source_year = _extract_source_title_and_year(source_path)
     if source_season is not None and source_episode is not None:
         tv_details = _extract_tv_episode_details(source_path)
         tv_title = str(tv_details.get('title') or '').strip()
         if tv_title:
-            source_title = tv_title
+            # "24 (2001) - S02E03": the year is not part of the show's name.
+            source_title = re.sub(r'[\s(\[]+(?:19|20)\d{2}[)\]]?$', '', tv_title).strip() or tv_title
         tv_year = tv_details.get('year')
         if isinstance(tv_year, int):
             source_year = tv_year
-    source_tokens = _title_tokens_for_matching(source_title)
-    if not source_tokens:
+    return source_title, source_year, source_season, source_episode
+
+
+def _title_needs_exact_match(source_tokens: list[str]) -> bool:
+    """True when word overlap cannot identify the title.
+
+    That is a title with no word longer than two letters ("Up", "It", "24")
+    or made only of numbers: a year ("1984", "2012") would match every
+    release of that year, and "9-1-1" would match "9-1-1 Lone Star".
+    """
+    return all(token.isdigit() for token in source_tokens)
+
+
+def _release_matches_short_source_title(
+    release_title: str,
+    source_title: str,
+    source_year: int | None,
+    source_season: int | None,
+    source_episode: int | None,
+    *,
+    split_apostrophes: bool = False,
+) -> bool:
+    """Match a title that word overlap cannot identify (see above).
+
+    The release must start with exactly the title, followed directly by its
+    year (movie) or its episode code (TV). A leading "The" is optional. A
+    title with no readable words at all cannot be verified.
+    """
+    def words(value: str) -> list[str]:
+        found = re.findall(r'[^\W_]+', _fold_title_for_matching(value, split_apostrophes=split_apostrophes))
+        return found[1:] if len(found) > 1 and found[0] == 'the' else found
+
+    target = ''.join(words(source_title))
+    if not target:
+        return False
+    release_words = words(release_title)
+    joined = ''
+    rest: list[str] = []
+    for index, word in enumerate(release_words):
+        joined += word
+        if joined == target:
+            rest = release_words[index + 1:]
+            break
+        if not target.startswith(joined):
+            return False
+    if not rest:
+        return False
+
+    if source_season is not None and source_episode is not None:
+        if _release_has_multi_episode_marker(release_title):
+            return False
+        if _extract_season_episode(release_title) != (source_season, source_episode):
+            return False
+        if re.fullmatch(_YEAR_TOKEN_PATTERN, rest[0]) and len(rest) > 1:
+            rest = rest[1:]
+        return bool(re.fullmatch(r's\d{1,2}e\d{1,3}|\d{1,2}x\d{1,3}', rest[0]))
+
+    if _is_probable_tv_episode_title(release_title):
+        return False
+    if not re.fullmatch(_YEAR_TOKEN_PATTERN, rest[0]):
+        return False
+    return source_year is None or int(rest[0]) == source_year
+
+
+def _release_matches_source_title(release_title: str, source_path: str) -> bool:
+    # Release names write an apostrophe either as nothing ("Dont") or as a
+    # separator ("Don.t"); the release may match in either reading.
+    return any(
+        _release_matches_source_title_reading(release_title, source_path, split_apostrophes=split_apostrophes)
+        for split_apostrophes in (False, True)
+    )
+
+
+def _release_matches_source_title_reading(release_title: str, source_path: str, *, split_apostrophes: bool) -> bool:
+    source_title, source_year, source_season, source_episode = _source_identity_for_matching(source_path)
+    source_tokens = _title_tokens_for_matching(source_title, split_apostrophes=split_apostrophes)
+    if _title_needs_exact_match(source_tokens):
         return _release_matches_short_source_title(
             release_title,
             source_title,
             source_year,
             source_season,
             source_episode,
+            split_apostrophes=split_apostrophes,
         )
 
-    normalized_release = _fold_title_for_matching(release_title)
-    release_tokens = _title_tokens_for_matching(release_title)
+    normalized_release = _fold_title_for_matching(release_title, split_apostrophes=split_apostrophes)
+    release_tokens = _title_tokens_for_matching(release_title, split_apostrophes=split_apostrophes)
     if not release_tokens:
         return False
 
@@ -2859,6 +2966,12 @@ def _release_matches_edition(title: str, expected_edition: frozenset[str] | None
 
 def _release_match_confidence_score(release_title: str, source_path: str) -> int:
     """Score identity evidence separately from availability and file quality."""
+    exact_title = _source_identity_for_matching(source_path)[0]
+    if _title_needs_exact_match(_title_tokens_for_matching(exact_title)):
+        # No words to score ("Up", "24", "1984"): the strict title check that
+        # such a title must pass is the identity evidence.
+        return 90 if _release_matches_source_title(release_title, source_path) else 0
+
     source_title, source_year = _extract_source_title_and_year(source_path)
     source_tokens = set(_title_tokens_for_matching(source_title))
     release_tokens = set(_title_tokens_for_matching(release_title))
@@ -6032,10 +6145,12 @@ def _assess_download_for_import(
     )
     # Reasons that make the payload itself wrong, as opposed to unclear: a
     # release for other media, or a video that is not the wanted resolution.
+    # Without a release name the title was read from the folder, which can be
+    # obfuscated; a resolution that could not be probed is unknown, not wrong.
+    has_release_name = bool(str(dj.release_name or '').strip())
     definitive_mismatch = bool(
-        not release_matches
-        or not release_edition_matches
-        or (selected is not None and not selected['resolution_matches'])
+        (has_release_name and (not release_matches or not release_edition_matches))
+        or (selected is not None and selected['height'] is not None and not selected['resolution_matches'])
     )
     review = {
         'definitive_mismatch': definitive_mismatch,
@@ -6179,7 +6294,7 @@ def _place_downloaded_file(
             if exc.errno != errno.EXDEV:
                 raise
             _copy_then_replace()
-            video_file.unlink(missing_ok=True)
+            _remove_imported_source(dj, video_file)
             logger.info(
                 'Download job %s: copied %r → %r after cross-device rename failure',
                 dj.id,
@@ -6188,8 +6303,25 @@ def _place_downloaded_file(
             )
     else:
         _copy_then_replace()
-        video_file.unlink(missing_ok=True)
+        _remove_imported_source(dj, video_file)
     _cleanup_sab_import_source(save_path, video_file)
+
+
+def _remove_imported_source(dj: DownloadJob, video_file: Path) -> None:
+    """Remove the download's copy once the file is in the library.
+
+    The import is done at this point, so a completed folder that cannot be
+    written to must not turn it into a failure.
+    """
+    try:
+        video_file.unlink(missing_ok=True)
+    except OSError:
+        logger.warning(
+            'Download job %s: imported, but could not remove the source %r',
+            dj.id,
+            str(video_file),
+            exc_info=True,
+        )
 
 
 def _import_file(

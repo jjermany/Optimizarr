@@ -6990,3 +6990,102 @@ def test_import_file_sab_still_replaces_a_payload_of_the_wrong_resolution(monkey
 
         assert removed_sab == ['SABNZBD_NZO_import']
         assert retries == [dj.id]
+
+
+def test_import_file_sab_keeps_a_payload_whose_resolution_could_not_be_read(monkeypatch, tmp_path):
+    _own('sabnzbd', 'SABNZBD_NZO_import', category='optimizarr')
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: None)
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_width', lambda _path: None)
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+
+        library, _source, completed_dir, completed_video, dj = _seed_sab_import_job(db, tmp_path)
+        removed_sab = []
+        monkeypatch.setattr(
+            download_client_service, 'remove_sab_job',
+            lambda _sab, nzo_id, **_k: removed_sab.append(nzo_id) or True,
+        )
+        monkeypatch.setattr(notification_service, 'enqueue_download_needs_review', lambda *_a, **_k: None)
+        retries = []
+        monkeypatch.setattr(
+            'app.services.download_monitor_service._retry_failed_download',
+            lambda _db, job, *_a, **_k: retries.append(job.id),
+        )
+
+        _import_file(
+            db, dj, str(completed_dir), library, library.profile,
+            SimpleNamespace(enabled=False), SimpleNamespace(enabled=True),
+        )
+        db.refresh(dj)
+
+        assert dj.status == DownloadJobStatus.needs_review.value
+        assert completed_video.exists()
+        assert removed_sab == []
+        assert retries == []
+
+
+def test_import_file_sab_keeps_a_payload_when_the_job_has_no_release_name(monkeypatch, tmp_path):
+    _own('sabnzbd', 'SABNZBD_NZO_import', category='optimizarr')
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+
+        library, _source, completed_dir, completed_video, dj = _seed_sab_import_job(db, tmp_path)
+        dj.release_name = None
+        db.commit()
+        obfuscated_dir = completed_dir.with_name('a8f3c0de91b2')
+        completed_dir.rename(obfuscated_dir)
+        removed_sab = []
+        monkeypatch.setattr(
+            download_client_service, 'remove_sab_job',
+            lambda _sab, nzo_id, **_k: removed_sab.append(nzo_id) or True,
+        )
+        monkeypatch.setattr(notification_service, 'enqueue_download_needs_review', lambda *_a, **_k: None)
+
+        _import_file(
+            db, dj, str(obfuscated_dir), library, library.profile,
+            SimpleNamespace(enabled=False), SimpleNamespace(enabled=True),
+        )
+        db.refresh(dj)
+
+        assert dj.status == DownloadJobStatus.needs_review.value
+        assert (obfuscated_dir / completed_video.name).exists()
+        assert removed_sab == []
+
+
+def test_import_file_completes_when_the_source_cannot_be_removed_afterwards(monkeypatch, tmp_path):
+    _own('sabnzbd', 'SABNZBD_NZO_import', category='optimizarr')
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+
+        library, _source, completed_dir, completed_video, dj = _seed_sab_import_job(db, tmp_path)
+        # Different filesystems: the file is copied, then the source removed.
+        monkeypatch.setattr('app.services.download_monitor_service._is_same_filesystem', lambda *_a: False)
+        real_unlink = Path.unlink
+
+        def _unlink(self, *args, **kwargs):
+            if self == completed_video:
+                raise PermissionError('read-only completed folder')
+            return real_unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, 'unlink', _unlink)
+        monkeypatch.setattr(download_client_service, 'remove_sab_job', lambda *_a, **_k: True)
+
+        _import_file(
+            db, dj, str(completed_dir), library, library.profile,
+            SimpleNamespace(enabled=False), SimpleNamespace(enabled=True),
+        )
+        db.refresh(dj)
+
+        assert dj.status == DownloadJobStatus.complete.value
+        assert Path(dj.imported_file_path).read_bytes() == b'downloaded-video'
