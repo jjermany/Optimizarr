@@ -139,6 +139,10 @@ function describeDownload(download, nowMs) {
   const eta = formatEta(getDownloadEtaSeconds(download, nowMs));
   const source = [client, indexer];
   const base = { group: 'working', progress: null, note: null, actions: [action('stop'), action('retry', 'Drop this download and search again')] };
+  // Until it has an id in the client there is nothing to pause.
+  const withPause = download.download_hash
+    ? [action('pause', `Pause this download in ${clientName}. It continues from the same place later.`), ...base.actions]
+    : base.actions;
   const at = (current, state, stateText, rest) => ({
     ...base, steps: buildSteps(DOWNLOAD_PATH, current, state, stateText), current, ...rest,
   });
@@ -168,22 +172,28 @@ function describeDownload(download, nowMs) {
     case 'queued': {
       const position = Number(download.client_queue_position);
       const place = download.client_queue_position != null && position > 0 ? `number ${position + 1} in line` : null;
-      return at('download', 'waiting', 'waiting', { group: 'waiting', detail: [`Queued in ${clientName}`, place, indexer, retry] });
+      return at('download', 'waiting', 'waiting', { group: 'waiting', detail: [`Queued in ${clientName}`, place, indexer, retry], actions: withPause });
     }
     case 'paused':
       return at('download', 'paused', 'paused', {
         group: 'waiting', progress: downloadProgress(download), detail: source,
-        note: { tone: 'warning', text: `Paused in ${clientName}. Resume it there.` },
+        note: { tone: 'warning', text: `Paused in ${clientName}.` },
+        actions: [
+          ...(download.download_hash ? [action('resume', `Continue this download in ${clientName}`)] : []),
+          ...base.actions,
+        ],
       });
     case 'stalled':
       return at('download', 'paused', 'stalled', {
         group: 'waiting', progress: downloadProgress(download), detail: [...source, elapsedText],
         note: { tone: 'warning', text: `No data is arriving in ${clientName}. Retry searches for a different release.` },
+        actions: withPause,
       });
     case 'downloading':
       return at('download', 'current', '', {
         progress: downloadProgress(download),
         detail: [formatDownloadSpeed(download.download_speed_bps), eta && `${eta} left`, ...source, retry],
+        actions: withPause,
       });
     case 'repairing':
     case 'unpacking':

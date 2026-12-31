@@ -392,6 +392,14 @@ export function deleteAllDownloadJobs() {
   return request('/download-jobs', { method: 'DELETE' });
 }
 
+export function pauseDownloadJob(jobId) {
+  return request(`/download-jobs/${jobId}/pause`, { method: 'POST' });
+}
+
+export function resumeDownloadJob(jobId) {
+  return request(`/download-jobs/${jobId}/resume`, { method: 'POST' });
+}
+
 export function retryDownloadJob(jobId) {
   return request(`/download-jobs/${jobId}/retry`, { method: 'POST' });
 }

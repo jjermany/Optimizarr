@@ -35,10 +35,12 @@ import {
   importReviewedDownload,
   login as loginRequest,
   logout as logoutRequest,
+  pauseDownloadJob,
   pauseJob,
   pauseQueue,
   purgeHistory,
   requeueJob,
+  resumeDownloadJob,
   resumeJob,
   resumeQueue,
   retryDownloadJob,
@@ -222,6 +224,7 @@ export default function App() {
   const onRefreshLogs = useEventCallback((options) => refreshLogs(options));
   const onJobAction = useEventCallback((action, jobId) => handleJobAction(action, jobId));
   const onCancelDownloadJob = useEventCallback((jobId) => handleCancelDownloadJob(jobId));
+  const onPauseDownloadJob = useEventCallback((action, jobId) => handlePauseDownloadJob(action, jobId));
   const onRetryDownloadJob = useEventCallback((jobId) => handleRetryDownloadJob(jobId));
   const onEncodeDownloadJob = useEventCallback((jobId) => handleEncodeDownloadJob(jobId));
   const onReviewDownloadJob = useEventCallback((action, jobId, selectedFilePath) => handleReviewDownloadJob(action, jobId, selectedFilePath));
@@ -1681,6 +1684,24 @@ export default function App() {
     }
   }
 
+  async function handlePauseDownloadJob(action, jobId) {
+    if (pendingDownloadActions[jobId]) return;
+    setPendingDownloadActions((prev) => ({ ...prev, [jobId]: action }));
+    try {
+      await (action === 'pause' ? pauseDownloadJob : resumeDownloadJob)(jobId);
+      await refreshQueueSnapshot();
+      await refreshLogs();
+    } catch (err) {
+      pushToast(err.message || `Could not ${action} the download.`, 'error');
+    } finally {
+      setPendingDownloadActions((prev) => {
+        const next = { ...prev };
+        delete next[jobId];
+        return next;
+      });
+    }
+  }
+
   async function handleRetryDownloadJob(jobId) {
     if (pendingDownloadActions[jobId]) return;
     setPendingDownloadActions((prev) => ({ ...prev, [jobId]: 'retry' }));
@@ -2035,6 +2056,7 @@ export default function App() {
             pageResetSignal={queuePageResetSignal}
             onJobAction={onJobAction}
             onCancelDownloadJob={onCancelDownloadJob}
+            onPauseDownloadJob={onPauseDownloadJob}
             onRetryDownloadJob={onRetryDownloadJob}
             onEncodeDownloadJob={onEncodeDownloadJob}
             onReviewDownloadJob={onReviewDownloadJob}

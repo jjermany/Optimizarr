@@ -17,6 +17,13 @@ describe('resolveRowAction', () => {
     }
   });
 
+  it('pauses what the row is on: the download, not an encode of the same file', () => {
+    const downloading = rowOf([job('queued')], [download('downloading', inClient)]);
+    expect(resolveRowAction('pause', downloading).command).toEqual({ type: 'pauseDownload', action: 'pause', id: 2 });
+    expect(resolveRowAction('resume', rowOf([], [download('paused', inClient)])).command).toEqual({ type: 'pauseDownload', action: 'resume', id: 2 });
+    expect(resolveRowAction('pause', rowOf([job('running')])).command).toEqual({ type: 'job', action: 'pause', id: 1 });
+  });
+
   it('confirms a stop and offers the search only in a download library', () => {
     const row = rowOf([job('running', { progress_percent: 42 })]);
     const { confirm } = resolveRowAction('stop', row, { downloadEnabled: true });

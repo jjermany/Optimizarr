@@ -924,6 +924,35 @@ def remove_qbt_torrent(s: QBittorrentSettings, torrent_hash: str, *, delete_file
         return False
 
 
+def set_qbt_torrent_paused(s: QBittorrentSettings, torrent_hash: str, *, paused: bool) -> bool:
+    """Pause or resume one unfinished torrent. Returns True when qBittorrent confirmed it."""
+    hash_lower = str(torrent_hash or '').strip().lower()
+    # Web API 2.11 (qBittorrent 5) renamed pause/resume to stop/start.
+    names = ('stop', 'pause') if paused else ('start', 'resume')
+    try:
+        client = _qbt_session(s)
+        info = _qbt_torrent_info(client, hash_lower)
+        # The call also takes "all" and lists of hashes: only go on for a hash
+        # that names exactly the torrent qBittorrent just returned.
+        if info is None or str(info.get('hash') or '').lower() != hash_lower:
+            return False
+        progress = _as_number(info.get('progress'))
+        if progress is None or progress >= 1.0 or str(info.get('state') or '') in _QBT_COMPLETE_STATES:
+            logger.info('qBittorrent: not pausing or resuming torrent %s; it has finished downloading', hash_lower)
+            return False
+        for name in names:
+            resp = client.post(f'/api/v2/torrents/{name}', data={'hashes': hash_lower})
+            if resp.status_code != 404:
+                break
+        resp.raise_for_status()
+        return True
+    except Exception as exc:
+        logger.warning(
+            'qBittorrent: failed to %s torrent %s: %s', 'pause' if paused else 'resume', hash_lower, type(exc).__name__,
+        )
+        return False
+
+
 def remove_finished_qbt_seed(
     s: QBittorrentSettings,
     torrent_hash: str,
@@ -1868,6 +1897,23 @@ def remove_sab_job(s: SabnzbdSettings, nzo_id: str, *, delete_files: bool = Fals
         return True
     except Exception as exc:
         logger.warning('SABnzbd: failed to remove NZO %s: %s', nzo_id, exc)
+        return False
+
+
+def set_sab_job_paused(s: SabnzbdSettings, nzo_id: str, *, paused: bool) -> bool:
+    """Pause or resume one job in the SABnzbd queue. Returns True when SABnzbd confirmed it."""
+    nzo = str(nzo_id or '').strip()
+    name = 'pause' if paused else 'resume'
+    try:
+        slots = _sab_api(s, mode='queue')['queue'].get('slots') or []
+        # The call also takes a list of ids: only go on for exactly one job.
+        if not nzo or sum(str(slot.get('nzo_id') or '').strip() == nzo for slot in slots) != 1:
+            return False
+        payload = _sab_api(s, mode='queue', name=name, value=nzo)
+        # Unlike elsewhere, an answer without a status does not confirm anything.
+        return isinstance(payload, dict) and 'status' in payload and _sab_call_succeeded(payload)
+    except Exception as exc:
+        logger.warning('SABnzbd: failed to %s NZO %s: %s', name, nzo, type(exc).__name__)
         return False
 
 

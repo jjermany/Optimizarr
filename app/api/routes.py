@@ -2993,6 +2993,93 @@ def cancel_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Ses
     return DownloadJobResponse.from_orm(dj)
 
 
+def _set_download_job_paused(db: Session, job_id: int, *, paused: bool) -> DownloadJobResponse:
+    from datetime import datetime as _dt
+    from app.services import download_monitor_service as _dms
+
+    dj = db.query(DownloadJob).filter(DownloadJob.id == job_id).first()
+    if not dj:
+        raise HTTPException(status_code=404, detail='Download job not found')
+    verb = 'pause' if paused else 'resume'
+    allowed = (
+        [DownloadJobStatus.queued.value, DownloadJobStatus.downloading.value, DownloadJobStatus.stalled.value]
+        if paused
+        else [DownloadJobStatus.paused.value]
+    )
+    if dj.status not in allowed or not dj.download_hash or dj.client_type not in {'qbittorrent', 'sabnzbd'}:
+        raise HTTPException(
+            status_code=409,
+            detail='Only a queued, downloading or stalled download can be paused' if paused else 'Only a paused download can be resumed',
+        )
+
+    is_qbt = dj.client_type == 'qbittorrent'
+    client_name = 'qBittorrent' if is_qbt else 'SABnzbd'
+    qbt = download_client_service.get_or_create_qbt_settings(db)
+    sab = download_client_service.get_or_create_sab_settings(db)
+    if not (qbt if is_qbt else sab).enabled:
+        raise HTTPException(status_code=409, detail=f'{client_name} is turned off in Settings')
+    download_hash = dj.download_hash
+    status = download_client_service.get_download_status(dj.client_type, qbt, sab, download_hash)
+    if status.get('status_unavailable'):
+        raise HTTPException(status_code=502, detail=f'{client_name} could not be read, so nothing was changed')
+    if status.get('not_found'):
+        raise HTTPException(status_code=409, detail=f'This download is no longer in {client_name}')
+    if (
+        any(status.get(flag) for flag in ('is_complete', 'is_moving', 'is_repairing', 'is_unpacking', 'is_failed'))
+        or int(status.get('progress_percent') or 0) >= 100
+    ):
+        raise HTTPException(status_code=409, detail=f'This download is no longer transferring in {client_name}')
+    if not _dms._download_job_client_item_is_owned(db, dj, qbt, sab):
+        raise HTTPException(
+            status_code=409, detail=f'Optimizarr can only {verb} downloads it added itself. Use {client_name} for this one',
+        )
+    confirmed = (
+        download_client_service.set_qbt_torrent_paused(qbt, download_hash, paused=paused)
+        if is_qbt
+        else download_client_service.set_sab_job_paused(sab, download_hash, paused=paused)
+    )
+    if not confirmed:
+        raise HTTPException(status_code=502, detail=f'{client_name} did not confirm that it could {verb} this download')
+
+    # Conditional: the monitor may have moved the job on while the client was asked.
+    db.query(DownloadJob).filter(
+        DownloadJob.id == job_id,
+        DownloadJob.download_hash == download_hash,
+        DownloadJob.status.in_(allowed),
+    ).update(
+        {
+            DownloadJob.status: DownloadJobStatus.paused.value if paused else DownloadJobStatus.queued.value,
+            DownloadJob.eta_seconds: None,
+            DownloadJob.download_speed_bps: 0,
+            # The time spent paused does not count towards the download timeout.
+            DownloadJob.download_started_at: _dt.now(timezone.utc),
+        },
+        synchronize_session=False,
+    )
+    db.commit()
+    db.refresh(dj)
+    _dms._publish_download_job(dj)
+    event = 'download_job_paused' if paused else 'download_job_resumed'
+    _record_log_event(
+        db,
+        event,
+        f'Download job {dj.id} was {"paused" if paused else "resumed"}',
+        details={'download_job_id': dj.id, 'status': dj.status, 'source_file_path': dj.source_file_path},
+    )
+    broker.publish_system_event(event, download_job_id=dj.id)
+    return DownloadJobResponse.from_orm(dj)
+
+
+@router.post('/download-jobs/{job_id}/pause', response_model=DownloadJobResponse)
+def pause_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Session = Depends(get_db)) -> DownloadJobResponse:
+    return _set_download_job_paused(db, job_id, paused=True)
+
+
+@router.post('/download-jobs/{job_id}/resume', response_model=DownloadJobResponse)
+def resume_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Session = Depends(get_db)) -> DownloadJobResponse:
+    return _set_download_job_paused(db, job_id, paused=False)
+
+
 @router.delete('/download-jobs', status_code=204)
 def delete_all_download_jobs(_: None = Depends(require_ui_auth), db: Session = Depends(get_db)) -> None:
     """Delete all download jobs regardless of state."""

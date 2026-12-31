@@ -157,8 +157,10 @@ export const QUEUE_DEDUPE_DL_STATUSES = new Set([...ACTIVE_DL_STATUSES, 'complet
 export const LOG_REFRESH_SYSTEM_EVENTS = new Set([
   'all_jobs_aborted',
   'cleanup_summary',
+  'download_job_paused',
   'download_job_removed',
   'download_job_reset',
+  'download_job_resumed',
   'download_job_retried',
   'duplicate_optimized_cleanup_summary',
   'history_purged',
@@ -646,8 +648,10 @@ export const LOG_EVENT_LABELS = {
   job_resumed: 'Job Resumed',
   job_retried: 'Job Retried',
   job_started: 'Job Started',
+  download_job_paused: 'Download Paused',
   download_job_removed: 'Download Removed',
   download_job_reset: 'Download Reset',
+  download_job_resumed: 'Download Resumed',
   download_job_retried: 'Download Retried',
 };
 

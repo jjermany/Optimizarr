@@ -196,6 +196,7 @@ function JobsPage({
   pageResetSignal,
   onJobAction,
   onCancelDownloadJob,
+  onPauseDownloadJob,
   onRetryDownloadJob,
   onEncodeDownloadJob,
   onReviewDownloadJob,
@@ -325,6 +326,7 @@ function JobsPage({
     switch (command.type) {
       case 'job': return onJobAction(command.action, command.id);
       case 'searchAgain': return onCancelDownloadJob(command.id);
+      case 'pauseDownload': return onPauseDownloadJob(command.action, command.id);
       case 'retryDownload': return onRetryDownloadJob(command.id);
       case 'encodeInstead': return onEncodeDownloadJob(command.id);
       case 'deleteFile': return onDeleteDownloadedFile(command.id, command.retry);

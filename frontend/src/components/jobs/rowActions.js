@@ -170,7 +170,10 @@ function remove(row) {
 
 /** The command or the confirmation behind one of the buttons fileLifecycle() put on a row. */
 export function resolveRowAction(actionKey, row, { downloadEnabled = false } = {}) {
-  const { job, route } = row;
+  const { job, downloadJob, route } = row;
+  if (route === 'download' && ['pause', 'resume'].includes(actionKey)) {
+    return { command: { type: 'pauseDownload', action: actionKey, id: downloadJob.id } };
+  }
   switch (actionKey) {
     case 'pause': return { command: { type: 'job', action: 'pause', id: job.id } };
     case 'resume':

@@ -58,6 +58,13 @@ describe('JobsPage', () => {
     expect(html).toContain('Show all 8');
   });
 
+  it('puts Pause on a download in the client and Resume on a paused one, with the usual pending text', () => {
+    const inClient = { id: 9, library_id: 1, source_file_path: '/m/Up (2009).mkv', progress_percent: 40, download_hash: 'abc', client_type: 'qbittorrent' };
+    expect(page({ downloadJobs: [{ ...inClient, status: 'downloading' }] })).toContain('>Pause</button>');
+    expect(page({ downloadJobs: [{ ...inClient, status: 'paused' }] })).toContain('>Resume</button>');
+    expect(page({ downloadJobs: [{ ...inClient, status: 'downloading' }], pendingDownloadActions: { 9: 'pause' } })).toContain('Working…');
+  });
+
   it('says when the queue is empty', () => {
     expect(page()).toContain('The queue is empty.');
   });

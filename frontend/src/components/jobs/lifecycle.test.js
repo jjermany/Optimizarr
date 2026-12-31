@@ -38,6 +38,19 @@ describe('fileLifecycle for a download', () => {
     expect(keys(life)).toEqual(actions);
   });
 
+  it('can pause and resume a download once it is in the client', () => {
+    const inClient = { download_hash: 'abc', client_type: 'sabnzbd' };
+    for (const status of ['queued', 'downloading', 'stalled']) {
+      expect(keys(fileLifecycle({ downloadJob: download(status, inClient) })), status).toEqual(['pause', 'stop', 'retry']);
+    }
+    const paused = fileLifecycle({ downloadJob: download('paused', inClient) });
+    expect(keys(paused)).toEqual(['resume', 'stop', 'retry']);
+    expect(paused.note.text).toBe('Paused in SABnzbd.');
+    for (const status of ['checking', 'repairing', 'unpacking', 'moving', 'importing']) {
+      expect(keys(fileLifecycle({ downloadJob: download(status, inClient) })), status).toEqual(['stop', 'retry']);
+    }
+  });
+
   it('shows progress, speed, time left, client and indexer while downloading', () => {
     const life = fileLifecycle({
       downloadJob: download('downloading', {

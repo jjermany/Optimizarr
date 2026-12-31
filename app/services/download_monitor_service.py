@@ -889,6 +889,9 @@ def _cleanup_stale_qbt_torrents(db: Session, qbt, *, force: bool = False) -> int
     _last_qbt_strike_cleanup_monotonic = now_monotonic
 
     active_jobs_by_hash = _active_qbt_download_jobs_by_hash(db)
+    paused_hashes = {
+        torrent_hash for torrent_hash, dj in active_jobs_by_hash.items() if dj.status == DownloadJobStatus.paused.value
+    }
     seen_hashes: set[str] = set()
     removed = 0
     for torrent in download_client_service.get_all_qbt_torrents(qbt):
@@ -897,6 +900,12 @@ def _cleanup_stale_qbt_torrents(db: Session, qbt, *, force: bool = False) -> int
             continue
         seen_hashes.add(torrent_hash)
         strike_rule = _qbt_torrent_strike_reason(torrent, settings)
+        if torrent_hash in paused_hashes or (
+            torrent_hash in active_jobs_by_hash
+            and download_client_service.qbt_state_flags(str(torrent.get('state') or ''))['is_paused']
+        ):
+            # Paused on purpose, not stuck.
+            strike_rule = None
         if strike_rule and not ownership.qbt_torrent_is_owned(db, qbt, torrent):
             strike_rule = None
         if not strike_rule:
