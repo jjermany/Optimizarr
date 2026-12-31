@@ -2070,8 +2070,8 @@ export default function App() {
       <div className="mx-auto max-w-7xl space-y-5">
 
         {/* Header */}
-        <header className="relative overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900/75 px-5 py-4 shadow-2xl shadow-slate-950/60 backdrop-blur-sm">
-          <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-cyan-500/10 via-transparent to-sky-400/10" />
+        <header className="relative overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900/75 px-5 py-4 shadow-2xl shadow-slate-950/60 backdrop-blur-xs">
+          <div className="pointer-events-none absolute inset-0 bg-linear-to-r from-cyan-500/10 via-transparent to-sky-400/10" />
           <div className="relative flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
             <div className="min-w-0">
               <div className="flex items-center gap-3">
@@ -2111,7 +2111,7 @@ export default function App() {
                 aria-current={activePage === key ? 'page' : undefined}
                 className={`shrink-0 rounded-lg px-2 py-2 text-xs font-medium transition-all duration-200 sm:px-4 sm:text-sm ${
                   activePage === key
-                    ? 'bg-gradient-to-r from-cyan-400 to-sky-400 text-slate-950 shadow-sm shadow-cyan-500/30'
+                    ? 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950 shadow-xs shadow-cyan-500/30'
                     : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-100'
                 }`}
                 onClick={() => navigate(key)}
@@ -2136,7 +2136,7 @@ export default function App() {
             <div
               key={toast.id}
               role={toast.tone === 'error' ? 'alert' : 'status'}
-              className={`animate-slide-in-right pointer-events-auto flex items-start gap-3 rounded-xl border px-4 py-2.5 text-sm shadow-xl backdrop-blur-sm ${
+              className={`animate-slide-in-right pointer-events-auto flex items-start gap-3 rounded-xl border px-4 py-2.5 text-sm shadow-xl backdrop-blur-xs ${
                 toast.tone === 'error'
                   ? 'border-red-700/60 bg-red-950/90 text-red-200'
                   : toast.tone === 'warn'
@@ -2146,11 +2146,11 @@ export default function App() {
                       : 'border-cyan-700/60 bg-slate-900/95 text-cyan-200'
               }`}
             >
-              <span className="min-w-0 flex-1 break-words">{toast.message}</span>
+              <span className="min-w-0 flex-1 wrap-break-word">{toast.message}</span>
               <button
                 type="button"
                 aria-label="Dismiss notification"
-                className="shrink-0 rounded px-1 leading-5 opacity-70 hover:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                className="shrink-0 rounded-sm px-1 leading-5 opacity-70 hover:opacity-100 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-cyan-400"
                 onClick={() => dismissToast(toast.id)}
               >
                 ✕
@@ -2163,7 +2163,7 @@ export default function App() {
           <div
             role="status"
             aria-live="polite"
-            className={`fixed left-4 right-4 bottom-4 z-40 rounded-xl border p-4 shadow-2xl backdrop-blur-sm sm:right-auto sm:w-[24rem] ${
+            className={`fixed left-4 right-4 bottom-4 z-40 rounded-xl border p-4 shadow-2xl backdrop-blur-xs sm:right-auto sm:w-[24rem] ${
               pinnedOperation.tone === 'error'
                 ? 'border-red-700/70 bg-red-950/95 text-red-100'
                 : pinnedOperation.tone === 'success'

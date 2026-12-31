@@ -642,7 +642,7 @@ export function logMatchesSearch(log, search) {
 
 export function logSeverityRowClass(severity) {
   const normalized = String(severity ?? '').toLowerCase();
-  if (normalized === 'error' || normalized === 'critical') return 'border-l-red-500/80 bg-red-950/[0.08]';
+  if (normalized === 'error' || normalized === 'critical') return 'border-l-red-500/80 bg-red-950/8';
   if (normalized === 'warning' || normalized === 'warn') return 'border-l-amber-400/80 bg-amber-950/[0.07]';
   if (normalized === 'success') return 'border-l-emerald-400/80 bg-emerald-950/[0.07]';
   return 'border-l-cyan-400/55';

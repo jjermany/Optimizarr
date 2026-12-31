@@ -96,7 +96,7 @@ function DownloadProgress({ job, compact = false }) {
   const progress = Math.max(0, Math.min(100, Number(job.progress_percent) || 0));
   const known = hasObservedDownloadProgress(job);
   return (
-    <div className={compact ? 'min-h-[2.5rem]' : 'min-h-[2.25rem]'}>
+    <div className={compact ? 'min-h-10' : 'min-h-9'}>
       <div
         role="progressbar"
         aria-label="Download progress"
@@ -107,9 +107,9 @@ function DownloadProgress({ job, compact = false }) {
         className={`${compact ? 'w-24 md:w-32' : 'w-full'} h-1.5 overflow-hidden rounded-full bg-slate-700`}
       >
         {known ? (
-          <div className="h-full rounded-full bg-gradient-to-r from-violet-500 to-violet-400 transition-[width] duration-300" style={{ width: `${progress}%` }} />
+          <div className="h-full rounded-full bg-linear-to-r from-violet-500 to-violet-400 transition-[width] duration-300" style={{ width: `${progress}%` }} />
         ) : (
-          <div className="progress-indeterminate h-full w-1/3 rounded-full bg-gradient-to-r from-violet-500/40 via-violet-300 to-violet-500/40" />
+          <div className="progress-indeterminate h-full w-1/3 rounded-full bg-linear-to-r from-violet-500/40 via-violet-300 to-violet-500/40" />
         )}
       </div>
       <div className="mt-1.5 text-xs text-slate-500">{known ? `${progress}%` : 'Connecting…'}</div>
@@ -242,7 +242,7 @@ const QueueDownloadCard = memo(function QueueDownloadCard({ dj, libName, actionP
   const indexerLabel = dj.indexer_name || (dj.indexer_id != null ? `Indexer #${dj.indexer_id}` : null);
   const statusLabel = dj.status === 'searching' && retryLabel ? 'retrying' : dj.status.replace(/_/g, ' ');
   return (
-    <div className="rounded-2xl border border-slate-700/80 bg-gradient-to-br from-slate-900/90 to-slate-900/65 p-3.5 shadow-lg shadow-slate-950/30">
+    <div className="rounded-2xl border border-slate-700/80 bg-linear-to-br from-slate-900/90 to-slate-900/65 p-3.5 shadow-lg shadow-slate-950/30">
       <div className="mb-2 flex items-center justify-between">
         <span className="rounded-full border border-slate-700 bg-slate-900/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-400">Download</span>
         <span className="rounded-full border border-slate-700 bg-slate-900/80 px-2 py-0.5 text-[10px] text-slate-400">ID {dj.id}</span>
@@ -257,7 +257,7 @@ const QueueDownloadCard = memo(function QueueDownloadCard({ dj, libName, actionP
         <span>{year ?? '—'}</span>
         <span>{libName}</span>
       </div>
-      <div className="mt-2.5 flex min-h-[2.75rem] flex-wrap content-start items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+      <div className="mt-2.5 flex min-h-11 flex-wrap content-start items-center gap-x-3 gap-y-1 text-xs text-slate-500">
         {showEta && <span>ETA: {etaLabel}</span>}
         {dj.status === 'queued' && <span>Elapsed: waiting</span>}
         {dj.status === 'paused' && <span>Elapsed: paused</span>}
@@ -314,7 +314,7 @@ const QueueEncodeCard = memo(function QueueEncodeCard({ job, libName, actionPend
   const jobModeLabel = downloadEnabled ? 'Auto' : 'Encode';
   const jobStatusLabel = queueWaitingForRoute ? 'awaiting download route' : job.status;
   return (
-    <div className="rounded-2xl border border-slate-700/80 bg-gradient-to-br from-slate-900/90 to-slate-900/65 p-3.5 shadow-lg shadow-slate-950/30">
+    <div className="rounded-2xl border border-slate-700/80 bg-linear-to-br from-slate-900/90 to-slate-900/65 p-3.5 shadow-lg shadow-slate-950/30">
       <div className="mb-2 flex items-center justify-between">
         <span className={`rounded-full border bg-slate-900/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.16em] ${downloadEnabled ? 'border-cyan-500/40 text-cyan-300' : 'border-slate-700 text-slate-400'}`}>{jobModeLabel}</span>
         <span className="rounded-full border border-slate-700 bg-slate-900/80 px-2 py-0.5 text-[10px] text-slate-400">ID {job.id}</span>
@@ -369,7 +369,7 @@ const QueueEncodeCard = memo(function QueueEncodeCard({ job, libName, actionPend
       {djIsActive && activeDj.status === 'importing' && <p className="mt-2.5 text-xs text-violet-400">Importing…</p>}
       <div className="mt-2.5">
         <div className="h-1.5 w-full rounded-full bg-slate-700">
-          <div className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-cyan-400 transition-all duration-500" style={{ width: `${progress}%` }} />
+          <div className="h-full rounded-full bg-linear-to-r from-cyan-500 to-cyan-400 transition-all duration-500" style={{ width: `${progress}%` }} />
         </div>
         <div className="mt-1 text-xs text-slate-500">{progress}%</div>
       </div>
@@ -434,7 +434,7 @@ const QueueDownloadRow = memo(function QueueDownloadRow({ dj, libName, actionPen
       <td className="hidden px-4 py-2.5 align-top text-sm text-slate-400 lg:table-cell">{year ?? '—'}</td>
       <td className="hidden px-4 py-2.5 align-top text-sm text-slate-400 lg:table-cell">{libName}</td>
       <td className="px-4 py-2.5 align-top text-sm">
-        <div className="min-h-[4.5rem]">
+        <div className="min-h-18">
         <div className="flex items-center gap-1.5">
           {['checking', 'searching'].includes(dj.status) && <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />}
           {dj.status === 'repairing' && <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />}
@@ -602,7 +602,7 @@ const QueueEncodeRow = memo(function QueueEncodeRow({ job, libName, actionPendin
           <>
             <span className={job.hwaccel_used ? 'font-medium text-cyan-400' : ''}>{job.encoder_used}</span>
             {job.hwaccel_used && (
-              <span className="ml-1.5 rounded bg-cyan-900/50 px-1.5 py-0.5 text-cyan-300">HW</span>
+              <span className="ml-1.5 rounded-sm bg-cyan-900/50 px-1.5 py-0.5 text-cyan-300">HW</span>
             )}
           </>
         ) : (
@@ -612,7 +612,7 @@ const QueueEncodeRow = memo(function QueueEncodeRow({ job, libName, actionPendin
       <td className="px-4 py-2.5 align-top">
         <div className="h-1.5 w-24 rounded-full bg-slate-700 md:w-32">
           <div
-            className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-cyan-400 transition-all duration-500"
+            className="h-full rounded-full bg-linear-to-r from-cyan-500 to-cyan-400 transition-all duration-500"
             style={{ width: `${progress}%` }}
           />
         </div>
@@ -678,7 +678,7 @@ const HistoryDownloadCard = memo(function HistoryDownloadCard({ dj, libName, act
   const title = getDisplayTitle(dj.source_file_path);
   const completedDate = formatHistoryCompletedAt(dj.completed_at);
   return (
-    <div className="rounded-2xl border border-slate-700/80 bg-gradient-to-br from-slate-900/90 to-slate-900/65 p-3.5 shadow-lg shadow-slate-950/30">
+    <div className="rounded-2xl border border-slate-700/80 bg-linear-to-br from-slate-900/90 to-slate-900/65 p-3.5 shadow-lg shadow-slate-950/30">
       <div className="mb-2 flex items-center justify-between">
         <HistoryTypeBadge type="download" clientType={dj.client_type} />
         <span className="rounded-full border border-slate-700 bg-slate-900/80 px-2 py-0.5 text-[10px] text-slate-400">ID {dj.id}</span>
@@ -729,7 +729,7 @@ const HistoryEncodeCard = memo(function HistoryEncodeCard({ job, libName, action
   const completedDate = formatHistoryCompletedAt(job.completed_at);
   const encodeDuration = formatElapsed(job.encode_duration_seconds);
   return (
-    <div className="rounded-2xl border border-slate-700/80 bg-gradient-to-br from-slate-900/90 to-slate-900/65 p-3.5 shadow-lg shadow-slate-950/30">
+    <div className="rounded-2xl border border-slate-700/80 bg-linear-to-br from-slate-900/90 to-slate-900/65 p-3.5 shadow-lg shadow-slate-950/30">
       <div className="mb-2 flex items-center justify-between">
         <HistoryTypeBadge
           type="encode"
@@ -860,7 +860,7 @@ const HistoryEncodeRow = memo(function HistoryEncodeRow({ job, libName, actionPe
           <>
             <span className={job.hwaccel_used ? 'font-medium text-cyan-400' : ''}>{job.encoder_used}</span>
             {job.hwaccel_used && (
-              <span className="ml-1.5 rounded bg-cyan-900/50 px-1.5 py-0.5 text-cyan-300">HW</span>
+              <span className="ml-1.5 rounded-sm bg-cyan-900/50 px-1.5 py-0.5 text-cyan-300">HW</span>
             )}
           </>
         ) : (
@@ -1165,7 +1165,7 @@ function JobsPage({
     <section className="animate-fade-in space-y-5">
 
       {/* Queue / History tab card */}
-      <div className="overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900/75 shadow-2xl shadow-slate-950/45 backdrop-blur-sm">
+      <div className="overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900/75 shadow-2xl shadow-slate-950/45 backdrop-blur-xs">
         <div className="border-b border-slate-700/70 px-5 py-3">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -1201,7 +1201,7 @@ function JobsPage({
               tabIndex={jobsView === 'queue' ? 0 : -1}
               aria-selected={jobsView === 'queue'}
               onClick={() => setJobsView('queue')}
-              className={`flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-all duration-200 ${jobsView === 'queue' ? 'bg-gradient-to-r from-cyan-400 to-sky-400 text-slate-950 shadow-sm shadow-cyan-500/30' : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'}`}
+              className={`flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-all duration-200 ${jobsView === 'queue' ? 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950 shadow-xs shadow-cyan-500/30' : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'}`}
             >
               Queue
               <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${jobsView === 'queue' ? 'bg-slate-950/30 text-slate-900' : 'bg-slate-700 text-slate-300'}`}>{queueCount}</span>
@@ -1213,7 +1213,7 @@ function JobsPage({
               tabIndex={jobsView === 'history' ? 0 : -1}
               aria-selected={jobsView === 'history'}
               onClick={() => setJobsView('history')}
-              className={`flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-all duration-200 ${jobsView === 'history' ? 'bg-gradient-to-r from-cyan-400 to-sky-400 text-slate-950 shadow-sm shadow-cyan-500/30' : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'}`}
+              className={`flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-all duration-200 ${jobsView === 'history' ? 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950 shadow-xs shadow-cyan-500/30' : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'}`}
             >
               History
               <span
@@ -1241,7 +1241,7 @@ function JobsPage({
                     type="button"
                     aria-label="Clear queue search"
                     onClick={() => { setQueueSearch(''); setJobsPage(1); }}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-xs font-semibold text-slate-400 transition-colors hover:text-slate-100"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded-sm p-0.5 text-xs font-semibold text-slate-400 transition-colors hover:text-slate-100"
                   >
                     <span aria-hidden="true">×</span>
                   </button>
@@ -1263,10 +1263,10 @@ function JobsPage({
               </Btn>
               {/* Bulk actions are grouped and ordered from least to most destructive. */}
               <details className="group relative">
-                <summary className="cursor-pointer list-none rounded-xl border border-slate-600/80 bg-slate-800/70 px-3 py-1.5 text-xs font-semibold text-slate-200 transition-colors hover:bg-slate-700/70 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400">
+                <summary className="cursor-pointer list-none rounded-xl border border-slate-600/80 bg-slate-800/70 px-3 py-1.5 text-xs font-semibold text-slate-200 transition-colors hover:bg-slate-700/70 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-cyan-400">
                   Bulk actions <span aria-hidden="true" className="inline-block transition-transform group-open:rotate-180">▾</span>
                 </summary>
-                <div className="absolute left-0 z-20 mt-2 w-72 space-y-2 rounded-xl border border-slate-700 bg-slate-900/95 p-3 shadow-2xl shadow-black/50 backdrop-blur-sm">
+                <div className="absolute left-0 z-20 mt-2 w-72 space-y-2 rounded-xl border border-slate-700 bg-slate-900/95 p-3 shadow-2xl shadow-black/50 backdrop-blur-xs">
                   <div>
                     <Btn size="sm" variant="secondary" className="w-full" disabled={queuedEncodeCount === 0} onClick={onCancelAllQueued}>Cancel queued encodes ({queuedEncodeCount})</Btn>
                     <p className="mt-1 text-[11px] text-slate-400">Removes encodes that haven't started. Running encodes and downloads continue.</p>
@@ -1306,7 +1306,7 @@ function JobsPage({
                     }}
                     className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-all duration-200 ${
                       historyTypeFilter === value
-                        ? 'bg-slate-800 text-slate-100 shadow-sm shadow-slate-950/40'
+                        ? 'bg-slate-800 text-slate-100 shadow-xs shadow-slate-950/40'
                         : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'
                     }`}
                   >
@@ -1384,7 +1384,7 @@ function JobsPage({
             </div>
             <div className="hidden xl:block">
               <table className="w-full table-fixed divide-y divide-slate-800">
-                <thead className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-sm">
+                <thead className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-xs">
                   <tr>
                     <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400 2xl:table-cell">ID</th>
                     <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400">Title</th>
@@ -1449,7 +1449,7 @@ function JobsPage({
                         aria-current={jobsPage === item ? 'page' : undefined}
                         aria-label={`Queue page ${item}`}
                         onClick={() => setJobsPage(item)}
-                        className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-all duration-150 ${jobsPage === item ? 'bg-gradient-to-r from-cyan-400 to-sky-400 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                        className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-all duration-150 ${jobsPage === item ? 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
                       >
                         {item}
                       </button>
@@ -1497,7 +1497,7 @@ function JobsPage({
             </div>
             <div className="hidden xl:block">
               <table className="w-full table-fixed divide-y divide-slate-800">
-                <thead className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-sm">
+                <thead className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-xs">
                   <tr>
                     <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400">Type</th>
                     <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400 2xl:table-cell">ID</th>
@@ -1559,7 +1559,7 @@ function JobsPage({
                         aria-current={historyPage === item ? 'page' : undefined}
                         aria-label={`History page ${item}`}
                         onClick={() => setHistoryPage(item)}
-                        className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-all duration-150 ${historyPage === item ? 'bg-gradient-to-r from-cyan-400 to-sky-400 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                        className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-all duration-150 ${historyPage === item ? 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
                       >
                         {item}
                       </button>

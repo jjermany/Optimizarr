@@ -873,7 +873,7 @@ function SettingsPage({
               </div>
               <FormField label="Recipient Emails" hint="Comma or newline separated." span2>
                 <textarea
-                  className="w-full rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-2 text-sm text-slate-100 outline-none transition-all duration-150 focus:border-cyan-500/70 focus:ring-1 focus:ring-cyan-500/30"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-2 text-sm text-slate-100 outline-hidden transition-all duration-150 focus:border-cyan-500/70 focus:ring-1 focus:ring-cyan-500/30"
                   rows={3}
                   value={notificationSettings.to_emails.join(', ')}
                   onChange={(e) => setNotificationSettings((prev) => ({
@@ -1230,7 +1230,7 @@ function SettingsPage({
                 onChange={(e) => setSabSettings((prev) => ({ ...prev, category: e.target.value }))}
                 placeholder="optimizarr"
               />
-              <p className="break-words text-xs text-slate-400">Finished downloads are removed from SABnzbd automatically after import.</p>
+              <p className="wrap-break-word text-xs text-slate-400">Finished downloads are removed from SABnzbd automatically after import.</p>
             </FormField>
           </div>
           <div className="mt-5 flex flex-wrap gap-3">
@@ -1290,7 +1290,7 @@ function SettingsPage({
             <div className="space-y-1">
               {plexLibraries.map((section) => (
                 <div key={section.id} className="flex items-center gap-2 rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-2 text-sm">
-                  <span className="rounded bg-slate-700 px-1.5 py-0.5 text-xs font-mono text-slate-300">{section.id}</span>
+                  <span className="rounded-sm bg-slate-700 px-1.5 py-0.5 text-xs font-mono text-slate-300">{section.id}</span>
                   <span className="text-slate-200">{section.name}</span>
                   <span className="ml-auto text-xs text-slate-500">{section.type}</span>
                 </div>

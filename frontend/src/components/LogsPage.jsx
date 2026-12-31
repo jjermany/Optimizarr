@@ -111,7 +111,7 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
               role="tab"
               aria-selected={logsView === view.id}
               onClick={() => chooseLogsView(view.id)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-all duration-150 ${logsView === view.id ? 'bg-gradient-to-r from-cyan-400 to-sky-400 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-all duration-150 ${logsView === view.id ? 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
             >
               {view.label}
             </button>
@@ -181,7 +181,7 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
                         {formatLogEventType(log.event_type)}
                       </span>
                       <div className="min-w-0">
-                        <p className="break-words text-sm leading-5 text-slate-100">{log.message}</p>
+                        <p className="wrap-break-word text-sm leading-5 text-slate-100">{log.message}</p>
                         {detailEntries.length > 0 && (
                           <dl className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] leading-5 text-slate-400">
                             {detailEntries.map(([key, value]) => (
@@ -216,7 +216,7 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
                   key={pageNum}
                   type="button"
                   onClick={() => setLogsPage(pageNum)}
-                  className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-all duration-150 ${logsPage === pageNum ? 'bg-gradient-to-r from-cyan-400 to-sky-400 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-all duration-150 ${logsPage === pageNum ? 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
                 >
                   {pageNum}
                 </button>

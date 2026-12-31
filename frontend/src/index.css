@@ -1,8 +1,51 @@
-@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&display=swap')
+layer(base);
 
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import 'tailwindcss';
+
+@theme {
+  --animate-slide-in-right: slideInRight 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+  --animate-fade-in: fadeIn 0.2s ease-out;
+
+  @keyframes slideInRight {
+    0% {
+      transform: translateX(110%);
+      opacity: 0;
+    }
+    100% {
+      transform: translateX(0);
+      opacity: 1;
+    }
+  }
+  @keyframes fadeIn {
+    0% {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+    100% {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+}
+
+/*
+  The default border color has changed to `currentcolor` in Tailwind CSS v4,
+  so we've added these compatibility styles to make sure everything still
+  looks the same as it did with Tailwind CSS v3.
+
+  If we ever want to remove these styles, we need to add an explicit border
+  color utility to any element that depends on these defaults.
+*/
+@layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-gray-200, currentcolor);
+  }
+}
 
 html, body, #root {
   min-height: 100%;
@@ -51,7 +94,7 @@ body {
 }
 
 *:focus-visible {
-  @apply outline-none ring-2 ring-cyan-400/70 ring-offset-2 ring-offset-slate-950;
+  @apply outline-hidden ring-2 ring-cyan-400/70 ring-offset-2 ring-offset-slate-950;
 }
 
 /* Smooth scrollbar */
@@ -71,7 +114,7 @@ body {
 
 /* Form inputs */
 input[type='checkbox'] {
-  @apply h-4 w-4 rounded accent-cyan-400 cursor-pointer;
+  @apply h-4 w-4 rounded-sm accent-cyan-400 cursor-pointer;
 }
 input[type='radio'] {
   @apply accent-cyan-400 cursor-pointer;

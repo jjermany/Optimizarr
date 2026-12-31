@@ -4,8 +4,8 @@ import { fetchDirs } from '../api';
 
 export function SectionCard({ children, className = '' }) {
   return (
-    <div className={`relative min-w-0 overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900/72 p-5 shadow-xl shadow-slate-950/45 backdrop-blur-sm ${className}`}>
-      <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-white/[0.03] via-transparent to-transparent" />
+    <div className={`relative min-w-0 overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900/72 p-5 shadow-xl shadow-slate-950/45 backdrop-blur-xs ${className}`}>
+      <div className="pointer-events-none absolute inset-0 bg-linear-to-b from-white/3 via-transparent to-transparent" />
       {children}
     </div>
   );
@@ -79,7 +79,7 @@ export function FormField({ label, hint, error, children, span2 = false }) {
   return (
     <label className={`flex flex-col gap-1.5 ${span2 ? 'md:col-span-2' : ''}`}>
       <span className="text-sm font-medium text-slate-200">{label}</span>
-      {hint && <p className="break-words text-xs text-slate-400">{hint}</p>}
+      {hint && <p className="wrap-break-word text-xs text-slate-400">{hint}</p>}
       {children}
       {error && <p className="text-xs text-red-400">{error}</p>}
     </label>
@@ -95,7 +95,7 @@ function defaultWidth(className) {
 export function TextInput({ className = '', ...props }) {
   return (
     <input
-      className={`${defaultWidth(className)}rounded-xl border border-slate-600/80 bg-slate-900/80 px-3 py-2 text-sm text-slate-100 placeholder-slate-500/90 shadow-inner shadow-black/20 outline-none transition-all duration-150 focus:border-cyan-400/70 focus:bg-slate-900 ${className}`}
+      className={`${defaultWidth(className)}rounded-xl border border-slate-600/80 bg-slate-900/80 px-3 py-2 text-sm text-slate-100 placeholder-slate-500/90 shadow-inner shadow-black/20 outline-hidden transition-all duration-150 focus:border-cyan-400/70 focus:bg-slate-900 ${className}`}
       {...props}
     />
   );
@@ -104,7 +104,7 @@ export function TextInput({ className = '', ...props }) {
 export function SelectInput({ children, className = '', ...props }) {
   return (
     <select
-      className={`${defaultWidth(className)}rounded-xl border border-slate-600/80 bg-slate-900/80 px-3 py-2 text-sm text-slate-100 shadow-inner shadow-black/20 outline-none transition-all duration-150 focus:border-cyan-400/70 focus:bg-slate-900 ${className}`}
+      className={`${defaultWidth(className)}rounded-xl border border-slate-600/80 bg-slate-900/80 px-3 py-2 text-sm text-slate-100 shadow-inner shadow-black/20 outline-hidden transition-all duration-150 focus:border-cyan-400/70 focus:bg-slate-900 ${className}`}
       {...props}
     >
       {children}
@@ -113,20 +113,20 @@ export function SelectInput({ children, className = '', ...props }) {
 }
 
 export function Btn({ variant = 'primary', size = 'md', className = '', children, ...props }) {
-  const base = 'inline-flex items-center justify-center rounded-xl font-semibold transition-all duration-150 focus:outline-none focus:ring-2 focus:ring-offset-1 focus:ring-offset-slate-950 disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.98]';
+  const base = 'inline-flex items-center justify-center rounded-xl font-semibold transition-all duration-150 focus:outline-hidden focus:ring-2 focus:ring-offset-1 focus:ring-offset-slate-950 disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.98]';
   const sizes = {
     sm: 'px-3 py-1.5 text-xs',
     md: 'px-4 py-2 text-sm',
     lg: 'px-5 py-2.5 text-sm',
   };
   const variants = {
-    primary: 'bg-gradient-to-r from-cyan-400 to-sky-400 text-slate-950 shadow-lg shadow-cyan-950/40 hover:from-cyan-300 hover:to-sky-300 focus:ring-cyan-400',
-    danger: 'bg-gradient-to-r from-rose-600 to-red-500 text-white shadow-lg shadow-rose-950/45 hover:from-rose-500 hover:to-red-400 focus:ring-rose-500',
-    warning: 'bg-gradient-to-r from-amber-400 to-orange-400 text-slate-950 shadow-lg shadow-amber-950/40 hover:from-amber-300 hover:to-orange-300 focus:ring-amber-400',
-    success: 'bg-gradient-to-r from-emerald-400 to-teal-400 text-slate-950 shadow-lg shadow-emerald-950/40 hover:from-emerald-300 hover:to-teal-300 focus:ring-emerald-400',
+    primary: 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950 shadow-lg shadow-cyan-950/40 hover:from-cyan-300 hover:to-sky-300 focus:ring-cyan-400',
+    danger: 'bg-linear-to-r from-rose-600 to-red-500 text-white shadow-lg shadow-rose-950/45 hover:from-rose-500 hover:to-red-400 focus:ring-rose-500',
+    warning: 'bg-linear-to-r from-amber-400 to-orange-400 text-slate-950 shadow-lg shadow-amber-950/40 hover:from-amber-300 hover:to-orange-300 focus:ring-amber-400',
+    success: 'bg-linear-to-r from-emerald-400 to-teal-400 text-slate-950 shadow-lg shadow-emerald-950/40 hover:from-emerald-300 hover:to-teal-300 focus:ring-emerald-400',
     secondary: 'border border-slate-600/80 bg-slate-800/85 text-slate-100 hover:border-slate-500 hover:bg-slate-700/85 focus:ring-slate-500',
-    violet: 'bg-gradient-to-r from-indigo-400 to-cyan-400 text-slate-950 shadow-lg shadow-indigo-950/40 hover:from-indigo-300 hover:to-cyan-300 focus:ring-indigo-400',
-    indigo: 'bg-gradient-to-r from-blue-400 to-indigo-400 text-slate-950 shadow-lg shadow-indigo-950/40 hover:from-blue-300 hover:to-indigo-300 focus:ring-indigo-400',
+    violet: 'bg-linear-to-r from-indigo-400 to-cyan-400 text-slate-950 shadow-lg shadow-indigo-950/40 hover:from-indigo-300 hover:to-cyan-300 focus:ring-indigo-400',
+    indigo: 'bg-linear-to-r from-blue-400 to-indigo-400 text-slate-950 shadow-lg shadow-indigo-950/40 hover:from-blue-300 hover:to-indigo-300 focus:ring-indigo-400',
   };
   return (
     <button type="button" className={`${base} ${sizes[size]} ${variants[variant]} ${className}`} {...props}>
@@ -345,7 +345,7 @@ export function HistoryTypeBadge({ type, clientType = null, encoderUsed = null, 
     >
       <span className="px-2 py-0.5">{isEncode ? 'Encode' : 'Download'}</span>
       {detail && (
-        <span className={`border-l px-1.5 py-0.5 tracking-[0.1em] ${detail.className}`}>
+        <span className={`border-l px-1.5 py-0.5 tracking-widest ${detail.className}`}>
           {detail.label}
         </span>
       )}
@@ -359,7 +359,7 @@ export function Toggle({ checked, onChange, label, ariaLabel }) {
       <div className="relative">
         <input type="checkbox" aria-label={ariaLabel || label} className="peer sr-only" checked={checked} onChange={onChange} />
         <div className={`h-6 w-11 rounded-full border transition-colors duration-200 peer-focus-visible:ring-2 peer-focus-visible:ring-cyan-400 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-slate-900 ${checked ? 'border-cyan-400/70 bg-cyan-500/40' : 'border-slate-600 bg-slate-700/80'}`} />
-        <div className={`absolute top-1 left-1 h-4 w-4 rounded-full bg-white shadow transition-transform duration-200 ${checked ? 'translate-x-5' : 'translate-x-0'}`} />
+        <div className={`absolute top-1 left-1 h-4 w-4 rounded-full bg-white shadow-sm transition-transform duration-200 ${checked ? 'translate-x-5' : 'translate-x-0'}`} />
       </div>
       {label && <span className="text-sm text-slate-200">{label}</span>}
     </label>
@@ -381,7 +381,7 @@ export function StatusDot({ status }) {
   };
   return (
     <div role="status" aria-live="polite" aria-label={`Connection status: ${labels[status] ?? status}`} className="flex items-center gap-2 rounded-full border border-slate-700/70 bg-slate-900/70 px-2.5 py-1">
-      <span className={`inline-block h-2 w-2 rounded-full shadow-sm ${colors[status] ?? colors.connecting} ${status === 'online' ? 'animate-pulse' : ''}`} />
+      <span className={`inline-block h-2 w-2 rounded-full shadow-xs ${colors[status] ?? colors.connecting} ${status === 'online' ? 'animate-pulse' : ''}`} />
       <span className="text-xs text-slate-400">{labels[status] ?? status}</span>
     </div>
   );
@@ -474,7 +474,7 @@ export function DirBrowserModal({ open, initialPath, onSelect, onClose }) {
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs" onClick={onClose}>
       <div
         ref={dialogRef}
         role="dialog"
@@ -493,7 +493,7 @@ export function DirBrowserModal({ open, initialPath, onSelect, onClose }) {
         {/* Current path */}
         <div className="flex items-center gap-2 border-b border-slate-800/60 px-4 py-2">
           {current?.parent && (
-            <button type="button" onClick={() => navigate(current.parent)} className="shrink-0 rounded px-2 py-1 text-xs text-slate-400 hover:bg-slate-800 hover:text-slate-200">
+            <button type="button" onClick={() => navigate(current.parent)} className="shrink-0 rounded-sm px-2 py-1 text-xs text-slate-400 hover:bg-slate-800 hover:text-slate-200">
               ← Up
             </button>
           )}

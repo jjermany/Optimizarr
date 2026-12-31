@@ -130,7 +130,7 @@ function AppLogView({ pushToast, onAuthError }) {
                 <span className="text-slate-500">{entry.time}</span>{' '}
                 <span className={`font-semibold ${appLogLevelTextClass(entry.level)}`}>{entry.level}</span>{' '}
                 <span className="text-slate-500" title={entry.logger}>[{String(entry.logger).split('.').pop()}]</span>{' '}
-                <span className="whitespace-pre-wrap break-words text-slate-100">{entry.message}</span>
+                <span className="whitespace-pre-wrap wrap-break-word text-slate-100">{entry.message}</span>
               </div>
             ))}
           </div>
