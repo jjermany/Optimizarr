@@ -81,6 +81,7 @@ def _download_client_test_defaults(monkeypatch):
     monkeypatch.setattr(download_client_service, 'list_qbt_torrents', _list_qbt_torrents)
     monkeypatch.setattr(download_client_service, 'get_qbt_torrent', _get_qbt_torrent)
     monkeypatch.setattr(download_client_service, 'list_sab_nzo_ids', lambda _sab: set())
+    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _sab, _name: '')
     monkeypatch.setattr(download_client_service, 'get_sab_item_category', lambda _sab, _nzo_id: None)
     monkeypatch.setattr(download_client_service, 'get_sab_item_name', lambda _sab, _nzo_id: None)
     monkeypatch.setattr(download_client_service, 'get_sab_completed_dir', lambda _sab: '/sab/complete')

@@ -89,3 +89,24 @@ def reset_service_runtime_state():
     download_monitor_service._qbt_last_seen_seeding.clear()
     download_monitor_service._last_qbt_remove_completed_monotonic = 0.0
     download_ownership_service.reset_caches()
+
+
+@pytest.fixture(autouse=True)
+def _default_qbt_webapi_version(monkeypatch):
+    """Tests that stub qBittorrent piecemeal get a current Web API version.
+
+    Tests about the version itself put the real function back (see FakeQbittorrent).
+    """
+    from app.services import download_client_service
+
+    monkeypatch.setattr(
+        download_client_service, 'get_qbt_webapi_version', lambda _settings: (2, 11, 2), raising=False,
+    )
+    yield
+    from sqlalchemy import text
+
+    from app.core.database import SessionLocal
+
+    with SessionLocal() as db:
+        db.execute(text('DELETE FROM download_open_submissions'))
+        db.commit()

@@ -18,7 +18,9 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, object_session
 
 from app.core.database import SessionLocal
+from app.core.release_keys import guid_release_key, protect_release_key
 from app.models.download_job import DownloadJob, DownloadJobStatus
+from app.models.download_open_submission import DownloadOpenSubmission
 from app.models.job import Job
 from app.models.library import DownloadQualityProfileEnum, Library, LibraryProfile
 from app.models.settings import QueueSortEnum, Settings
@@ -144,6 +146,12 @@ _last_qbt_one_time_tag_cleanup_monotonic = 0.0
 # job id -> monotonic time of the next attempt to settle what a submission left behind.
 _pending_settle_retry_at: dict[int, float] = {}
 _PENDING_SETTLE_RETRY_SECONDS = 30
+# What is done with the download of a parked submission once it is found:
+# what the action that parked it does to a tracked download.
+PARKED_KEEP = 'keep'        # the job was deleted: the download stays in the client
+PARKED_REMOVE = 'remove'    # the job was reset or cancelled: the download is taken out
+_PARKED_RECHECK_SECONDS = 30
+_QBT_TOO_OLD_RECHECK_SECONDS = 300
 # A download client that could not be read is left alone for this long before
 # it is tried again, so an outage does not turn into repeated indexer searches.
 _CLIENT_UNREADABLE_WAIT_SECONDS = 300
@@ -475,6 +483,7 @@ def _remove_duplicate_unstarted_download_job(db: Session, dj: DownloadJob, block
         blocker.id,
         dj.source_file_path,
     )
+    park_open_submission(db, dj, on_found=PARKED_KEEP)
     db.delete(dj)
     db.commit()
     broker.publish_system_event('download_job_removed', download_job_id=job_id)
@@ -3037,9 +3046,10 @@ def _extract_title_tokens(source_path: str) -> list[str]:
 
 
 def _release_selection_key_from_release(release: dict) -> str:
-    guid = str(release.get('guid') or '').strip()
-    if guid:
-        return f'guid:{guid}'
+    # The GUID itself is never kept: it can be a link with an API key or passkey in it.
+    guid_key = guid_release_key(release.get('guid'))
+    if guid_key:
+        return guid_key
     title = _normalize_release_key(str(release.get('title') or ''))
     if not title:
         return ''
@@ -3067,7 +3077,7 @@ def _load_excluded_protocols(dj: DownloadJob) -> set[str]:
 
 def _release_selection_key_from_job(dj: DownloadJob) -> str:
     if dj.selected_release_key:
-        return str(dj.selected_release_key).strip()
+        return protect_release_key(dj.selected_release_key)
     title = _normalize_release_key(dj.release_name)
     if not title:
         return ''
@@ -3086,7 +3096,7 @@ def _load_failed_release_keys(dj: DownloadJob) -> set[str]:
         return set()
     if not isinstance(payload, list):
         return set()
-    return {str(item).strip() for item in payload if str(item).strip()}
+    return {protect_release_key(item) for item in payload if str(item).strip()}
 
 
 def _client_tracking_grace_active(dj: DownloadJob) -> bool:
@@ -3322,6 +3332,7 @@ def _process_searching_jobs(db: Session) -> None:
     # Releases already handed to a download client are settled on their own,
     # so a job waiting for its client's answer never holds up the others.
     _settle_open_submissions(db, qbt, sab)
+    _settle_parked_submissions(db, qbt, sab)
 
     if not prowlarr.enabled or (not qbt.enabled and not sab.enabled):
         return
@@ -3397,7 +3408,11 @@ def _settle_open_submissions(db: Session, qbt, sab) -> None:
                 continue
             library = db.query(Library).filter(Library.id == dj.library_id).first()
             if library is None or library.profile is None:
-                continue  # _do_search reports this
+                # The job cannot go on (its library is gone), but the add it
+                # made is still settled. _do_search then reports the job.
+                park_open_submission(db, dj, on_found=PARKED_KEEP)
+                db.commit()
+                continue
             _resolve_pending_submission(db, dj, library, library.profile, qbt, sab, pending)
         except Exception:
             logger.exception('Download job %s: settling its open submission failed', job_id)
@@ -3437,6 +3452,9 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
         return
     if dj.pending_submission:
         _discard_stale_pending_record(db, dj, qbt, pending)
+    # So is an add left open by a job for this file that was deleted or reset.
+    if _parked_submission_in_the_way(db, dj, qbt, sab):
+        return
 
     existing_output = _skip_policy_existing_output(dj.source_file_path, profile)
     if existing_output is not None:
@@ -3446,6 +3464,7 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
             str(existing_output),
         )
         download_job_id = dj.id
+        park_open_submission(db, dj, on_found=PARKED_KEEP)
         db.delete(dj)
         db.commit()
         broker.publish_system_event('download_job_removed', download_job_id=download_job_id)
@@ -3456,18 +3475,42 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
     # what the client already holds.
     qbt_ready, sab_ready = _readable_download_clients(qbt, sab)
     excluded_for_job = _load_excluded_protocols(dj)
+    # A qBittorrent that ignores tags sent with a new torrent cannot be used:
+    # the one-time tag is what proves a torrent is ours. Nothing is fetched or
+    # added through it. A version that cannot be read is an unreachable client.
+    qbt_too_old = False
+    if qbt_ready:
+        api_version = download_client_service.get_qbt_webapi_version(qbt)
+        if api_version is None:
+            _note_client_unreadable(ownership.QBITTORRENT)
+            qbt_ready = False
+        elif download_client_service.qbt_webapi_version_is_too_old(api_version):
+            qbt_too_old = True
+            qbt_ready = False
+    qbt_too_old = qbt_too_old and 'torrent' not in excluded_for_job
+    if qbt_too_old and not (sab_ready and 'usenet' not in excluded_for_job):
+        logger.warning(
+            'Download job %s: %s (Web API %s or newer is needed); not searching',
+            dj.id, download_client_service.QBT_TOO_OLD_MESSAGE,
+            '.'.join(str(part) for part in download_client_service.QBT_MIN_WEBAPI_VERSION),
+        )
+        _hold_search(db, dj, download_client_service.QBT_TOO_OLD_MESSAGE, _QBT_TOO_OLD_RECHECK_SECONDS)
+        return
     if not (qbt_ready and 'torrent' not in excluded_for_job) and not (
         sab_ready and 'usenet' not in excluded_for_job
     ):
         unreadable = [
             label for label, enabled, ready in (
-                ('qBittorrent', qbt.enabled, qbt_ready), ('SABnzbd', sab.enabled, sab_ready),
+                ('qBittorrent', qbt.enabled and not qbt_too_old, qbt_ready), ('SABnzbd', sab.enabled, sab_ready),
             ) if enabled and not ready
         ]
         if unreadable:
             _wait_for_unreachable_client(db, dj, ' and '.join(unreadable))
             return
-    if dj.error_message and str(dj.error_message).endswith(('unreachable; will retry', 'unreadable; will retry')):
+    if dj.error_message and (
+        str(dj.error_message).endswith(('unreachable; will retry', 'unreadable; will retry'))
+        or dj.error_message == download_client_service.QBT_TOO_OLD_MESSAGE
+    ):
         dj.error_message = None
 
     search_passes = _search_passes_for_job(dj, profile)
@@ -3645,6 +3688,11 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
         )
         _hold_search(db, dj, 'Indexer is rate limited; will retry', wait_seconds)
         return
+    if best is None and qbt_too_old:
+        # SABnzbd had nothing for it, and torrents cannot be used until
+        # qBittorrent is updated: wait rather than give up on downloading.
+        _hold_search(db, dj, download_client_service.QBT_TOO_OLD_MESSAGE, _QBT_TOO_OLD_RECHECK_SECONDS)
+        return
     if best is None:
         logger.info('Download job %s: no matching release found; skipping grab and falling back to encode', dj.id)
         _fallback_to_encode(db, dj, library, profile)
@@ -3674,6 +3722,10 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
             best_confidence,
             _QBT_MIN_AUTOMATIC_CONFIDENCE,
         )
+        if qbt_too_old:
+            # As when usenet has nothing at all: wait for qBittorrent to be updated.
+            _hold_search(db, dj, download_client_service.QBT_TOO_OLD_MESSAGE, _QBT_TOO_OLD_RECHECK_SECONDS)
+            return
         _fallback_to_encode(db, dj, library, profile)
         return
     if dj.search_query != matched_query:
@@ -3694,6 +3746,11 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
     identity_blocker = _download_job_identity_blocker(db, dj)
     if identity_blocker is not None:
         _remove_duplicate_unstarted_download_job(db, dj, identity_blocker)
+        return
+    # The very release an earlier, still unanswered add was for: settle that first.
+    if _parked_submission_in_the_way(
+        db, dj, qbt, sab, release_key=selected_release_key, release_title=release_title,
+    ):
         return
 
     logger.info(
@@ -3784,6 +3841,14 @@ def _pending_settle_expired(db: Session, dj: DownloadJob, pending: dict) -> bool
     The time starts at the first such look, not at the submission: while the
     client could not be read nothing was learned, so that time does not count.
     """
+    expired, changed = _pending_wait_is_over(pending)
+    if changed:
+        _store_pending_submission(db, dj, pending)
+    return expired
+
+
+def _pending_wait_is_over(pending: dict) -> tuple[bool, bool]:
+    """(the wait is over, ``pending`` was changed and has to be saved)."""
     window = (
         _SUBMIT_SETTLE_ANSWERED_SECONDS if pending.get('state') == _PENDING_ANSWERED
         else _SUBMIT_SETTLE_UNKNOWN_SECONDS
@@ -3793,11 +3858,246 @@ def _pending_settle_expired(db: Session, dj: DownloadJob, pending: dict) -> bool
         empty_since = float(pending.get('empty_since') or 0)
     except (TypeError, ValueError):
         empty_since = 0.0
+    changed = False
     if empty_since <= 0 or empty_since > now:
         empty_since = now
         pending['empty_since'] = now
-        _store_pending_submission(db, dj, pending)
-    return now - empty_since >= window
+        changed = True
+    return now - empty_since >= window, changed
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Adds that were still unanswered when their job was deleted or reset
+# ─────────────────────────────────────────────────────────────────────────────
+
+def park_open_submission(db: Session, dj: DownloadJob, *, on_found: str = PARKED_KEEP) -> bool:
+    """Take an add that is still open off a job that is being deleted, cancelled or reset.
+
+    The record moves to its own table, where the settle loop finishes it, so
+    the download it may have created is not left in the client untracked.
+    ``on_found`` says what the calling action does to a tracked download.
+    The caller commits.
+    """
+    pending = _load_pending_submission(dj)
+    if pending is None or pending.get('state') == _PENDING_LIMITS:
+        return False
+    client_type = ownership.SABNZBD if pending.get('client') == ownership.SABNZBD else ownership.QBITTORRENT
+    db.add(DownloadOpenSubmission(
+        client_type=client_type,
+        source_file_path=dj.source_file_path,
+        on_found=PARKED_REMOVE if on_found == PARKED_REMOVE else PARKED_KEEP,
+        payload=json.dumps(pending, sort_keys=True),
+    ))
+    dj.pending_submission = None
+    db.flush()
+    logger.info(
+        'Download job %s: its unanswered %s add is kept on record and settled without the job', dj.id, client_type,
+    )
+    return True
+
+
+def park_open_submissions(db: Session, jobs_query, *, on_found: str = PARKED_KEEP) -> int:
+    """``park_open_submission`` for every job of a query, before a bulk delete. The caller commits."""
+    parked = 0
+    for dj in jobs_query.filter(DownloadJob.pending_submission.is_not(None)).all():
+        parked += int(park_open_submission(db, dj, on_found=on_found))
+    return parked
+
+
+def _settle_parked_submissions(db: Session, qbt, sab) -> None:
+    for row in db.query(DownloadOpenSubmission).order_by(DownloadOpenSubmission.id.asc()).all():
+        row_id = row.id
+        try:
+            _settle_parked_submission(db, row, qbt, sab)
+        except Exception:
+            logger.exception('Settling parked submission %s failed', row_id)
+            db.rollback()
+
+
+def _drop_parked_submission(db: Session, row: DownloadOpenSubmission) -> None:
+    db.delete(row)
+    db.commit()
+
+
+def _settle_parked_submission(db: Session, row: DownloadOpenSubmission, qbt, sab) -> bool:
+    """Find out what became of a parked add. Returns True once its record is gone.
+
+    The matching is the same as for a job's own submission: the torrent with
+    the one-time tag, or the one new SABnzbd job with the release's name in
+    our category. What is found is recorded as ours and then treated as the
+    action that parked it treats a tracked download. Nothing happens while the
+    client cannot be read; a torrent another app holds is never touched; when
+    several SABnzbd jobs match, none is.
+    """
+    try:
+        pending = json.loads(row.payload)
+    except (TypeError, ValueError):
+        pending = None
+    if not isinstance(pending, dict):
+        _drop_parked_submission(db, row)
+        return True
+    is_sab = row.client_type == ownership.SABNZBD
+    client = sab if is_sab else qbt
+    if not getattr(client, 'enabled', False) or _client_is_waiting(row.client_type):
+        return False
+
+    found = [str(item) for item in (pending.get('found') or []) if str(item or '').strip()]
+    if not found:
+        category = str(pending.get('category') or '').strip() or None
+        if is_sab:
+            readable, matches = _find_submitted_sab_job(sab, pending)
+            if not readable:
+                _note_client_unreadable(ownership.SABNZBD)
+                return False
+            if len(matches) > 1:
+                logger.warning(
+                    'Parked submission %s: %d new SABnzbd jobs match the uploaded release; none is touched',
+                    row.id, len(matches),
+                )
+                _drop_parked_submission(db, row)
+                return True
+            found = list(matches)
+        else:
+            token = str(pending.get('token') or '')
+            tagged = download_client_service.find_qbt_torrents_by_tag(qbt, token)
+            if tagged is None:
+                _note_client_unreadable(ownership.QBITTORRENT)
+                return False
+            if not tagged:
+                all_torrents = download_client_service.list_qbt_torrents(qbt)
+                if all_torrents is None:
+                    _note_client_unreadable(ownership.QBITTORRENT)
+                    return False
+                present = _qbt_torrent_with_any_hash(all_torrents, pending.get('hashes'))
+                if present is not None and token and token in download_client_service.qbt_torrent_tags(present):
+                    # It showed up between the two looks, with our tag: ours.
+                    tagged = [present]
+                elif present is not None:
+                    # In qBittorrent without our one-time tag: another app's torrent. Left alone.
+                    download_client_service.clear_qbt_one_time_tag(qbt, token)
+                    _drop_parked_submission(db, row)
+                    return True
+            found = [
+                ownership.normalize_client_id(ownership.QBITTORRENT, torrent.get('hash'))
+                for torrent in tagged if str(torrent.get('hash') or '').strip()
+            ]
+        if not found:
+            expired, changed = _pending_wait_is_over(pending)
+            if expired:
+                # The client was readable, without the download, for the normal wait: that add never happened.
+                if not is_sab:
+                    download_client_service.clear_qbt_one_time_tag(qbt, str(pending.get('token') or ''))
+                _drop_parked_submission(db, row)
+                return True
+            if changed:
+                row.payload = json.dumps(pending, sort_keys=True)
+                db.commit()
+            return False
+
+        for client_id in found:
+            ownership.record_owned_item(db, row.client_type, client_id, category=category)
+        # What was found is written down before the one-time tag comes off: a
+        # stop right here must not leave a download nobody remembers finding.
+        pending['found'] = found
+        row.payload = json.dumps(pending, sort_keys=True)
+        db.commit()
+        logger.info(
+            'Parked submission %s: found its %s download %s; recorded as ours (%s)',
+            row.id, row.client_type, ', '.join(found), row.on_found,
+        )
+
+    if not is_sab:
+        token = str(pending.get('token') or '')
+        limits = pending.get('limits') if isinstance(pending.get('limits'), dict) else {}
+        for torrent_hash in found:
+            download_client_service.clear_qbt_one_time_tag(qbt, token, torrent_hash)
+            download_client_service.ensure_qbt_share_limits(
+                qbt, torrent_hash,
+                ratio_limit=limits.get('ratio_limit'), seeding_time_limit=limits.get('seeding_time_limit'),
+            )
+    if row.on_found == PARKED_REMOVE:
+        for client_id in found:
+            if not _remove_parked_download(db, row, client_id, qbt, sab):
+                return False    # still there: the record stays and the removal is tried again
+    _drop_parked_submission(db, row)
+    return True
+
+
+def _remove_parked_download(db: Session, row: DownloadOpenSubmission, client_id: str, qbt, sab) -> bool:
+    """Take a found download out of the client, as a reset does. True when there is nothing left to do."""
+    tracked = (
+        db.query(DownloadJob.id)
+        .filter(DownloadJob.client_type == row.client_type, DownloadJob.download_hash == client_id)
+        .first()
+    )
+    if tracked is not None:
+        # A job is tracking this very download (the add was answered after
+        # all, or another job uploaded the same release): it is that job's now.
+        logger.info(
+            'Parked submission %s: %s download %s is tracked by download job %s; leaving it',
+            row.id, row.client_type, client_id, tracked[0],
+        )
+        return True
+    # Exactly the cleanup a reset runs on the download a job points at.
+    stand_in = DownloadJob(client_type=row.client_type, download_hash=client_id, source_file_path=row.source_file_path)
+    _cleanup_download_attempt_before_reset(db, stand_in)
+    db.expire_all()
+    if ownership.get_owned_item(db, row.client_type, client_id) is None:
+        return True     # removed: the cleanup dropped its record
+    # Still on record. A finished torrent is deliberately kept seeding, and a
+    # download that is gone needs nothing more; anything else was not removed.
+    status = download_client_service.get_download_status(row.client_type, qbt, sab, client_id)
+    if status.get('status_unavailable'):
+        return False
+    if status.get('not_found'):
+        return True
+    if row.client_type == ownership.QBITTORRENT and (
+        status.get('is_complete') or int(status.get('progress_percent') or 0) >= 100
+    ):
+        return True
+    logger.warning(
+        'Parked submission %s: %s download %s could not be removed; will try again', row.id, row.client_type, client_id,
+    )
+    return False
+
+
+def _parked_submission_in_the_way(
+    db: Session, dj: DownloadJob, qbt, sab, *, release_key: str = '', release_title: str = '',
+) -> bool:
+    """Settle an earlier, unanswered add for this job's title (or this release) before searching.
+
+    Returns True, and keeps the job waiting, while that add is still open:
+    searching now could download the same thing a second time. An add whose
+    client has been switched off cannot be settled and does not hold the job up.
+    """
+    source_path = str(dj.source_file_path or '')
+    identity_key = media_identity_key(source_path)
+    title_key = _normalize_release_key(release_title)
+    remaining: list[DownloadOpenSubmission] = []
+    for row in db.query(DownloadOpenSubmission).order_by(DownloadOpenSubmission.id.asc()).all():
+        client = sab if row.client_type == ownership.SABNZBD else qbt
+        if not getattr(client, 'enabled', False):
+            continue
+        same = bool(row.source_file_path) and (
+            row.source_file_path == source_path
+            or (bool(identity_key) and media_identity_key(row.source_file_path) == identity_key)
+        )
+        if not same and (release_key or title_key):
+            try:
+                parked_release = _pending_release_meta(json.loads(row.payload))
+            except (TypeError, ValueError, AttributeError):
+                parked_release = {}
+            same = bool(
+                (release_key and parked_release.get('key') == release_key)
+                or (title_key and _normalize_release_key(str(parked_release.get('title') or '')) == title_key)
+            )
+        if same and not _settle_parked_submission(db, row, qbt, sab):
+            remaining.append(row)
+    if not remaining:
+        return False
+    label = 'SABnzbd' if remaining[0].client_type == ownership.SABNZBD else 'qBittorrent'
+    _hold_search(db, dj, f'Waiting for {label} to confirm an earlier download', _PARKED_RECHECK_SECONDS)
+    return True
 
 
 def _link_download_job_to_client_item(
@@ -4125,6 +4425,12 @@ def _submit_usenet_release(
         _wait_for_unreachable_client(db, dj, 'SABnzbd')
         return
     existing_nzo = download_client_service.find_sab_nzo_for_release(sab, release_title) if release_title else ''
+    if existing_nzo is None:
+        # Could not look: whether SABnzbd already has this release is unknown,
+        # so nothing is fetched or uploaded until it answers again.
+        _note_client_unreadable(ownership.SABNZBD)
+        _wait_for_unreachable_client(db, dj, 'SABnzbd')
+        return
     if existing_nzo:
         logger.warning(
             'Download job %s: using SABnzbd job %s that is already there for release %r instead of adding it',
@@ -4423,6 +4729,13 @@ def _cleanup_orphaned_qbt_one_time_tags(db: Session, qbt, *, force: bool = False
         pending = _load_pending_submission(row)
         if pending and pending.get('token') and row.status in open_statuses:
             in_use.add(str(pending.get('token')).strip().lower())
+    for parked in db.query(DownloadOpenSubmission).all():
+        try:
+            token = str(json.loads(parked.payload).get('token') or '').strip().lower()
+        except (TypeError, ValueError, AttributeError):
+            token = ''
+        if token:
+            in_use.add(token)
 
     removed = 0
     for tag in one_time_tags:
@@ -4978,6 +5291,7 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
         recovered_item = _find_sab_queue_item_for_download_job(dj, sab)
         recovered_nzo = str(recovered_item.get('nzo_id') or '').strip() if recovered_item else ''
         if not recovered_nzo and dj.release_name:
+            # None (SABnzbd could not be read) waits below, like "not there yet".
             recovered_nzo = download_client_service.find_sab_nzo_for_release(sab, dj.release_name)
         if recovered_nzo:
             dj.download_hash = recovered_nzo
@@ -5145,6 +5459,11 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
             replacement_nzo = str(replacement_item.get('nzo_id') or '').strip() if replacement_item else ''
             if not replacement_nzo and dj.release_name:
                 replacement_nzo = download_client_service.find_sab_nzo_for_release(sab, dj.release_name)
+                if replacement_nzo is None:
+                    # Could not look. "Not in SABnzbd" is not known, so the job
+                    # is not sent off to search again: try on the next poll.
+                    logger.warning('Download job %s: SABnzbd could not be read while looking for its job; waiting', dj.id)
+                    return
             if replacement_nzo:
                 logger.warning(
                     'Download job %s: SAB lookup missed NZO %s; recovered existing NZO %s via release match',

@@ -32,6 +32,36 @@ def _add_column_if_missing(connection, table_name: str, column_name: str, column
         connection.execute(text(f'ALTER TABLE {table_name} ADD COLUMN {column_ddl}'))
 
 
+def _hash_stored_release_guids(connection) -> None:
+    """Replace release GUIDs saved by older versions with their SHA-256.
+
+    A GUID can be a link carrying an API key or passkey. Keys that are already
+    hashed are left as they are, so this is safe to run at every start.
+    Releases that already failed keep being skipped: a release's key is
+    hashed the same way when it is compared.
+    """
+    from app.core.release_keys import protect_pending_submission, protect_release_key, protect_release_key_list
+
+    rows = connection.execute(text(
+        'SELECT id, selected_release_key, failed_release_keys, pending_submission FROM download_jobs '
+        "WHERE selected_release_key LIKE 'guid:%' OR failed_release_keys LIKE '%\"guid:%' "
+        "OR pending_submission LIKE '%\"guid:%'"
+    )).fetchall()
+    for row_id, selected, failed, pending in rows:
+        updates: dict[str, str] = {}
+        if selected and protect_release_key(selected) != selected:
+            updates['selected_release_key'] = protect_release_key(selected)
+        converted_failed = protect_release_key_list(failed) if failed else None
+        if converted_failed is not None:
+            updates['failed_release_keys'] = converted_failed
+        converted_pending = protect_pending_submission(pending) if pending else None
+        if converted_pending is not None:
+            updates['pending_submission'] = converted_pending
+        if updates:
+            assignments = ', '.join(f'{column} = :{column}' for column in updates)
+            connection.execute(text(f'UPDATE download_jobs SET {assignments} WHERE id = :id'), {**updates, 'id': row_id})
+
+
 def init_db() -> None:
     import app.models  # noqa: F401
 
@@ -463,3 +493,4 @@ def init_db() -> None:
             'pending_submission',
             'pending_submission TEXT',
         )
+        _hash_stored_release_guids(connection)

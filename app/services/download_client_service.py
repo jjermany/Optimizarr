@@ -400,6 +400,40 @@ _LIMIT_UNKNOWN = 'unknown'
 # qBittorrent — adding torrents
 # ─────────────────────────────────────────────────────────────────────────────
 
+# torrents/add takes "tags" since Web API 2.6.2 (qBittorrent 4.3.2). An older
+# qBittorrent ignores them, so the one-time tag that proves which torrent is
+# ours would never arrive.
+QBT_MIN_WEBAPI_VERSION = (2, 6, 2)
+QBT_TOO_OLD_MESSAGE = 'qBittorrent is too old; update to 4.3.2 or newer'
+
+
+def parse_qbt_webapi_version(text: object) -> tuple[int, ...] | None:
+    """'2.11.2' -> (2, 11, 2). The parts are numbers, so 2.11 is newer than 2.8."""
+    parts = str(text or '').strip().lstrip('vV').split('.')
+    if not parts or not all(part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def get_qbt_webapi_version(s: QBittorrentSettings) -> tuple[int, ...] | None:
+    """qBittorrent's Web API version, or None when it cannot be read."""
+    try:
+        client = _qbt_session(s)
+        resp = client.get('/api/v2/app/webapiVersion')
+        resp.raise_for_status()
+        version = parse_qbt_webapi_version(resp.text)
+    except Exception as exc:
+        logger.warning('Failed to read the qBittorrent Web API version: %s', type(exc).__name__)
+        return None
+    if version is None:
+        logger.warning('qBittorrent reported a Web API version that could not be understood')
+    return version
+
+
+def qbt_webapi_version_is_too_old(version: tuple[int, ...]) -> bool:
+    return tuple(version) < QBT_MIN_WEBAPI_VERSION
+
+
 def new_qbt_one_time_tag() -> str:
     return f'{_QBT_TAG}-{uuid.uuid4().hex}'
 
@@ -961,6 +995,19 @@ def test_qbt_connection(s: QBittorrentSettings) -> dict:
 
     # A warning never fails the test.
     try:
+        api_resp = client.get('/api/v2/app/webapiVersion')
+        api_resp.raise_for_status()
+        api_version = parse_qbt_webapi_version(api_resp.text)
+        if api_version is not None and qbt_webapi_version_is_too_old(api_version):
+            # Nothing can be downloaded through this client: say only this.
+            result['warning'] = (
+                f'{QBT_TOO_OLD_MESSAGE}. Optimizarr marks the torrents it adds with a tag, '
+                'and this version cannot take one with a new torrent.'
+            )
+            return result
+    except Exception as exc:
+        logger.debug('qBittorrent connection test could not read the Web API version: %s', type(exc).__name__)
+    try:
         prefs_resp = client.get('/api/v2/app/preferences')
         prefs_resp.raise_for_status()
         action = _as_number((prefs_resp.json() or {}).get('max_ratio_act'))
@@ -1520,15 +1567,22 @@ def _normalize_release_key(value: str) -> str:
     return re.sub(r'[^a-z0-9]+', '', text)
 
 
-def find_sab_nzo_for_release(s: SabnzbdSettings, release_name: str) -> str:
-    """Best-effort lookup of SABnzbd NZO id by release title."""
+def find_sab_nzo_for_release(s: SabnzbdSettings, release_name: str) -> str | None:
+    """Look a release up in SABnzbd by its title.
+
+    Returns the NZO id, '' when SABnzbd was read and does not have it, and
+    None when SABnzbd could not be read. "Not there" and "could not look"
+    must not be confused: a caller that uploads or searches again on the
+    strength of '' would download the release twice.
+    """
     key = _normalize_release_key(release_name)
     if not key:
         return ''
     edition = split_movie_edition(release_name)[1]
     try:
         queue_data = _sab_api(s, mode='queue')
-        queue_slots = queue_data.get('queue', {}).get('slots', [])
+        # An answer without this section is an error payload, not an empty queue.
+        queue_slots = queue_data['queue'].get('slots') or []
         for slot in queue_slots:
             name = str(slot.get('filename') or slot.get('name') or '')
             nzo_id = str(slot.get('nzo_id') or '').strip()
@@ -1539,7 +1593,7 @@ def find_sab_nzo_for_release(s: SabnzbdSettings, release_name: str) -> str:
                 return nzo_id
 
         history_data = _sab_api(s, mode='history', limit=200)
-        history_slots = history_data.get('history', {}).get('slots', [])
+        history_slots = history_data['history'].get('slots') or []
         for slot in history_slots:
             name = str(slot.get('name') or slot.get('filename') or '')
             nzo_id = str(slot.get('nzo_id') or '').strip()
@@ -1549,7 +1603,8 @@ def find_sab_nzo_for_release(s: SabnzbdSettings, release_name: str) -> str:
             if slot_key and (key in slot_key or slot_key in key) and split_movie_edition(name)[1] == edition:
                 return nzo_id
     except Exception as exc:
-        logger.warning('SABnzbd release lookup failed for %r: %s', release_name, exc)
+        logger.warning('SABnzbd release lookup failed for %r: %s', release_name, type(exc).__name__)
+        return None
     return ''
 
 

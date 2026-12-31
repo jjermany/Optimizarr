@@ -6,6 +6,7 @@ times out or Optimizarr restarts in the middle of one.
 """
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import logging
@@ -16,6 +17,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from app.api import routes
 from app.core.database import SessionLocal
 from app.models.download_client_item import DownloadClientItem
 from app.models.download_job import DownloadJob, DownloadJobStatus
@@ -28,8 +30,18 @@ from tests.submit_fakes import NZB, torrent_file
 
 SECRET = 'SECRETAPIKEY123'
 _REAL_HTTPX_CLIENT = httpx.Client
+_REAL_GET_QBT_WEBAPI_VERSION = getattr(download_client_service, 'get_qbt_webapi_version', None)
 PROWLARR = SimpleNamespace(enabled=True, host='http://prowlarr:9696', api_key=SECRET)
 HASH_OTHER = 'b' * 40
+
+
+def _guid_key(guid):
+    """What is stored for a release with this GUID: its SHA-256, never the GUID."""
+    return 'guid-sha256:' + hashlib.sha256(guid.encode()).hexdigest()
+
+
+KEY = _guid_key('guid-direct')
+KEY_NZB = _guid_key('guid-direct-nzb')
 TITLE = 'Direct.Movie.2025.1080p.WEB-DL'
 TORRENT_RELEASE = {
     'title': TITLE, 'seeders': 9, 'size': 1000, 'protocol': 'torrent', 'guid': 'guid-direct', 'indexerId': 1,
@@ -170,10 +182,15 @@ class FakeQbittorrent:
         self.ignore_limits_on_add = False
         self.share_limits_need_action = False   # newer versions refuse setShareLimits without it
         self.add_status = None                  # answer the add with this HTTP status instead
+        self.fail_delete = False                # removing a torrent fails
         self.adds: list[dict] = []
         self.changes: list[tuple[str, dict]] = []
         self._hidden: list[dict] = []
+        self.webapi_version = '2.11.2'          # None: the version cannot be read
         monkeypatch.setattr(download_client_service, '_qbt_session', self._session)
+        monkeypatch.setattr(
+            download_client_service, 'get_qbt_webapi_version', _REAL_GET_QBT_WEBAPI_VERSION, raising=False,
+        )
 
     def _session(self, _settings):
         if not self.readable:
@@ -221,6 +238,10 @@ class FakeQbittorrent:
             elif 'tag' in params and not self.ignore_tag_filter:
                 torrents = [t for t in torrents if params['tag'] in t['tags']]
             return _Response(payload=[self._render(t) for t in torrents])
+        if path == '/api/v2/app/version':
+            return _Response(text='v4.2.5')
+        if path == '/api/v2/app/webapiVersion':
+            return _Response(text=self.webapi_version) if self.webapi_version is not None else _Response(500, 'error')
         if path == '/api/v2/torrents/tags':
             tags = set(self.known_tags)
             for torrent in self.torrents:
@@ -260,6 +281,10 @@ class FakeQbittorrent:
         elif path == '/api/v2/torrents/addTags':
             for torrent in targets:
                 torrent['tags'] = [*torrent['tags'], *[t for t in data['tags'].split(',') if t not in torrent['tags']]]
+        elif path == '/api/v2/torrents/delete':
+            if self.fail_delete:
+                return _Response(500, 'Internal Server Error')
+            self.torrents = [t for t in self.torrents if t['hash'] not in hashes]
         elif path == '/api/v2/torrents/setCategory':
             for torrent in targets:
                 torrent['category'] = data['category']
@@ -556,7 +581,7 @@ def test_fetch_failure_uses_the_try_the_next_release_path(monkeypatch):
         db.refresh(dj)
 
         assert fake.adds == []
-        assert 'guid:guid-direct' in json.loads(dj.failed_release_keys)
+        assert KEY in json.loads(dj.failed_release_keys)
         assert dj.pending_submission is None
         assert 'Could not fetch the release (HTTP 404)' in dj.error_message
 
@@ -747,7 +772,7 @@ def test_every_answer_style_of_a_refused_add_ends_in_the_failure_path(monkeypatc
     assert len(fake.adds) == 1
     assert dj.status == DownloadJobStatus.searching.value and dj.download_hash is None
     assert dj.pending_submission is None
-    assert 'guid:guid-direct' in json.loads(dj.failed_release_keys)
+    assert KEY in json.loads(dj.failed_release_keys)
     assert db.query(DownloadClientItem).count() == 0
     db.close()
 
@@ -930,7 +955,7 @@ def test_season_pack_release_is_added_with_the_pack_seed_time(monkeypatch):
     fetched, _hashes = _fetched_torrent()
     _fetch(monkeypatch, fetched)
     release = {**TORRENT_RELEASE, 'title': 'Some.Show.S02.1080p.WEB-DL'}
-    meta = {'title': release['title'], 'key': 'guid:guid-direct', 'indexer_id': 1, 'indexer_name': 'Idx1'}
+    meta = {'title': release['title'], 'key': KEY, 'indexer_id': 1, 'indexer_name': 'Idx1'}
 
     with SessionLocal() as db:
         dj = _job(db)
@@ -1039,6 +1064,9 @@ class FakeSabnzbd:
         if mode == 'get_cats':
             return {'categories': list(self.categories)} if self.categories is not None else {'status': False}
         self.calls.append(params)
+        if params.get('name') == 'delete':
+            self.queue = [slot for slot in self.queue if slot['nzo_id'] != params.get('value')]
+            self.history = [slot for slot in self.history if slot['nzo_id'] != params.get('value')]
         return {'status': True}
 
     def _post(self, url, data=None, files=None, timeout=None):
@@ -1108,7 +1136,7 @@ def test_rejected_upload_uses_the_failure_path(monkeypatch):
     assert len(fake.uploads) == 1
     assert dj.status == DownloadJobStatus.searching.value and dj.download_hash is None
     assert dj.pending_submission is None
-    assert 'guid:guid-direct-nzb' in json.loads(dj.failed_release_keys)
+    assert KEY_NZB in json.loads(dj.failed_release_keys)
     assert 'SABnzbd rejected the NZB' in dj.error_message
     assert db.query(DownloadClientItem).count() == 0
     db.close()
@@ -1261,7 +1289,7 @@ def test_qbt_restart_before_the_add_was_sent_fails_the_release_after_the_wait(mo
     pending = {
         'state': 'submitting', 'client': 'qbittorrent', 'token': token, 'category': 'optimizarr',
         'hashes': [HASH_OTHER], 'limits': {},
-        'release': {'title': TITLE, 'key': 'guid:guid-direct', 'indexer_id': 1, 'indexer_name': 'Idx1'},
+        'release': {'title': TITLE, 'key': KEY, 'indexer_id': 1, 'indexer_name': 'Idx1'},
         'at': time.time(),
     }
 
@@ -1282,7 +1310,7 @@ def test_qbt_restart_before_the_add_was_sent_fails_the_release_after_the_wait(mo
         _do_search(db, dj, PROWLARR, _qbt(max_download_retries=3), _sab(enabled=False))
         db.refresh(dj)
         assert dj.pending_submission is None and fake.adds == []
-        assert 'guid:guid-direct' in json.loads(dj.failed_release_keys)
+        assert KEY in json.loads(dj.failed_release_keys)
         assert db.query(DownloadClientItem).count() == 0
 
 
@@ -1302,7 +1330,7 @@ def test_sab_recovery_only_takes_a_job_with_the_exact_name_that_was_not_there_be
     pending = {
         'state': 'unknown', 'client': 'sabnzbd', 'category': 'opt-usenet',
         'known_ids': ['SABnzbd_nzo_before'],
-        'release': {'title': TITLE, 'key': 'guid:guid-direct-nzb', 'indexer_id': 2, 'indexer_name': 'Idx2'},
+        'release': {'title': TITLE, 'key': KEY_NZB, 'indexer_id': 2, 'indexer_name': 'Idx2'},
         'at': time.time(),
     }
     fake.queue = [
@@ -1362,7 +1390,7 @@ def test_sab_unreadable_after_a_timeout_waits_and_never_resubmits(monkeypatch):
         db.refresh(dj)
         assert len(fake.uploads) == 1
         assert dj.pending_submission is None
-        assert 'guid:guid-direct-nzb' in json.loads(dj.failed_release_keys)
+        assert KEY_NZB in json.loads(dj.failed_release_keys)
 
 
 def test_sab_server_error_is_an_unknown_result_not_a_rejection(monkeypatch):
@@ -1394,7 +1422,7 @@ def test_pending_submission_is_saved_before_the_request_is_made(monkeypatch):
     pending = seen['pending']
     assert pending['state'] == 'submitting' and pending['client'] == 'qbittorrent'
     assert pending['token'] == _add_fields(fake)['tags'].split(',')[1]
-    assert pending['release'] == {'title': TITLE, 'key': 'guid:guid-direct', 'indexer_id': 1, 'indexer_name': 'Idx1'}
+    assert pending['release'] == {'title': TITLE, 'key': KEY, 'indexer_id': 1, 'indexer_name': 'Idx1'}
     assert pending['category'] == 'opt-movies' and pending['hashes'] == [hashes['v1']]
     assert SECRET not in json.dumps(pending) and 'download' not in json.dumps(pending).lower()
     db.close()
@@ -1554,7 +1582,7 @@ def _qbt_pending(token, **overrides):
     return {
         'state': 'unknown', 'client': 'qbittorrent', 'token': token, 'category': 'optimizarr',
         'hashes': [HASH_OTHER], 'limits': {},
-        'release': {'title': TITLE, 'key': 'guid:guid-direct', 'indexer_id': 1, 'indexer_name': 'Idx1'},
+        'release': {'title': TITLE, 'key': KEY, 'indexer_id': 1, 'indexer_name': 'Idx1'},
         'at': time.time(), **overrides,
     }
 
@@ -1562,7 +1590,7 @@ def _qbt_pending(token, **overrides):
 def _sab_pending(**overrides):
     return {
         'state': 'unknown', 'client': 'sabnzbd', 'category': 'opt-usenet', 'known_ids': [],
-        'release': {'title': TITLE, 'key': 'guid:guid-direct-nzb', 'indexer_id': 2, 'indexer_name': 'Idx2'},
+        'release': {'title': TITLE, 'key': KEY_NZB, 'indexer_id': 2, 'indexer_name': 'Idx2'},
         'at': time.time(), **overrides,
     }
 
@@ -1893,7 +1921,7 @@ def test_sabnzbd_errors_never_contain_the_api_key(monkeypatch, caplog, failure):
         assert download_client_service.list_sab_nzo_ids(sab) is None
         assert download_client_service.list_sab_items(sab) is None
         assert download_client_service.get_sab_categories(sab) is None
-        assert download_client_service.find_sab_nzo_for_release(sab, TITLE) == ''
+        assert download_client_service.find_sab_nzo_for_release(sab, TITLE) is None
         assert download_client_service.get_sab_queue_items(sab) == []
 
     assert result['success'] is False and result['error']
@@ -1917,3 +1945,872 @@ def test_prowlarr_indexer_errors_never_log_the_api_key(monkeypatch, caplog):
     with caplog.at_level(logging.DEBUG):
         assert prowlarr_service.list_indexers(PROWLARR) is None
     assert SECRET not in caplog.text
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8. A job deleted, cancelled or reset while its add is still unanswered
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _parked_rows(db):
+    """The adds that are on record apart from any job, waiting to be settled."""
+    from sqlalchemy import inspect, text
+
+    db.expire_all()
+    assert 'download_open_submissions' in inspect(db.get_bind()).get_table_names(), (
+        'nothing keeps an open add on record once its job is gone'
+    )
+    return db.execute(text('SELECT id, client_type, on_found FROM download_open_submissions ORDER BY id')).fetchall()
+
+
+def _settle(db):
+    """One pass of the search loop, which settles what open adds left behind."""
+    _process_searching_jobs(db)
+    db.expire_all()
+
+
+def _our_torrent(token, torrent_hash='a' * 40, **overrides):
+    return {
+        'hash': torrent_hash, 'name': 'Shown.Under.Another.Name', 'tags': ['optimizarr', token],
+        'category': 'optimizarr', 'added_on': time.time(), 'state': 'downloading', 'progress': 0.2,
+        'ratio_limit': -2, 'seeding_time_limit': -2, 'inactive_seeding_time_limit': -2, **overrides,
+    }
+
+
+def _delete_one(db, dj):
+    routes.delete_download_job(dj.id, None, db)
+
+
+def _delete_all(db, _dj):
+    routes.delete_all_download_jobs(None, db)
+
+
+def _clear_history(db, dj):
+    dj.status = DownloadJobStatus.failed.value
+    db.commit()
+    routes.remove_all_jobs_endpoint(None, db)
+
+
+def _clear_queue(db, _dj):
+    routes.clear_queue_endpoint(None, db)
+
+
+def _remove_library(db, dj):
+    routes.delete_library(dj.library_id, None, db)
+
+
+def _removed_as_duplicate(db, dj):
+    blocker = DownloadJob(
+        library_id=dj.library_id, source_file_path=dj.source_file_path, status=DownloadJobStatus.complete.value,
+    )
+    db.add(blocker)
+    db.commit()
+    download_monitor_service._remove_duplicate_unstarted_download_job(db, dj, blocker)
+
+
+def _cancel(db, dj):
+    routes.cancel_download_job(dj.id, None, db)
+
+
+def _retry(db, dj):
+    dj.status = DownloadJobStatus.failed.value
+    db.commit()
+    routes.retry_download_job(dj.id, None, db)
+
+
+def _retry_from_review(db, dj):
+    dj.status = DownloadJobStatus.needs_review.value
+    db.commit()
+    routes.retry_reviewed_download(dj.id, None, db)
+
+
+_DELETIONS = [_delete_one, _delete_all, _clear_history, _clear_queue, _remove_library, _removed_as_duplicate]
+_RESETS = [_cancel, _retry, _retry_from_review]
+
+
+@pytest.fixture
+def _quiet_routes(monkeypatch):
+    monkeypatch.setattr(routes, '_record_log_event', lambda *_a, **_k: None)
+    monkeypatch.setattr(routes.broker, 'publish_system_event', lambda *_a, **_k: None)
+    monkeypatch.setattr(routes.broker, 'publish_library_update', lambda *_a, **_k: None)
+    # A job that was reset searches again; unless a test says otherwise the indexers have nothing.
+    monkeypatch.setattr(prowlarr_service, 'search', lambda *_a, **_k: [])
+    monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_a, **_k: [], raising=False)
+    monkeypatch.setattr(download_monitor_service, '_fallback_to_encode', lambda *_a, **_k: None)
+
+
+@pytest.mark.parametrize('deletion', _DELETIONS)
+def test_qbt_download_of_a_deleted_job_is_still_recorded_as_ours_and_left_in_the_client(
+    monkeypatch, _quiet_routes, deletion,
+):
+    token = download_client_service.new_qbt_one_time_tag()
+    fake = FakeQbittorrent(monkeypatch, [_our_torrent(token)])
+    fake.hidden_for_lookups = 0
+    _monitor_settings(monkeypatch)
+
+    with SessionLocal() as db:
+        dj = _job(db, pending_submission=json.dumps(_qbt_pending(token, hashes=['a' * 40])))
+        deletion(db, dj)
+        db.expire_all()
+        # No job carries the open add any more ...
+        assert db.query(DownloadJob).filter(DownloadJob.pending_submission.is_not(None)).count() == 0
+
+    # ... and Optimizarr restarts before qBittorrent was looked at again.
+    download_monitor_service._client_unreadable_until.clear()
+    download_monitor_service._search_not_before.clear()
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()      # whatever is left of the job plays no part
+        db.commit()
+        _settle(db)
+
+        assert _owned(db, 'a' * 40) is not None            # found by its one-time tag: ours
+        assert _parked_rows(db) == []
+    assert [t['hash'] for t in fake.torrents] == ['a' * 40]  # a deleted job's download stays in the client
+    assert fake.one_time_tags() == [] and fake.adds == []
+
+
+@pytest.mark.parametrize('reset', _RESETS)
+def test_qbt_download_of_a_reset_job_is_recorded_and_then_removed_like_a_tracked_one(
+    monkeypatch, _quiet_routes, reset,
+):
+    token = download_client_service.new_qbt_one_time_tag()
+    fake = FakeQbittorrent(monkeypatch, [_our_torrent(token)])
+    _monitor_settings(monkeypatch)
+    monkeypatch.setattr(prowlarr_service, 'get_or_create_prowlarr_settings', lambda _db: SimpleNamespace(enabled=False))
+
+    with SessionLocal() as db:
+        dj = _job(db, pending_submission=json.dumps(_qbt_pending(token, hashes=['a' * 40])))
+        reset(db, dj)
+        db.refresh(dj)
+        assert dj.status == DownloadJobStatus.pending.value and dj.pending_submission is None
+        assert fake.torrents != []                          # nothing is removed on a guess
+
+        _settle(db)
+        assert _parked_rows(db) == []
+        assert _owned(db, 'a' * 40) is None                 # removed, so the record went with it
+    # What a reset does to the download a job points at: it is taken out of the client.
+    assert fake.torrents == []
+    assert ('delete', {'hashes': 'a' * 40, 'deleteFiles': 'true'}) in fake.changes
+    assert fake.one_time_tags() == []
+
+
+def test_a_completed_torrent_of_a_reset_job_is_recorded_but_keeps_seeding(monkeypatch, _quiet_routes):
+    token = download_client_service.new_qbt_one_time_tag()
+    fake = FakeQbittorrent(monkeypatch, [_our_torrent(token, state='uploading', progress=1.0)])
+    _monitor_settings(monkeypatch)
+    monkeypatch.setattr(prowlarr_service, 'get_or_create_prowlarr_settings', lambda _db: SimpleNamespace(enabled=False))
+
+    with SessionLocal() as db:
+        dj = _job(db, pending_submission=json.dumps(_qbt_pending(token, hashes=['a' * 40])))
+        _cancel(db, dj)
+        _settle(db)
+        assert _owned(db, 'a' * 40) is not None and _parked_rows(db) == []
+    assert len(fake.torrents) == 1      # a reset never removes a finished torrent
+
+
+def test_parked_qbt_add_does_nothing_while_qbittorrent_cannot_be_read(monkeypatch, _quiet_routes):
+    token = download_client_service.new_qbt_one_time_tag()
+    fake = FakeQbittorrent(monkeypatch, [_our_torrent(token)])
+    monkeypatch.setattr(download_monitor_service, '_SUBMIT_SETTLE_UNKNOWN_SECONDS', 0)   # even with no time left
+    _monitor_settings(monkeypatch)
+
+    with SessionLocal() as db:
+        dj = _job(db, pending_submission=json.dumps(_qbt_pending(token, hashes=['a' * 40])))
+        _cancel(db, dj)
+        fake.readable = False
+        for _poll in range(3):
+            download_monitor_service._client_unreadable_until.clear()
+            _settle(db)
+        assert len(_parked_rows(db)) == 1 and _owned(db, 'a' * 40) is None
+        assert len(fake.torrents) == 1 and fake.changes == []
+
+        fake.readable = True
+        download_monitor_service._client_unreadable_until.clear()
+        _settle(db)
+        assert _parked_rows(db) == [] and fake.torrents == []
+
+
+def test_parked_qbt_add_never_touches_a_torrent_another_app_holds(monkeypatch, _quiet_routes):
+    token = download_client_service.new_qbt_one_time_tag()
+    radarrs = {
+        'hash': 'a' * 40, 'name': TITLE, 'tags': ['radarr'], 'category': 'radarr', 'added_on': time.time(),
+        'state': 'downloading', 'progress': 0.2,
+    }
+    fake = FakeQbittorrent(monkeypatch, [radarrs])
+    fake.known_tags.add(token)
+    _monitor_settings(monkeypatch)
+
+    with SessionLocal() as db:
+        dj = _job(db, pending_submission=json.dumps(_qbt_pending(token, hashes=['a' * 40])))
+        _cancel(db, dj)
+        _settle(db)
+
+        assert _parked_rows(db) == [] and _owned(db, 'a' * 40) is None
+    assert fake.torrents[0]['tags'] == ['radarr'] and fake.torrents[0]['category'] == 'radarr'
+    assert [name for name, _data in fake.changes] == ['deleteTags']     # only our own leftover tag
+    assert fake.one_time_tags() == []
+
+
+def test_parked_qbt_add_that_never_shows_up_is_dropped_after_the_normal_wait(monkeypatch, _quiet_routes):
+    token = download_client_service.new_qbt_one_time_tag()
+    fake = FakeQbittorrent(monkeypatch)
+    _monitor_settings(monkeypatch)
+
+    with SessionLocal() as db:
+        dj = _job(db, pending_submission=json.dumps(_qbt_pending(token, at=time.time() - 7200)))
+        _delete_one(db, dj)
+        _settle(db)
+        # First readable look without it: the wait starts now, however old the add is.
+        assert len(_parked_rows(db)) == 1
+
+        monkeypatch.setattr(download_monitor_service, '_SUBMIT_SETTLE_UNKNOWN_SECONDS', 0)
+        _settle(db)
+        assert _parked_rows(db) == []
+        assert db.query(DownloadClientItem).count() == 0
+    assert fake.torrents == [] and fake.adds == []
+
+
+@pytest.mark.parametrize(('action', 'left_in_sabnzbd'), [(_delete_one, True), (_remove_library, True), (_cancel, False)])
+def test_sab_download_of_a_deleted_or_reset_job_is_found_and_handled(
+    monkeypatch, _quiet_routes, action, left_in_sabnzbd,
+):
+    fake = FakeSabnzbd(monkeypatch)
+    _monitor_settings(monkeypatch, qbt=_qbt(enabled=False), sab=_sab(category='opt-usenet'))
+
+    with SessionLocal() as db:
+        dj = _job(db, pending_submission=json.dumps(_sab_pending()))
+        action(db, dj)
+        fake.queue = [
+            {'nzo_id': 'SABnzbd_nzo_ours', 'filename': TITLE, 'cat': 'opt-usenet', 'percentage': '5', 'status': 'Downloading'},
+        ]
+        _settle(db)
+
+        assert _parked_rows(db) == []
+        record = ownership.get_owned_item(db, 'sabnzbd', 'SABnzbd_nzo_ours')
+    if left_in_sabnzbd:
+        assert record is not None and len(fake.queue) == 1
+        assert [call for call in fake.calls if call.get('name') == 'delete'] == []
+    else:
+        assert record is None and fake.queue == []
+        assert {'mode': 'queue', 'name': 'delete', 'value': 'SABnzbd_nzo_ours', 'del_files': 1} in fake.calls
+    assert fake.uploads == []
+
+
+@pytest.mark.parametrize('queue', [
+    # Two new jobs with the release's name: which is ours cannot be told.
+    [{'nzo_id': 'SABnzbd_nzo_one', 'filename': TITLE, 'cat': 'opt-usenet'},
+     {'nzo_id': 'SABnzbd_nzo_two', 'filename': TITLE, 'cat': 'opt-usenet'}],
+    # The same release, grabbed by another app into its own category.
+    [{'nzo_id': 'SABnzbd_nzo_radarr', 'filename': TITLE, 'cat': 'radarr'}],
+])
+def test_parked_sab_upload_acts_on_nothing_it_cannot_be_sure_of(monkeypatch, _quiet_routes, queue):
+    fake = FakeSabnzbd(monkeypatch, queue)
+    monkeypatch.setattr(download_monitor_service, '_SUBMIT_SETTLE_UNKNOWN_SECONDS', 0)
+    _monitor_settings(monkeypatch, qbt=_qbt(enabled=False), sab=_sab(category='opt-usenet'))
+
+    with SessionLocal() as db:
+        dj = _job(db, pending_submission=json.dumps(_sab_pending()))
+        _cancel(db, dj)
+        for _poll in range(2):
+            _settle(db)
+
+        assert _parked_rows(db) == []
+        assert db.query(DownloadClientItem).count() == 0
+    assert len(fake.queue) == len(queue)
+    assert [call for call in fake.calls if call.get('name')] == []       # nothing deleted or changed
+
+
+def test_parked_sab_upload_does_nothing_while_sabnzbd_cannot_be_read(monkeypatch, _quiet_routes):
+    fake = FakeSabnzbd(monkeypatch, [{'nzo_id': 'SABnzbd_nzo_ours', 'filename': TITLE, 'cat': 'opt-usenet'}])
+    monkeypatch.setattr(download_monitor_service, '_SUBMIT_SETTLE_UNKNOWN_SECONDS', 0)
+    _monitor_settings(monkeypatch, qbt=_qbt(enabled=False), sab=_sab(category='opt-usenet'))
+
+    with SessionLocal() as db:
+        dj = _job(db, pending_submission=json.dumps(_sab_pending()))
+        _cancel(db, dj)
+        fake.readable = False
+        for _poll in range(3):
+            download_monitor_service._client_unreadable_until.clear()
+            _settle(db)
+        assert len(_parked_rows(db)) == 1 and len(fake.queue) == 1
+
+        fake.readable = True
+        download_monitor_service._client_unreadable_until.clear()
+        _settle(db)
+        assert _parked_rows(db) == [] and fake.queue == []
+
+
+def test_same_file_searched_again_settles_the_old_add_first_and_does_not_download_twice(monkeypatch, _quiet_routes):
+    fetched, hashes = _fetched_torrent()
+    token = download_client_service.new_qbt_one_time_tag()
+    fake = FakeQbittorrent(monkeypatch)
+    searches = _prowlarr(monkeypatch, [TORRENT_RELEASE])
+    fetch_calls = _fetch(monkeypatch, fetched)
+    _monitor_settings(monkeypatch)
+
+    with SessionLocal() as db:
+        deleted = _job(db, pending_submission=json.dumps(_qbt_pending(token, hashes=[hashes['v1']])))
+        library_id, source = deleted.library_id, deleted.source_file_path
+        _delete_one(db, deleted)
+
+        # The same file is queued for download again before qBittorrent showed the torrent.
+        again = DownloadJob(library_id=library_id, source_file_path=source, status=DownloadJobStatus.searching.value)
+        db.add(again)
+        db.commit()
+        for _poll in range(3):
+            download_monitor_service._search_not_before.clear()
+            _process_searching_jobs(db)
+        db.refresh(again)
+        assert searches == [] and fetch_calls == [] and fake.adds == []
+        assert again.status == DownloadJobStatus.searching.value
+        assert again.error_message == 'Waiting for qBittorrent to confirm an earlier download'
+
+        # Now it shows up: it is recorded as ours, and the new job uses it instead of adding it again.
+        fake.torrents.append(_our_torrent(token, hashes['v1']))
+        download_monitor_service._search_not_before.clear()
+        _process_searching_jobs(db)
+        db.refresh(again)
+
+        assert _owned(db, hashes['v1']) is not None and _parked_rows(db) == []
+        assert again.download_hash == hashes['v1'] and again.status == DownloadJobStatus.downloading.value
+    assert fake.adds == [] and len(fake.torrents) == 1
+
+
+def test_a_reset_job_searching_again_removes_the_old_download_before_adding_a_new_one(monkeypatch, _quiet_routes):
+    fetched, hashes = _fetched_torrent()
+    token = download_client_service.new_qbt_one_time_tag()
+    fake = FakeQbittorrent(monkeypatch, [_our_torrent(token, 'c' * 40)])
+    _prowlarr(monkeypatch, [TORRENT_RELEASE])
+    _fetch(monkeypatch, fetched)
+    _monitor_settings(monkeypatch)
+
+    with SessionLocal() as db:
+        dj = _job(db, pending_submission=json.dumps(_qbt_pending(token, hashes=['c' * 40])))
+        _cancel(db, dj)
+        dj.status = DownloadJobStatus.searching.value
+        db.commit()
+        _do_search(db, dj, PROWLARR, _qbt(), _sab(enabled=False))
+        db.refresh(dj)
+
+        assert dj.download_hash == hashes['v1'] and _owned(db, hashes['v1']) is not None
+        assert _owned(db, 'c' * 40) is None and _parked_rows(db) == []
+    assert [t['hash'] for t in fake.torrents] == [hashes['v1']] and len(fake.adds) == 1
+
+
+def test_the_same_release_for_another_file_also_waits_for_the_old_add(monkeypatch, _quiet_routes):
+    fetched, _hashes = _fetched_torrent()
+    fake = FakeQbittorrent(monkeypatch)
+    _prowlarr(monkeypatch, [TORRENT_RELEASE])
+    fetch_calls = _fetch(monkeypatch, fetched)
+
+    with SessionLocal() as db:
+        gone = _job(db, pending_submission=json.dumps(_qbt_pending(download_client_service.new_qbt_one_time_tag())))
+        gone.source_file_path = '/media/Another Copy/Direct Movie 2025.mkv'
+        db.commit()
+        library_id = gone.library_id
+        _delete_one(db, gone)
+
+        other = DownloadJob(
+            library_id=library_id, source_file_path='/media/Direct Movie 2025.mkv',
+            status=DownloadJobStatus.searching.value,
+        )
+        db.add(other)
+        db.commit()
+        _do_search(db, other, PROWLARR, _qbt(), _sab(enabled=False))
+        db.refresh(other)
+
+        assert other.error_message == 'Waiting for qBittorrent to confirm an earlier download'
+    assert fetch_calls == [] and fake.adds == []
+
+
+def test_a_searching_job_whose_library_is_gone_still_has_its_add_settled(monkeypatch):
+    token = download_client_service.new_qbt_one_time_tag()
+    fake = FakeQbittorrent(monkeypatch, [_our_torrent(token)])
+    _monitor_settings(monkeypatch)
+    monkeypatch.setattr(download_monitor_service.notification_service, 'enqueue_download_job_failed', lambda _dj: None)
+
+    with SessionLocal() as db:
+        dj = _job(db, pending_submission=json.dumps(_qbt_pending(token, hashes=['a' * 40])))
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        db.commit()
+        for _poll in range(2):
+            _process_searching_jobs(db)
+        db.refresh(dj)
+
+        assert dj.status == DownloadJobStatus.failed.value and dj.pending_submission is None
+        assert _owned(db, 'a' * 40) is not None
+    assert len(fake.torrents) == 1 and fake.one_time_tags() == []
+
+
+
+def test_parked_add_whose_torrent_appears_between_the_two_looks_is_still_ours(monkeypatch, _quiet_routes):
+    token = download_client_service.new_qbt_one_time_tag()
+    fake = FakeQbittorrent(monkeypatch)
+    fake._hidden = [_our_torrent(token)]
+    fake.hidden_for_lookups = 1         # not there for the tag lookup, there for the full listing
+    fake.known_tags.add(token)
+    _monitor_settings(monkeypatch)
+
+    with SessionLocal() as db:
+        dj = _job(db, pending_submission=json.dumps(_qbt_pending(token, hashes=['a' * 40])))
+        _delete_one(db, dj)
+        _settle(db)
+
+        assert _owned(db, 'a' * 40) is not None and _parked_rows(db) == []
+    assert len(fake.torrents) == 1 and fake.one_time_tags() == []
+
+
+@pytest.mark.parametrize('client', ['qbittorrent', 'sabnzbd'])
+def test_parked_removal_never_takes_a_download_a_job_is_tracking(monkeypatch, _quiet_routes, client):
+    # The add was answered after all and the job was linked to it, although it had been reset meanwhile.
+    token = download_client_service.new_qbt_one_time_tag()
+    qbt_fake = FakeQbittorrent(monkeypatch, [_our_torrent(token)])
+    sab_fake = FakeSabnzbd(monkeypatch, [
+        {'nzo_id': 'SABnzbd_nzo_ours', 'filename': TITLE, 'cat': 'opt-usenet', 'percentage': '5', 'status': 'Downloading'},
+    ])
+    is_qbt = client == 'qbittorrent'
+    client_id = 'a' * 40 if is_qbt else 'SABnzbd_nzo_ours'
+    _monitor_settings(
+        monkeypatch, qbt=_qbt(enabled=is_qbt), sab=_sab(enabled=not is_qbt, category='opt-usenet'),
+    )
+    monkeypatch.setattr(download_monitor_service, '_process_downloading_jobs', lambda _db: None)
+
+    with SessionLocal() as db:
+        pending = _qbt_pending(token, hashes=['a' * 40]) if is_qbt else _sab_pending()
+        dj = _job(db, pending_submission=json.dumps(pending))
+        _cancel(db, dj)
+        dj.status, dj.client_type, dj.download_hash = DownloadJobStatus.downloading.value, client, client_id
+        db.commit()
+        _settle(db)
+
+        assert _parked_rows(db) == []
+        assert ownership.get_owned_item(db, client, client_id) is not None
+    assert len(qbt_fake.torrents) == 1 and len(sab_fake.queue) == 1
+    assert 'delete' not in [name for name, _data in qbt_fake.changes]
+    assert [call for call in sab_fake.calls if call.get('name') == 'delete'] == []
+
+
+def test_parked_removal_that_fails_is_tried_again_instead_of_forgotten(monkeypatch, _quiet_routes):
+    token = download_client_service.new_qbt_one_time_tag()
+    fake = FakeQbittorrent(monkeypatch, [_our_torrent(token)])
+    fake.fail_delete = True
+    _monitor_settings(monkeypatch)
+
+    with SessionLocal() as db:
+        dj = _job(db, pending_submission=json.dumps(_qbt_pending(token, hashes=['a' * 40])))
+        _cancel(db, dj)
+        for _poll in range(2):
+            download_monitor_service._search_not_before.clear()
+            _settle(db)
+        assert len(_parked_rows(db)) == 1 and len(fake.torrents) == 1
+        assert _owned(db, 'a' * 40) is not None
+
+        fake.fail_delete = False
+        download_monitor_service._search_not_before.clear()
+        _settle(db)
+        assert _parked_rows(db) == [] and fake.torrents == []
+
+
+def test_parked_removal_interrupted_after_the_tag_came_off_is_finished_on_the_next_pass(monkeypatch, _quiet_routes):
+    token = download_client_service.new_qbt_one_time_tag()
+    fake = FakeQbittorrent(monkeypatch, [_our_torrent(token)])
+    _monitor_settings(monkeypatch)
+    real_ensure = download_client_service.ensure_qbt_share_limits
+    interruptions = iter([RuntimeError('stopped right after the tag was removed')])
+
+    def ensure(*args, **kwargs):
+        for error in interruptions:
+            raise error
+        return real_ensure(*args, **kwargs)
+
+    monkeypatch.setattr(download_client_service, 'ensure_qbt_share_limits', ensure)
+
+    with SessionLocal() as db:
+        dj = _job(db, pending_submission=json.dumps(_qbt_pending(token, hashes=['a' * 40])))
+        _cancel(db, dj)
+        download_monitor_service._settle_parked_submissions(db, _qbt(), _sab(enabled=False))
+        # Interrupted: the tag is gone, the torrent is still there, and the record still knows which one it is.
+        assert fake.one_time_tags() == [] and len(fake.torrents) == 1 and len(_parked_rows(db)) == 1
+
+        download_monitor_service._search_not_before.clear()
+        _settle(db)
+        assert _parked_rows(db) == [] and fake.torrents == [] and _owned(db, 'a' * 40) is None
+
+
+@pytest.mark.parametrize(('new_path', 'new_release'), [
+    # The same film under another file name, and the indexer now lists the release under another GUID.
+    ('/media/Direct Movie 2025.mp4', {**TORRENT_RELEASE, 'guid': 'guid-relisted'}),
+    # Another file altogether for which the same release title is picked, under another GUID.
+    ('/media/Elsewhere/Direct Movie 2025.mkv', {**TORRENT_RELEASE, 'guid': 'guid-relisted'}),
+])
+def test_same_title_under_another_path_or_guid_also_waits_for_the_old_add(
+    monkeypatch, _quiet_routes, new_path, new_release,
+):
+    fetched, _hashes = _fetched_torrent()
+    fake = FakeQbittorrent(monkeypatch)
+    _prowlarr(monkeypatch, [new_release])
+    fetch_calls = _fetch(monkeypatch, fetched)
+
+    with SessionLocal() as db:
+        gone = _job(db, pending_submission=json.dumps(_qbt_pending(download_client_service.new_qbt_one_time_tag())))
+        library_id = gone.library_id
+        _delete_one(db, gone)
+
+        other = DownloadJob(library_id=library_id, source_file_path=new_path, status=DownloadJobStatus.searching.value)
+        db.add(other)
+        db.commit()
+        _do_search(db, other, PROWLARR, _qbt(), _sab(enabled=False))
+        db.refresh(other)
+
+        assert other.error_message == 'Waiting for qBittorrent to confirm an earlier download'
+        assert other.status == DownloadJobStatus.searching.value
+    assert fetch_calls == [] and fake.adds == []
+
+
+def test_an_open_add_on_a_client_that_was_switched_off_is_kept_but_does_not_hold_the_file_up(
+    monkeypatch, _quiet_routes,
+):
+    FakeQbittorrent(monkeypatch)
+    sab_fake = FakeSabnzbd(monkeypatch)
+    _prowlarr(monkeypatch, [USENET_RELEASE])
+    _fetch(monkeypatch, FetchedRelease(kind='nzb', content=NZB))
+
+    with SessionLocal() as db:
+        gone = _job(db, pending_submission=json.dumps(_qbt_pending(download_client_service.new_qbt_one_time_tag())))
+        library_id, source = gone.library_id, gone.source_file_path
+        _delete_one(db, gone)
+
+        again = DownloadJob(library_id=library_id, source_file_path=source, status=DownloadJobStatus.searching.value)
+        db.add(again)
+        db.commit()
+        # qBittorrent has been switched off since; the user moved to SABnzbd.
+        _do_search(db, again, PROWLARR, _qbt(enabled=False), _sab(category='opt-usenet'))
+        db.refresh(again)
+
+        assert again.client_type == 'sabnzbd' and len(sab_fake.uploads) == 1
+        assert len(_parked_rows(db)) == 1          # still on record for when qBittorrent is back
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 9. A qBittorrent too old to take tags with a new torrent
+# ─────────────────────────────────────────────────────────────────────────────
+
+TOO_OLD = 'qBittorrent is too old; update to 4.3.2 or newer'
+
+
+@pytest.mark.parametrize(('version', 'too_old'), [
+    ('2.6.1', True), ('2.5', True), ('2.2.0', True), ('1.9.9', True),
+    ('2.6.2', False), ('2.6.10', False), ('2.7.0', False), ('2.8.3', False),
+    ('2.11.2', False), ('2.11', False), ('v2.9.3', False), ('3.0', False),
+])
+def test_web_api_version_parts_are_compared_as_numbers(version, too_old):
+    parsed = download_client_service.parse_qbt_webapi_version(version)
+    assert download_client_service.qbt_webapi_version_is_too_old(parsed) is too_old
+
+
+def test_web_api_version_2_11_is_newer_than_2_8():
+    parse = download_client_service.parse_qbt_webapi_version
+    assert parse('2.11') > parse('2.8') and parse('2.11.2') > parse('2.8.19')
+    assert parse('') is None and parse('Forbidden') is None and parse('2.x') is None
+
+
+@pytest.mark.parametrize('version', ['2.6.1', '2.2.1', '2.0'])
+def test_too_old_qbittorrent_gets_no_fetch_and_no_add_and_the_job_waits_with_a_clear_message(monkeypatch, version):
+    fake = FakeQbittorrent(monkeypatch)
+    fake.webapi_version = version
+    searches = _prowlarr(monkeypatch, [TORRENT_RELEASE])
+    fetched, _hashes = _fetched_torrent()
+    fetch_calls = _fetch(monkeypatch, fetched)
+    monkeypatch.setattr(
+        download_monitor_service, '_fallback_to_encode', lambda *_a, **_k: pytest.fail('must wait, not encode'),
+    )
+
+    with SessionLocal() as db:
+        dj = _job(db)
+        _poll_search(db, dj, _qbt(), _sab(enabled=False), polls=3)
+
+        assert dj.status == DownloadJobStatus.searching.value and dj.error_message == TOO_OLD
+        assert not dj.failed_release_keys and dj.pending_submission is None
+        assert dj.id in download_monitor_service._search_not_before     # waiting, not polling Prowlarr
+    assert searches == [] and fetch_calls == [] and fake.adds == []
+
+
+def test_qbittorrent_from_the_first_version_with_tags_on_add_is_used(monkeypatch):
+    fake = FakeQbittorrent(monkeypatch)
+    fake.webapi_version = '2.6.2'
+    db, dj, _calls = _submit_torrent(monkeypatch, fake)
+
+    assert len(fake.adds) == 1 and dj.status == DownloadJobStatus.downloading.value
+    db.close()
+
+
+def test_unreadable_web_api_version_is_treated_as_an_unreachable_client(monkeypatch):
+    fake = FakeQbittorrent(monkeypatch)
+    fake.webapi_version = None
+    searches = _prowlarr(monkeypatch, [TORRENT_RELEASE])
+    fetched, _hashes = _fetched_torrent()
+    fetch_calls = _fetch(monkeypatch, fetched)
+
+    with SessionLocal() as db:
+        dj = _job(db)
+        _poll_search(db, dj, _qbt(), _sab(enabled=False), polls=2)
+
+        assert dj.status == DownloadJobStatus.searching.value
+        assert dj.error_message == 'qBittorrent unreachable; will retry'
+        assert download_monitor_service._client_is_waiting('qbittorrent')
+    assert searches == [] and fetch_calls == [] and fake.adds == []
+
+
+def test_sabnzbd_is_used_when_qbittorrent_is_too_old(monkeypatch):
+    # Usenet is preferred anyway when both have the release; what matters here is
+    # that a too-old qBittorrent does not stop the job from using SABnzbd.
+    qbt_fake = FakeQbittorrent(monkeypatch)
+    qbt_fake.webapi_version = '2.5.1'
+    sab_fake = FakeSabnzbd(monkeypatch)
+    _prowlarr(monkeypatch, [TORRENT_RELEASE, USENET_RELEASE])
+    fetch_calls = _fetch(monkeypatch, FetchedRelease(kind='nzb', content=NZB))
+
+    with SessionLocal() as db:
+        dj = _job(db)
+        _poll_search(db, dj, _qbt(), _sab(category='opt-usenet'))
+
+        assert dj.client_type == 'sabnzbd' and dj.download_hash == 'SABnzbd_nzo_new1'
+    assert qbt_fake.adds == [] and len(sab_fake.uploads) == 1
+    assert [call['protocol'] for call in fetch_calls] == ['usenet']
+
+
+def test_too_old_qbittorrent_with_nothing_on_usenet_waits_instead_of_giving_up(monkeypatch):
+    qbt_fake = FakeQbittorrent(monkeypatch)
+    qbt_fake.webapi_version = '2.5.1'
+    sab_fake = FakeSabnzbd(monkeypatch)
+    _prowlarr(monkeypatch, [TORRENT_RELEASE])
+    fetch_calls = _fetch(monkeypatch, FetchError('must not be fetched'))
+    monkeypatch.setattr(
+        download_monitor_service, '_fallback_to_encode', lambda *_a, **_k: pytest.fail('must wait, not encode'),
+    )
+
+    with SessionLocal() as db:
+        dj = _job(db)
+        _poll_search(db, dj, _qbt(), _sab(category='opt-usenet'))
+        assert dj.status == DownloadJobStatus.searching.value and dj.error_message == TOO_OLD
+    assert fetch_calls == [] and qbt_fake.adds == [] and sab_fake.uploads == []
+
+
+@pytest.mark.parametrize(('version', 'warned'), [('2.6.1', True), ('2.6.2', False), ('2.11.2', False), (None, False)])
+def test_connection_test_warns_about_a_too_old_qbittorrent(monkeypatch, version, warned):
+    fake = FakeQbittorrent(monkeypatch)
+    fake.webapi_version = version
+    result = download_client_service.test_qbt_connection(_qbt())
+
+    assert result['success'] is True
+    assert (TOO_OLD in str(result.get('warning') or '')) is warned
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 10. Release GUIDs are never stored
+# ─────────────────────────────────────────────────────────────────────────────
+
+PASSKEY = 'PASSKEY0123456789'
+GUID_WITH_PASSKEY = f'https://indexer.example/details/42?passkey={PASSKEY}'
+RELEASE_WITH_PASSKEY_GUID = {**TORRENT_RELEASE, 'guid': GUID_WITH_PASSKEY}
+
+
+def _everything_stored(db):
+    """Every text column of every download-related row, as one string."""
+    from sqlalchemy import text
+
+    stored = []
+    for table in ('download_jobs', 'download_client_items', 'download_open_submissions'):
+        try:
+            stored.extend(str(tuple(row)) for row in db.execute(text(f'SELECT * FROM {table}')).fetchall())
+        except Exception:
+            db.rollback()
+    return '\n'.join(stored)
+
+
+def test_a_failed_release_is_remembered_by_the_hash_of_its_guid(monkeypatch, caplog):
+    FakeQbittorrent(monkeypatch)
+    _prowlarr(monkeypatch, [RELEASE_WITH_PASSKEY_GUID])
+    fetch_calls = _fetch(monkeypatch, FetchError('no torrent'))
+
+    with SessionLocal() as db, caplog.at_level(logging.DEBUG):
+        dj = _job(db)
+        _do_search(db, dj, PROWLARR, _qbt(max_download_retries=3), _sab(enabled=False))
+        db.refresh(dj)
+
+        assert json.loads(dj.failed_release_keys) == [_guid_key(GUID_WITH_PASSKEY)]
+        assert PASSKEY not in _everything_stored(db)
+        assert PASSKEY not in routes.DownloadJobResponse.from_orm(dj).model_dump_json()
+
+        # It is still skipped the next time, although only its hash is known.
+        monkeypatch.setattr(download_monitor_service, '_fallback_to_encode', lambda *_a, **_k: None)
+        _do_search(db, dj, PROWLARR, _qbt(max_download_retries=3), _sab(enabled=False))
+    assert len(fetch_calls) == 1
+    assert PASSKEY not in caplog.text
+
+
+def test_the_submission_record_and_the_tracked_job_hold_only_the_hash_of_the_guid(monkeypatch, caplog):
+    fake = FakeQbittorrent(monkeypatch)
+    _prowlarr(monkeypatch, [RELEASE_WITH_PASSKEY_GUID])
+    fetched, _hashes = _fetched_torrent()
+    _fetch(monkeypatch, fetched)
+    stored_at_add = []
+    real_add = download_client_service.add_qbt_torrent
+
+    def spying_add(settings, **kwargs):
+        with SessionLocal() as other:
+            stored_at_add.append(_everything_stored(other))
+        return real_add(settings, **kwargs)
+
+    monkeypatch.setattr(download_client_service, 'add_qbt_torrent', spying_add)
+
+    with SessionLocal() as db, caplog.at_level(logging.DEBUG):
+        dj = _job(db)
+        _do_search(db, dj, PROWLARR, _qbt(), _sab(enabled=False))
+        db.refresh(dj)
+
+        assert dj.status == DownloadJobStatus.downloading.value
+        assert dj.selected_release_key == _guid_key(GUID_WITH_PASSKEY)
+        assert PASSKEY not in _everything_stored(db)
+        assert PASSKEY not in routes.DownloadJobResponse.from_orm(dj).model_dump_json()
+    assert len(fake.adds) == 1
+    assert _guid_key(GUID_WITH_PASSKEY) in stored_at_add[0] and PASSKEY not in stored_at_add[0]
+    assert PASSKEY not in caplog.text
+
+
+def test_stored_guids_are_converted_once_at_startup_and_failed_releases_stay_skipped(monkeypatch):
+    from app.core import database
+
+    FakeQbittorrent(monkeypatch)
+    _prowlarr(monkeypatch, [RELEASE_WITH_PASSKEY_GUID])
+    fetch_calls = _fetch(monkeypatch, FetchError('must not be fetched: it failed before the update'))
+    monkeypatch.setattr(download_monitor_service, '_fallback_to_encode', lambda *_a, **_k: None)
+    raw_key = f'guid:{GUID_WITH_PASSKEY}'
+    token = download_client_service.new_qbt_one_time_tag()
+
+    with SessionLocal() as db:
+        # Rows as the previous version wrote them.
+        searching = _job(db, failed_release_keys=json.dumps([raw_key, 'protocol:usenet', 'title:x:idx:1:proto:torrent']))
+        tracked = DownloadJob(
+            library_id=searching.library_id, source_file_path='/media/Other 2020.mkv',
+            status=DownloadJobStatus.downloading.value, selected_release_key=raw_key,
+            pending_submission=json.dumps(_qbt_pending(token, release={'title': TITLE, 'key': raw_key})),
+        )
+        db.add(tracked)
+        db.commit()
+        searching_id, tracked_id = searching.id, tracked.id
+
+    database.init_db()
+    with SessionLocal() as db:
+        after_first = _everything_stored(db)
+    database.init_db()                       # safe to repeat: nothing changes the second time
+
+    hashed = _guid_key(GUID_WITH_PASSKEY)
+    with SessionLocal() as db:
+        assert _everything_stored(db) == after_first and PASSKEY not in after_first
+        searching, tracked = db.get(DownloadJob, searching_id), db.get(DownloadJob, tracked_id)
+        assert json.loads(searching.failed_release_keys) == sorted(
+            [hashed, 'protocol:usenet', 'title:x:idx:1:proto:torrent'],
+        )
+        assert tracked.selected_release_key == hashed
+        pending = json.loads(tracked.pending_submission)
+        assert pending['release']['key'] == hashed and pending['token'] == token
+
+        _do_search(db, searching, PROWLARR, _qbt(), _sab(enabled=False))
+    assert fetch_calls == []                 # the release that failed before the update is still skipped
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 11. SABnzbd: "not there" and "could not look" are different answers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_sab_release_lookup_tells_not_there_from_could_not_look(monkeypatch):
+    fake = FakeSabnzbd(monkeypatch, [{'nzo_id': 'SABnzbd_nzo_there', 'filename': TITLE, 'cat': 'radarr'}])
+    assert download_client_service.find_sab_nzo_for_release(_sab(), TITLE) == 'SABnzbd_nzo_there'
+    assert download_client_service.find_sab_nzo_for_release(_sab(), 'Some.Other.Film.1999.1080p') == ''
+
+    fake.readable = False
+    assert download_client_service.find_sab_nzo_for_release(_sab(), TITLE) is None
+
+    monkeypatch.setattr(
+        download_client_service, '_sab_api', lambda _s, **_p: {'status': False, 'error': 'API Key Incorrect'},
+    )
+    assert download_client_service.find_sab_nzo_for_release(_sab(), TITLE) is None
+
+
+def test_a_lookup_that_fails_before_an_upload_means_no_fetch_and_no_upload(monkeypatch):
+    fake = FakeSabnzbd(monkeypatch)
+    _prowlarr(monkeypatch, [USENET_RELEASE])
+    fetch_calls = _fetch(monkeypatch, FetchedRelease(kind='nzb', content=NZB))
+    looked = []
+    real_lookup = download_client_service.find_sab_nzo_for_release
+
+    def lookup_while_sabnzbd_is_down(settings, name):
+        # SABnzbd answered the listing a moment ago and stops answering now.
+        looked.append(name)
+        fake.readable = False
+        try:
+            return real_lookup(settings, name)
+        finally:
+            fake.readable = True
+
+    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lookup_while_sabnzbd_is_down)
+
+    with SessionLocal() as db:
+        dj = _job(db)
+        _do_search(db, dj, PROWLARR, _qbt(enabled=False), _sab(category='opt-usenet', max_download_retries=3))
+        db.refresh(dj)
+
+        assert looked == [TITLE]
+        assert dj.status == DownloadJobStatus.searching.value
+        assert dj.error_message == 'SABnzbd unreachable; will retry'
+        assert not dj.failed_release_keys and dj.pending_submission is None
+        # The existing client-down wait is on: nothing is searched for meanwhile.
+        assert download_monitor_service._client_is_waiting('sabnzbd')
+    assert fetch_calls == [] and fake.uploads == []
+
+
+def test_a_failed_lookup_for_a_missing_sab_job_does_not_send_the_job_off_to_search_again(monkeypatch):
+    fake = FakeSabnzbd(monkeypatch)
+    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _s, _name: None)
+    monkeypatch.setattr(
+        download_monitor_service, '_retry_failed_download', lambda *_a, **_k: pytest.fail('must wait, not search again'),
+    )
+    monkeypatch.setattr(
+        download_monitor_service, '_fallback_to_encode', lambda *_a, **_k: pytest.fail('must wait, not encode'),
+    )
+
+    with SessionLocal() as db:
+        ownership.record_owned_item(db, 'sabnzbd', 'SABnzbd_nzo_ours', category='opt-usenet')
+        dj = _job(
+            db, status=DownloadJobStatus.downloading.value, client_type='sabnzbd', download_hash='SABnzbd_nzo_ours',
+            release_name=TITLE, download_started_at=datetime(2020, 1, 1, tzinfo=UTC),
+        )
+        _check_download_progress(db, dj, _qbt(enabled=False), _sab(category='opt-usenet'))
+        db.refresh(dj)
+
+        assert dj.status == DownloadJobStatus.downloading.value and dj.download_hash == 'SABnzbd_nzo_ours'
+    assert fake.uploads == []
+
+
+def test_too_old_qbittorrent_with_only_a_doubtful_usenet_match_waits_too(monkeypatch):
+    qbt_fake = FakeQbittorrent(monkeypatch)
+    qbt_fake.webapi_version = '2.5.1'
+    sab_fake = FakeSabnzbd(monkeypatch)
+    _prowlarr(monkeypatch, [TORRENT_RELEASE, {**USENET_RELEASE, 'title': 'Direct.Movie.1080p.WEB-DL'}])
+    fetch_calls = _fetch(monkeypatch, FetchError('must not be fetched'))
+    monkeypatch.setattr(
+        download_monitor_service, '_fallback_to_encode', lambda *_a, **_k: pytest.fail('must wait, not encode'),
+    )
+
+    with SessionLocal() as db:
+        dj = _job(db)
+        _poll_search(db, dj, _qbt(), _sab(category='opt-usenet'))
+        assert dj.status == DownloadJobStatus.searching.value and dj.error_message == TOO_OLD
+    assert fetch_calls == [] and qbt_fake.adds == [] and sab_fake.uploads == []
+
+
+def test_a_malformed_stored_guid_cannot_stop_the_conversion():
+    from app.core.release_keys import protect_release_key
+
+    assert protect_release_key('guid:\ud800broken').startswith('guid-sha256:')

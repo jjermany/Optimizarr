@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core.release_keys import guid_release_key
 from app.api import routes
 from app.core.database import SessionLocal
 from app.models.auth import AdminUser, AuthSession
@@ -2729,6 +2730,7 @@ def test_download_history_delete_and_retry_keeps_seed_and_queues_search(tmp_path
     payload = response.json()
     assert payload['status'] == DownloadJobStatus.pending.value
     assert payload['download_hash'] is None
-    assert 'guid:first-release' in json.loads(payload['failed_release_keys'])
+    assert guid_release_key('first-release') in json.loads(payload['failed_release_keys'])
+    assert 'first-release' not in response.text
     assert not imported.exists()
     assert seed_file.exists()

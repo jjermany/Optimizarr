@@ -3,6 +3,7 @@ from app.models.download_client_item import DownloadClientItem
 from app.models.download_client_settings import DownloadClientSettings
 from app.models.discovery_index import DiscoveryFileIndex
 from app.models.download_job import DownloadJob
+from app.models.download_open_submission import DownloadOpenSubmission
 from app.models.event_log import EventLog
 from app.models.job import Job, OptimizationJob
 from app.models.library import Library, LibraryProfile
@@ -20,6 +21,7 @@ __all__ = [
     'DownloadClientSettings',
     'DiscoveryFileIndex',
     'DownloadJob',
+    'DownloadOpenSubmission',
     'EventLog',
     'Job',
     'OptimizationJob',

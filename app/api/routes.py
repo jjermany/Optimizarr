@@ -1609,6 +1609,9 @@ def update_library(
 def delete_library(library_id: int, _: None = Depends(require_ui_auth), db: Session = Depends(get_db)) -> None:
     library = _get_library_or_404(db, library_id)
     payload = LibraryResponse.from_orm_library(library).model_dump()
+    # An add one of this library's download jobs left unanswered is still settled.
+    from app.services import download_monitor_service as _open_adds
+    _open_adds.park_open_submissions(db, db.query(DownloadJob).filter(DownloadJob.library_id == library.id))
     db.delete(library)
     db.commit()
     broker.publish_library_update('deleted', payload)
@@ -1990,6 +1993,8 @@ def _promote_encode_to_download(db: Session, job, *, cancel_job_first: bool = Fa
     if reusable_download_job is not None:
         from datetime import datetime as _dt
 
+        from app.services import download_monitor_service as _open_adds
+        _open_adds.park_open_submission(db, reusable_download_job, on_found=_open_adds.PARKED_KEEP)
         reusable_download_job.status = DownloadJobStatus.pending.value
         reusable_download_job.error_message = None
         reusable_download_job.search_query = None
@@ -2197,6 +2202,8 @@ def remove_all_jobs_endpoint(_: None = Depends(require_ui_auth), db: Session = D
         row[0] for row in db.query(DownloadJob.id).filter(DownloadJob.status.in_(_TERMINAL_DL)).all()
     ]
     if removed_download_job_ids:
+        from app.services import download_monitor_service as _open_adds
+        _open_adds.park_open_submissions(db, db.query(DownloadJob).filter(DownloadJob.id.in_(removed_download_job_ids)))
         db.query(DownloadJob).filter(DownloadJob.id.in_(removed_download_job_ids)).delete(synchronize_session=False)
     db.commit()
     _record_log_event(
@@ -2273,6 +2280,8 @@ def clear_queue_endpoint(_: None = Depends(require_ui_auth), db: Session = Depen
         row[0] for row in db.query(DownloadJob.id).filter(DownloadJob.status.in_(active_download_statuses)).all()
     ]
     if removed_download_job_ids:
+        from app.services import download_monitor_service as _open_adds
+        _open_adds.park_open_submissions(db, db.query(DownloadJob).filter(DownloadJob.id.in_(removed_download_job_ids)))
         db.query(DownloadJob).filter(DownloadJob.id.in_(removed_download_job_ids)).delete(synchronize_session=False)
 
     db.commit()
@@ -2763,7 +2772,9 @@ def retry_reviewed_download(
         save_path=str(review.get('save_path') or '') or None,
         delete_files=True,
     )
-    failed = set(json.loads(dj.failed_release_keys or '[]'))
+    from app.services import download_monitor_service as _open_adds
+    _open_adds.park_open_submission(db, dj, on_found=_open_adds.PARKED_REMOVE)
+    failed = _open_adds._load_failed_release_keys(dj)
     if failed_key:
         failed.add(failed_key)
     dj.failed_release_keys = json.dumps(sorted(failed)) if failed else None
@@ -2821,6 +2832,8 @@ def fallback_reviewed_download(
         save_path=str(review.get('save_path') or '') or None,
         delete_files=True,
     )
+    from app.services import download_monitor_service as _open_adds
+    _open_adds.park_open_submission(db, dj, on_found=_open_adds.PARKED_REMOVE)
     dj.review_data = None
     _fallback_to_encode(db, dj, library, profile)
     return DownloadJobResponse.from_orm(dj)
@@ -2882,6 +2895,10 @@ def cancel_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Ses
                 raise HTTPException(status_code=502, detail='Failed to remove item from SABnzbd')
             _ownership.forget_owned_item(db, 'sabnzbd', dj.download_hash)
 
+    # An add that is still unanswered is settled apart from the job, and what
+    # it created is removed, as the download this job points at is above.
+    from app.services import download_monitor_service as _open_adds
+    _open_adds.park_open_submission(db, dj, on_found=_open_adds.PARKED_REMOVE)
     dj.status = DownloadJobStatus.pending.value
     dj.error_message = None
     dj.search_query = None
@@ -2924,6 +2941,8 @@ def delete_all_download_jobs(_: None = Depends(require_ui_auth), db: Session = D
     """Delete all download jobs regardless of state."""
     removed_ids = [row[0] for row in db.query(DownloadJob.id).all()]
     if removed_ids:
+        from app.services import download_monitor_service as _open_adds
+        _open_adds.park_open_submissions(db, db.query(DownloadJob).filter(DownloadJob.id.in_(removed_ids)))
         db.query(DownloadJob).filter(DownloadJob.id.in_(removed_ids)).delete(synchronize_session=False)
     db.commit()
     for download_job_id in removed_ids:
@@ -2942,6 +2961,8 @@ def delete_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Ses
     dj = db.query(DownloadJob).filter(DownloadJob.id == job_id).first()
     if dj is None:
         raise HTTPException(status_code=404, detail='Download job not found')
+    from app.services import download_monitor_service as _open_adds
+    _open_adds.park_open_submission(db, dj, on_found=_open_adds.PARKED_KEEP)
     db.delete(dj)
     db.commit()
     _record_log_event(
@@ -2966,6 +2987,7 @@ def retry_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Sess
     # Remove the abandoned client item before forgetting its hash, otherwise it
     # is orphaned in qBit/SAB (completed qBit seeds are left untouched).
     _dms._cleanup_download_attempt_before_reset(db, dj)
+    _dms.park_open_submission(db, dj, on_found=_dms.PARKED_REMOVE)
     dj.status = DownloadJobStatus.pending.value
     dj.error_message = None
     dj.search_query = None
@@ -3066,6 +3088,8 @@ def delete_downloaded_file(
         if failed_key:
             failed.add(failed_key)
         dj.failed_release_keys = json.dumps(sorted(failed)) if failed else None
+        from app.services import download_monitor_service as _open_adds
+        _open_adds.park_open_submission(db, dj, on_found=_open_adds.PARKED_KEEP)
         dj.status = DownloadJobStatus.pending.value
         dj.error_message = None
         dj.search_query = None
