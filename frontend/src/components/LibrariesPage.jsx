@@ -1,103 +1,154 @@
-import { libraryQueueCount } from '../lib/appUtils';
+import { useState } from 'react';
+
+import { describeLibraryProfile, scrollToLibraryEditor } from '../lib/libraryProfile';
 import { BrowseButton, Btn, FormField, SectionCard, SectionTitle, TextInput, Toggle } from './ui';
 
-/** Add form and library list; `children` is the editor for the selected library. */
+const TOUCH = 'min-h-10 sm:min-h-0';
+
+function AddLibraryForm({ draft, setDraft, errors, saving, onSubmit, onCancel, onBrowse }) {
+  return (
+    <form
+      className="space-y-3"
+      noValidate
+      onSubmit={(event) => { event.preventDefault(); onSubmit(); }}
+    >
+      <FormField label="Name" error={errors.name}>
+        <TextInput
+          type="text"
+          value={draft.name}
+          onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
+          placeholder="My Movies"
+        />
+      </FormField>
+      <FormField label="Path" hint="The folder as Optimizarr sees it, inside the container." error={errors.path}>
+        <div className="flex gap-2">
+          <TextInput
+            type="text"
+            value={draft.path}
+            onChange={(e) => setDraft((prev) => ({ ...prev, path: e.target.value }))}
+            placeholder="/data/movies"
+          />
+          <BrowseButton label="Browse for new library path" onClick={() => onBrowse('new', draft.path)} />
+        </div>
+      </FormField>
+      <Toggle
+        checked={draft.enabled}
+        onChange={(e) => setDraft((prev) => ({ ...prev, enabled: e.target.checked }))}
+        label="Enabled"
+      />
+      <div className="flex gap-2 pt-1">
+        <Btn type="submit" disabled={saving}>{saving ? 'Adding…' : 'Add Library'}</Btn>
+        {onCancel && <Btn variant="ghost" onClick={onCancel}>Cancel</Btn>}
+      </div>
+    </form>
+  );
+}
+
+function LibraryListItem({ item: { library, state, queue }, profile, selected, onEdit, onToggle, onScan }) {
+  return (
+    <li className={`rounded-control border px-3 py-2.5 ${selected ? 'border-accent-line bg-accent-soft' : 'border-line bg-sunken'}`}>
+      <div className="flex items-start justify-between gap-3">
+        <button type="button" aria-current={selected ? 'true' : undefined} className="min-w-0 flex-1 text-left" onClick={onEdit}>
+          <span className="block truncate text-body font-medium text-fg">{library.name}</span>
+          <span className="block truncate text-meta text-fg-muted" title={library.path}>{library.path}</span>
+        </button>
+        <span title="Takes effect right away" className="flex items-center gap-2 text-meta text-fg-secondary">
+          <span aria-hidden="true">{library.enabled ? 'On' : 'Off'}</span>
+          <Toggle
+            ariaLabel={`${library.enabled ? 'Disable' : 'Enable'} ${library.name} (takes effect right away)`}
+            checked={library.enabled}
+            onChange={(e) => onToggle(e.target.checked)}
+          />
+        </span>
+      </div>
+      <p className="mt-1.5 text-meta text-fg-secondary">{describeLibraryProfile(profile)}</p>
+      <div className="mt-2 flex items-center justify-between gap-3">
+        <p className="min-w-0 text-meta text-fg-muted">{state} · {queue} in queue</p>
+        <div className="flex shrink-0 gap-2">
+          <Btn size="sm" variant="secondary" className={TOUCH} aria-label={`Scan ${library.name}`} disabled={Boolean(library.scanning)} onClick={onScan}>
+            {library.scanning ? 'Scanning…' : 'Scan'}
+          </Btn>
+          <Btn size="sm" variant="secondary" className={TOUCH} aria-label={`Edit ${library.name}`} onClick={onEdit}>Edit</Btn>
+        </div>
+      </div>
+    </li>
+  );
+}
+
+/** Library list and add form; `children` is the editor for the selected library. */
 export default function LibrariesPage({
-  libraries,
-  jobs,
-  downloadJobs,
+  libraryStates,
+  libraryProfiles,
   selectedLibraryId,
   libraryDraft,
   setLibraryDraft,
   libraryFormErrors,
   savingLibrary,
-  deletingLibraryId,
   onCreateLibrary,
   onSelectLibrary,
   onToggleLibrary,
   onScanLibrary,
-  onDeleteLibrary,
   onBrowse,
   children,
 }) {
-  return (
-    <section className="min-w-0 grid animate-fade-in items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]">
+  const [adding, setAdding] = useState(false);
 
-      {/* Left: list + add form */}
-      <div className="min-w-0 space-y-4">
-        <SectionCard>
-          <SectionTitle>Add Library</SectionTitle>
-          <div className="grid gap-3 md:grid-cols-2">
-            <FormField label="Name" error={libraryFormErrors.name} span2>
-              <TextInput
-                type="text"
-                value={libraryDraft.name}
-                onChange={(e) => setLibraryDraft((prev) => ({ ...prev, name: e.target.value }))}
-                placeholder="My Movies"
-              />
-            </FormField>
-            <FormField label="Path" error={libraryFormErrors.path} span2>
-              <div className="flex gap-2">
-                <TextInput
-                  type="text"
-                  value={libraryDraft.path}
-                  onChange={(e) => setLibraryDraft((prev) => ({ ...prev, path: e.target.value }))}
-                  placeholder="/data/movies"
-                />
-                <BrowseButton label="Browse for new library path" onClick={() => onBrowse('new', libraryDraft.path)} />
-              </div>
-            </FormField>
-            <div className="md:col-span-2">
-              <Toggle
-                checked={libraryDraft.enabled}
-                onChange={(e) => setLibraryDraft((prev) => ({ ...prev, enabled: e.target.checked }))}
-                label="Enabled"
-              />
-            </div>
-          </div>
-          <Btn variant="primary" className="mt-4" disabled={savingLibrary} onClick={onCreateLibrary}>
-            {savingLibrary ? 'Adding…' : 'Add Library'}
-          </Btn>
+  const form = (onCancel) => (
+    <AddLibraryForm
+      draft={libraryDraft}
+      setDraft={setLibraryDraft}
+      errors={libraryFormErrors}
+      saving={savingLibrary}
+      onSubmit={async () => { if (await onCreateLibrary()) setAdding(false); }}
+      onCancel={onCancel}
+      onBrowse={onBrowse}
+    />
+  );
+
+  if (libraryStates.length === 0) {
+    return (
+      <section className="animate-fade-in">
+        <SectionCard className="mx-auto max-w-xl p-5">
+          <h2 className="text-title font-semibold text-fg">Add your first library</h2>
+          <p className="mt-1 mb-4 text-body text-fg-secondary">
+            A library is a folder of movies or shows. Optimizarr looks through it for large files and
+            re-encodes them, or downloads a smaller copy if you turn that on. You choose the quality,
+            language and schedule after adding it.
+          </p>
+          {form(null)}
         </SectionCard>
+      </section>
+    );
+  }
 
+  return (
+    <section className="grid min-w-0 animate-fade-in items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+      <div className="min-w-0 space-y-4 xl:sticky xl:top-16 xl:max-h-[calc(100dvh-5rem)] xl:overflow-y-auto">
         <SectionCard>
-          <SectionTitle>Libraries</SectionTitle>
-          <div className="space-y-2">
-            {libraries.map((library) => (
-              <div
-                key={library.id}
-                className={`flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-control border px-3 py-2 ${
-                  selectedLibraryId === library.id
-                    ? 'border-accent-line bg-accent-soft'
-                    : 'border-line bg-sunken hover:border-line-strong'
-                }`}
-              >
-                <button type="button" className="min-w-40 flex-1 text-left" onClick={() => onSelectLibrary(library.id)}>
-                  <p className="truncate text-body font-medium text-fg">{library.name}</p>
-                  <p className="truncate text-meta text-fg-muted">{library.path}</p>
-                  <p className="text-meta text-fg-muted">Queue: {libraryQueueCount(library, jobs, downloadJobs)}</p>
-                </button>
-                <div className="flex shrink-0 items-center gap-2">
-                  <Toggle
-                    ariaLabel={`${library.enabled ? 'Disable' : 'Enable'} ${library.name}`}
-                    checked={library.enabled}
-                    onChange={(e) => onToggleLibrary(library.id, e.target.checked)}
-                  />
-                  <Btn size="sm" variant="secondary" disabled={Boolean(library.scanning)} onClick={() => onScanLibrary(library.id)}>
-                    {library.scanning ? 'Scanning…' : 'Scan'}
-                  </Btn>
-                  <Btn size="sm" variant="danger" disabled={deletingLibraryId === library.id} onClick={() => onDeleteLibrary(library.id)}>
-                    {deletingLibraryId === library.id ? 'Deleting…' : 'Delete'}
-                  </Btn>
-                </div>
-              </div>
-            ))}
+          <div className="mb-3 flex items-center justify-between gap-3">
+            <SectionTitle className="mb-0">Your libraries</SectionTitle>
+            {!adding && <Btn size="sm" variant="secondary" className={TOUCH} onClick={() => setAdding(true)}>Add Library</Btn>}
           </div>
+          {adding && (
+            <div className="mb-4 rounded-control border border-line-strong p-3">{form(() => setAdding(false))}</div>
+          )}
+          <ul className="space-y-2">
+            {libraryStates.map((item) => (
+              <LibraryListItem
+                key={item.library.id}
+                item={item}
+                profile={libraryProfiles?.[item.library.id]}
+                selected={selectedLibraryId === item.library.id}
+                onEdit={() => { if (onSelectLibrary(item.library.id) !== false) scrollToLibraryEditor(); }}
+                onToggle={(enabled) => onToggleLibrary(item.library.id, enabled)}
+                onScan={() => onScanLibrary(item.library.id)}
+              />
+            ))}
+          </ul>
         </SectionCard>
       </div>
 
-      {/* Right: profile editor */}
-      <SectionCard>
+      <SectionCard className="p-0">
         {children}
       </SectionCard>
     </section>

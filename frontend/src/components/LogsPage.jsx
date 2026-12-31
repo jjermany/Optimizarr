@@ -11,7 +11,7 @@ import {
   logSeverityTextClass,
 } from '../lib/appUtils';
 import AppLogView from './AppLogView';
-import { Btn, SectionCard, SectionTitle, SelectInput, TextInput } from './ui';
+import { Btn, FormField, SectionCard, SectionTitle, SelectInput, TextInput } from './ui';
 
 const LOGS_VIEW_KEY = 'optimizarr.logsView';
 const LOG_VIEWS = [
@@ -89,10 +89,24 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
   }
 
   return (
-    <section className="animate-fade-in space-y-5">
+    <section className="animate-fade-in">
       <SectionCard>
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <SectionTitle>Logs</SectionTitle>
+        <SectionTitle className="sr-only">{LOG_VIEWS.find((view) => view.id === logsView)?.label}</SectionTitle>
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-3">
+          <div role="tablist" aria-label="Which log to show" className="inline-flex gap-1 rounded-control border border-line bg-sunken p-1">
+            {LOG_VIEWS.map((view) => (
+              <button
+                key={view.id}
+                type="button"
+                role="tab"
+                aria-selected={logsView === view.id}
+                onClick={() => chooseLogsView(view.id)}
+                className={`min-h-10 rounded-md px-3 py-1 text-meta font-semibold sm:min-h-8 ${logsView === view.id ? 'bg-accent-soft text-accent' : 'text-fg-secondary hover:bg-raised hover:text-fg'}`}
+              >
+                {view.label}
+              </button>
+            ))}
+          </div>
           <div className={`flex flex-wrap items-center gap-2 ${logsView === 'events' ? '' : 'hidden'}`}>
             <Btn variant="secondary" size="sm" disabled={loadingLogs || clearingLogs} onClick={onRefresh}>
               {loadingLogs ? 'Refreshing...' : 'Refresh'}
@@ -103,20 +117,6 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
           </div>
         </div>
 
-        <div role="tablist" aria-label="Which log to show" className="mb-2 flex flex-wrap gap-2">
-          {LOG_VIEWS.map((view) => (
-            <button
-              key={view.id}
-              type="button"
-              role="tab"
-              aria-selected={logsView === view.id}
-              onClick={() => chooseLogsView(view.id)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${logsView === view.id ? 'bg-accent text-accent-fg' : 'bg-raised text-fg-secondary hover:bg-raised-hover'}`}
-            >
-              {view.label}
-            </button>
-          ))}
-        </div>
         <p className="mb-4 text-xs text-fg-muted">{LOG_VIEWS.find((view) => view.id === logsView)?.hint}</p>
 
         {logsView === 'app' && <AppLogView pushToast={pushToast} onAuthError={onAuthError} />}
@@ -124,28 +124,34 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
         {logsView === 'events' && (
         <>
         <div className="mb-4 grid gap-3 md:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_minmax(0,1fr)]">
-          <TextInput
-            type="search"
-            value={logSearch}
-            onChange={(event) => { setLogSearch(event.target.value); setLogsPage(1); }}
-            placeholder="Search logs"
-          />
-          <SelectInput value={logEventFilter} onChange={(event) => { setLogEventFilter(event.target.value); setLogsPage(1); }}>
-            <option value="all">All events</option>
-            {logEventOptions.map((eventType) => (
-              <option key={eventType} value={eventType}>{formatLogEventType(eventType)}</option>
-            ))}
-          </SelectInput>
-          <SelectInput value={logSeverityFilter} onChange={(event) => { setLogSeverityFilter(event.target.value); setLogsPage(1); }}>
-            <option value="all">All severities</option>
-            {logSeverityOptions.map((severity) => (
-              <option key={severity} value={severity}>{severity}</option>
-            ))}
-          </SelectInput>
+          <FormField label="Search">
+            <TextInput
+              type="search"
+              value={logSearch}
+              onChange={(event) => { setLogSearch(event.target.value); setLogsPage(1); }}
+              placeholder="Text in the message or details"
+            />
+          </FormField>
+          <FormField label="Event">
+            <SelectInput value={logEventFilter} onChange={(event) => { setLogEventFilter(event.target.value); setLogsPage(1); }}>
+              <option value="all">All events</option>
+              {logEventOptions.map((eventType) => (
+                <option key={eventType} value={eventType}>{formatLogEventType(eventType)}</option>
+              ))}
+            </SelectInput>
+          </FormField>
+          <FormField label="Level">
+            <SelectInput value={logSeverityFilter} onChange={(event) => { setLogSeverityFilter(event.target.value); setLogsPage(1); }}>
+              <option value="all">All levels</option>
+              {logSeverityOptions.map((severity) => (
+                <option key={severity} value={severity}>{severity}</option>
+              ))}
+            </SelectInput>
+          </FormField>
         </div>
 
         <div className="overflow-hidden rounded-lg border border-line bg-sunken">
-          <div className="grid grid-cols-[9rem_5.5rem_minmax(8rem,12rem)_minmax(0,1fr)] items-center border-b border-line bg-sunken px-3 py-2 font-mono text-label uppercase text-fg-muted max-lg:hidden">
+          <div className="grid grid-cols-[9rem_5.5rem_minmax(8rem,12rem)_minmax(0,1fr)] items-center gap-2 border-b border-l-2 border-line border-l-transparent bg-sunken px-3 py-2 font-mono text-label uppercase text-fg-muted max-lg:hidden">
             <span>Time</span>
             <span>Level</span>
             <span>Event</span>
@@ -168,9 +174,9 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
                 return (
                   <div
                     key={log.id}
-                    className={`border-l-2 border-b border-line px-3 py-2.5 last:border-b-0 ${logSeverityRowClass(log.severity)}`}
+                    className={`border-l-2 border-b border-line px-3 py-1.5 last:border-b-0 ${logSeverityRowClass(log.severity)}`}
                   >
-                    <div className="grid gap-2 lg:grid-cols-[9rem_5.5rem_minmax(8rem,12rem)_minmax(0,1fr)] lg:items-start">
+                    <div className="flex flex-wrap gap-x-3 lg:grid lg:gap-2 lg:grid-cols-[9rem_5.5rem_minmax(8rem,12rem)_minmax(0,1fr)] lg:items-start">
                       <time className="font-mono text-meta leading-5 text-fg-muted">
                         {formatLogCreatedAt(log.created_at)}
                       </time>
@@ -180,10 +186,10 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
                       <span className="truncate font-mono text-meta leading-5 text-fg-muted" title={formatLogEventType(log.event_type)}>
                         {formatLogEventType(log.event_type)}
                       </span>
-                      <div className="min-w-0">
-                        <p className="wrap-break-word text-sm leading-5 text-fg">{log.message}</p>
+                      <div className="min-w-0 max-lg:w-full">
+                        <p className="wrap-break-word font-mono text-meta leading-5 text-fg">{log.message}</p>
                         {detailEntries.length > 0 && (
-                          <dl className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-label leading-5 text-fg-muted">
+                          <dl className="mt-0.5 flex flex-wrap gap-x-3 font-mono text-label text-fg-muted">
                             {detailEntries.map(([key, value]) => (
                               <div key={key} className="min-w-0 max-w-full">
                                 <dt className="inline text-fg-muted">{key}=</dt>
@@ -216,7 +222,8 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
                   key={pageNum}
                   type="button"
                   onClick={() => setLogsPage(pageNum)}
-                  className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${logsPage === pageNum ? 'bg-accent text-accent-fg' : 'bg-raised text-fg-secondary hover:bg-raised-hover'}`}
+                  aria-current={logsPage === pageNum ? 'page' : undefined}
+                  className={`min-h-10 min-w-10 rounded-control px-2 py-1 text-meta font-medium tabular-nums sm:min-h-7 sm:min-w-7 ${logsPage === pageNum ? 'bg-accent-soft text-accent' : 'bg-raised text-fg-secondary hover:bg-raised-hover'}`}
                 >
                   {pageNum}
                 </button>

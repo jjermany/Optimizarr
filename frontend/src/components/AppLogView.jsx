@@ -8,7 +8,7 @@ import {
   filterAppLog,
   logSeverityRowClass,
 } from '../lib/appUtils';
-import { Btn, btnClass, SelectInput, TextInput } from './ui';
+import { Btn, btnClass, FormField, SelectInput, TextInput } from './ui';
 
 const REFRESH_MS = 5000;
 const LINE_LIMITS = [500, 1000, 2500, 5000];
@@ -71,24 +71,29 @@ function AppLogView({ pushToast, onAuthError }) {
   return (
     <div>
       <div className="mb-4 grid gap-3 md:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_minmax(0,1fr)]">
-        <TextInput
-          type="search"
-          value={search}
-          onChange={(event) => setSearch(event.target.value)}
-          placeholder="Search the log (e.g. job 1010)"
-          aria-label="Search the application log"
-        />
-        <SelectInput value={level} onChange={(event) => setLevel(event.target.value)} aria-label="Lowest level to show">
-          <option value="all">All levels</option>
-          {APP_LOG_LEVELS.map((name) => (
-            <option key={name} value={name}>{name === 'ERROR' ? 'Errors only' : `${name[0]}${name.slice(1).toLowerCase()} and above`}</option>
-          ))}
-        </SelectInput>
-        <SelectInput value={limit} onChange={(event) => setLimit(Number(event.target.value))} aria-label="How many lines to load">
-          {LINE_LIMITS.map((count) => (
-            <option key={count} value={count}>Last {count} lines</option>
-          ))}
-        </SelectInput>
+        <FormField label="Search">
+          <TextInput
+            type="search"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder="Search the log (e.g. job 1010)"
+          />
+        </FormField>
+        <FormField label="Level">
+          <SelectInput value={level} onChange={(event) => setLevel(event.target.value)}>
+            <option value="all">All levels</option>
+            {APP_LOG_LEVELS.map((name) => (
+              <option key={name} value={name}>{name === 'ERROR' ? 'Errors only' : `${name[0]}${name.slice(1).toLowerCase()} and above`}</option>
+            ))}
+          </SelectInput>
+        </FormField>
+        <FormField label="Lines to load">
+          <SelectInput value={limit} onChange={(event) => setLimit(Number(event.target.value))}>
+            {LINE_LIMITS.map((count) => (
+              <option key={count} value={count}>Last {count} lines</option>
+            ))}
+          </SelectInput>
+        </FormField>
       </div>
 
       <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -125,7 +130,7 @@ function AppLogView({ pushToast, onAuthError }) {
             {shown.map((entry) => (
               <div
                 key={`${entry.id}-${entry.time}`}
-                className={`border-b border-l-2 border-line px-3 py-1.5 font-mono text-meta leading-5 last:border-b-0 ${logSeverityRowClass(entry.level)}`}
+                className={`border-b border-l-2 border-line px-3 py-1 font-mono text-meta leading-5 last:border-b-0 ${logSeverityRowClass(entry.level)}`}
               >
                 <span className="text-fg-muted">{entry.time}</span>{' '}
                 <span className={`font-semibold ${appLogLevelTextClass(entry.level)}`}>{entry.level}</span>{' '}

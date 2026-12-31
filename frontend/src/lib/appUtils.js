@@ -1017,7 +1017,7 @@ export function validateLibraryForm(draft) {
 
 export function libraryDetailsHaveChanges(library, baseline) {
   if (!library || !baseline) return false;
-  return library.name !== baseline.name || library.path !== baseline.path;
+  return ['name', 'path', 'enabled'].some((field) => library[field] !== baseline[field]);
 }
 
 export function libraryProfileHasChanges(profile, baseline) {

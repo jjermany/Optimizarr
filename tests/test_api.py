@@ -811,6 +811,66 @@ def test_create_update_delete_library_and_profile_endpoints(monkeypatch, tmp_pat
         assert delete_response.status_code == 204
 
 
+def _create_library_for_profile_test(client, monkeypatch, tmp_path) -> int:
+    media_root = tmp_path / 'media'
+    library_path = media_root / 'movies'
+    library_path.mkdir(parents=True)
+    monkeypatch.setattr(routes, 'MEDIA_ROOT', media_root)
+    response = client.post('/libraries', json={'name': 'Movies', 'path': str(library_path), 'enabled': True})
+    assert response.status_code == 201
+    return response.json()['id']
+
+
+def test_profile_update_clears_fields_sent_as_null(monkeypatch, tmp_path):
+    with TestClient(app) as client:
+        library_id = _create_library_for_profile_test(client, monkeypatch, tmp_path)
+        url = f'/libraries/{library_id}/profile'
+        saved = client.put(url, json={
+            'plex_library_id': '4', 'download_codec': 'hevc', 'download_fallback_codec': 'h264',
+        }).json()
+        assert (saved['plex_library_id'], saved['download_codec'], saved['download_fallback_codec']) == ('4', 'hevc', 'h264')
+
+        response = client.put(url, json={
+            'plex_library_id': None, 'download_codec': None, 'download_fallback_codec': None,
+        })
+        assert response.status_code == 200
+        reread = client.get(url).json()
+        for profile in (response.json(), reread):
+            assert profile['plex_library_id'] is None
+            assert profile['download_codec'] is None
+            assert profile['download_fallback_codec'] is None
+
+
+def test_profile_update_keeps_fields_that_were_not_sent(monkeypatch, tmp_path):
+    with TestClient(app) as client:
+        library_id = _create_library_for_profile_test(client, monkeypatch, tmp_path)
+        url = f'/libraries/{library_id}/profile'
+        before = client.put(url, json={
+            'plex_library_id': '4', 'download_codec': 'hevc', 'download_fallback_codec': 'h264', 'crf': 20,
+        }).json()
+
+        response = client.put(url, json={'speed_preset': 'slow', 'download_fallback_codec': None})
+        assert response.status_code == 200
+        assert client.get(url).json() == {**before, 'speed_preset': 'slow', 'download_fallback_codec': None}
+
+
+def test_profile_update_ignores_null_for_required_fields(monkeypatch, tmp_path):
+    from app.models.library import LibraryProfile
+
+    columns = LibraryProfile.__table__.columns
+    required = [name for name in routes.LibraryProfileUpdateRequest.model_fields if not columns[name].nullable]
+    assert {'codec', 'target_resolution', 'audio_language', 'download_enabled'} <= set(required)
+
+    with TestClient(app) as client:
+        library_id = _create_library_for_profile_test(client, monkeypatch, tmp_path)
+        url = f'/libraries/{library_id}/profile'
+        before = client.put(url, json={'codec': 'av1', 'target_resolution': 720, 'audio_language': 'eng'}).json()
+
+        response = client.put(url, json={name: None for name in required})
+        assert response.status_code == 200
+        assert client.get(url).json() == before
+
+
 def test_create_library_rejects_paths_outside_media_root(monkeypatch, tmp_path):
     media_root = tmp_path / 'media'
     media_root.mkdir()
