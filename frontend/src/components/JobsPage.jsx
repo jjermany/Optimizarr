@@ -16,7 +16,7 @@ import FileRow from './jobs/FileRow';
 import { ConfirmDialog, ReviewDialog } from './jobs/JobDialogs';
 import { buildFileRows, rowMatchesSearch } from './jobs/fileRows';
 import { describeEncodeWait, statusOf } from './jobs/lifecycle';
-import { resolveRowAction, rowTitle } from './jobs/rowActions';
+import { canDeleteInClient, removeHistoryConfirm, resolveRowAction, rowTitle } from './jobs/rowActions';
 import { ChevronIcon } from './icons';
 import { Btn, SelectInput, TextInput } from './ui';
 
@@ -389,17 +389,8 @@ function JobsPage({
 
   function askRemoveHistory() {
     const historyTotal = groups.history.length;
-    askBulk(
-      `Remove ${plural(historyTotal + failedCount, 'finished file')}?`,
-      [
-        failedCount > 0
-          ? `This removes ${historyTotal} from History and ${failedCount} failed under Needs attention.`
-          : 'This removes everything in History.',
-        'Only the entries are deleted. Files in the library are not changed.',
-      ],
-      'Remove all',
-      onPurgeHistory,
-    );
+    const deletableIds = groups.attention.filter(canDeleteInClient).map((row) => row.downloadJob.id);
+    setConfirm(removeHistoryConfirm({ historyTotal, failedCount, deletableIds, onPurgeHistory }));
   }
 
   function renderRow(row) {

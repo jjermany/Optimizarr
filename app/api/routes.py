@@ -10,7 +10,7 @@ import secrets
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
@@ -2896,6 +2896,59 @@ def fallback_reviewed_download(
     return DownloadJobResponse.from_orm(dj)
 
 
+def _remove_download_from_client(db: Session, dj: DownloadJob) -> str | None:
+    """Take a job's download out of its client, with its files.
+
+    Returns 'removed', 'finished' (a finished torrent keeps seeding), 'left'
+    (not Optimizarr's to remove) or None when there was nothing to ask.
+    """
+    from app.services import download_ownership_service as _ownership
+
+    if dj.download_hash and dj.client_type == 'qbittorrent':
+        qbt = download_client_service.get_or_create_qbt_settings(db)
+        if qbt.enabled and not _ownership.qbt_hash_is_owned(db, qbt, dj.download_hash):
+            logger.info(
+                'Download job %s: qBittorrent torrent %s is not owned by Optimizarr (or is gone); detaching only',
+                dj.id,
+                dj.download_hash,
+            )
+            return 'left'
+        elif qbt.enabled and download_client_service.remove_qbt_torrent(qbt, dj.download_hash, delete_files=True):
+            _ownership.forget_owned_item(db, 'qbittorrent', dj.download_hash)
+            return 'removed'
+        elif qbt.enabled:
+            # remove_qbt_torrent deliberately refuses completed/seeding torrents;
+            # detach from those (qBit keeps seeding) instead of failing the reset.
+            qbt_status = download_client_service.get_qbt_status(qbt, dj.download_hash)
+            completed = (
+                not qbt_status.get('status_unavailable')
+                and (qbt_status.get('is_complete') or int(qbt_status.get('progress_percent') or 0) >= 100)
+            )
+            if not completed:
+                raise HTTPException(status_code=502, detail='Failed to remove torrent from qBittorrent')
+            logger.info(
+                'Download job %s: qBittorrent torrent %s is complete/seeding; detaching instead of removing',
+                dj.id,
+                dj.download_hash,
+            )
+            return 'finished'
+    elif dj.download_hash and dj.client_type == 'sabnzbd':
+        sab = download_client_service.get_or_create_sab_settings(db)
+        if sab.enabled and not _ownership.sab_nzo_is_owned(db, sab, dj.download_hash):
+            logger.info(
+                'Download job %s: SABnzbd job %s is not owned by Optimizarr (or is gone); detaching only',
+                dj.id,
+                dj.download_hash,
+            )
+            return 'left'
+        elif sab.enabled:
+            if not download_client_service.remove_sab_job(sab, dj.download_hash, delete_files=True):
+                raise HTTPException(status_code=502, detail='Failed to remove item from SABnzbd')
+            _ownership.forget_owned_item(db, 'sabnzbd', dj.download_hash)
+            return 'removed'
+    return None
+
+
 @router.post('/download-jobs/{job_id}/cancel', response_model=DownloadJobResponse)
 def cancel_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Session = Depends(get_db)) -> DownloadJobResponse:
     from datetime import datetime as _dt
@@ -2912,45 +2965,7 @@ def cancel_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Ses
     # there first so reset really stops the in-progress transfer.
     # Only items Optimizarr owns are removed; a download borrowed from another
     # app is detached and left exactly as it is.
-    from app.services import download_ownership_service as _ownership
-
-    if dj.download_hash and dj.client_type == 'qbittorrent':
-        qbt = download_client_service.get_or_create_qbt_settings(db)
-        if qbt.enabled and not _ownership.qbt_hash_is_owned(db, qbt, dj.download_hash):
-            logger.info(
-                'Download job %s: qBittorrent torrent %s is not owned by Optimizarr (or is gone); detaching only',
-                dj.id,
-                dj.download_hash,
-            )
-        elif qbt.enabled and download_client_service.remove_qbt_torrent(qbt, dj.download_hash, delete_files=True):
-            _ownership.forget_owned_item(db, 'qbittorrent', dj.download_hash)
-        elif qbt.enabled:
-            # remove_qbt_torrent deliberately refuses completed/seeding torrents;
-            # detach from those (qBit keeps seeding) instead of failing the reset.
-            qbt_status = download_client_service.get_qbt_status(qbt, dj.download_hash)
-            completed = (
-                not qbt_status.get('status_unavailable')
-                and (qbt_status.get('is_complete') or int(qbt_status.get('progress_percent') or 0) >= 100)
-            )
-            if not completed:
-                raise HTTPException(status_code=502, detail='Failed to remove torrent from qBittorrent')
-            logger.info(
-                'Download job %s: qBittorrent torrent %s is complete/seeding; detaching instead of removing',
-                dj.id,
-                dj.download_hash,
-            )
-    elif dj.download_hash and dj.client_type == 'sabnzbd':
-        sab = download_client_service.get_or_create_sab_settings(db)
-        if sab.enabled and not _ownership.sab_nzo_is_owned(db, sab, dj.download_hash):
-            logger.info(
-                'Download job %s: SABnzbd job %s is not owned by Optimizarr (or is gone); detaching only',
-                dj.id,
-                dj.download_hash,
-            )
-        elif sab.enabled:
-            if not download_client_service.remove_sab_job(sab, dj.download_hash, delete_files=True):
-                raise HTTPException(status_code=502, detail='Failed to remove item from SABnzbd')
-            _ownership.forget_owned_item(db, 'sabnzbd', dj.download_hash)
+    _remove_download_from_client(db, dj)
 
     # An add that is still unanswered is settled apart from the job, and what
     # it created is removed, as the download this job points at is above.
@@ -3099,21 +3114,81 @@ def delete_all_download_jobs(_: None = Depends(require_ui_auth), db: Session = D
     )
 
 
+def _remove_ended_download_from_client(db: Session, dj: DownloadJob) -> str | None:
+    """Take a failed or timed out job's download out of its client; 'gone' when it is not there.
+
+    Raises, before anything is deleted, when it is not certain what would be.
+    """
+    from sqlalchemy import func
+    from app.services import download_monitor_service as _dms
+
+    ended = {DownloadJobStatus.failed.value, DownloadJobStatus.timed_out.value}
+    if (
+        dj.status not in ended
+        or dj.imported_file_path
+        or not dj.download_hash
+        or dj.client_type not in {'qbittorrent', 'sabnzbd'}
+    ):
+        raise HTTPException(status_code=409, detail='Only a failed or timed out download can be deleted from its client here')
+    client_name = 'qBittorrent' if dj.client_type == 'qbittorrent' else 'SABnzbd'
+    qbt = download_client_service.get_or_create_qbt_settings(db)
+    sab = download_client_service.get_or_create_sab_settings(db)
+    if not (qbt if dj.client_type == 'qbittorrent' else sab).enabled:
+        raise HTTPException(status_code=409, detail=f'{client_name} is turned off in Settings, so nothing was removed')
+    in_use = (
+        db.query(DownloadJob.id)
+        .filter(
+            DownloadJob.id != dj.id,
+            DownloadJob.client_type == dj.client_type,
+            func.lower(DownloadJob.download_hash) == dj.download_hash.lower(),
+            DownloadJob.status.notin_(ended),
+        )
+        .first()
+    )
+    if in_use is not None:
+        raise HTTPException(
+            status_code=409, detail=f'Download #{in_use[0]} uses the same item in {client_name}, so nothing was removed',
+        )
+    # The job's own record can be out of date: the download may have finished since.
+    status = download_client_service.get_download_status(dj.client_type, qbt, sab, dj.download_hash)
+    # While qBittorrent starts up it does not know yet whether a torrent is finished.
+    if status.get('status_unavailable') or status.get('qbt_state') == 'checkingResumeData':
+        raise HTTPException(status_code=502, detail=f'{client_name} could not be read, so nothing was removed')
+    if status.get('not_found'):
+        return 'gone'
+    result = _remove_download_from_client(db, dj)
+    if result == 'removed' and dj.client_type == 'sabnzbd' and status.get('save_path'):
+        # SABnzbd keeps the files of a job it completed when its entry is deleted.
+        _dms._purge_sab_completed_path(status['save_path'], sab)
+    return result
+
+
 @router.delete('/download-jobs/{job_id}', status_code=204)
-def delete_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Session = Depends(get_db)) -> None:
+def delete_download_job(
+    job_id: int,
+    _: None = Depends(require_ui_auth),
+    db: Session = Depends(get_db),
+    remove_from_client: bool = False,
+):
     dj = db.query(DownloadJob).filter(DownloadJob.id == job_id).first()
     if dj is None:
         raise HTTPException(status_code=404, detail='Download job not found')
     from app.services import download_monitor_service as _open_adds
+    client_result = None
+    if remove_from_client:
+        client_result = _remove_ended_download_from_client(db, dj)
+        _open_adds.park_open_submission(db, dj, on_found=_open_adds.PARKED_REMOVE)
     _open_adds.delete_download_jobs(db, [job_id])
     db.commit()
     _record_log_event(
         db,
         'download_job_removed',
         f'Download job {job_id} was removed',
-        details={'download_job_id': job_id},
+        details={'download_job_id': job_id, **({'client_result': client_result} if remove_from_client else {})},
     )
     broker.publish_system_event('download_job_removed', download_job_id=job_id)
+    # What became of the download, so the user is not told it was deleted when it was kept.
+    return JSONResponse({'client_result': client_result}) if remove_from_client else None
 
 
 @router.post('/download-jobs/{job_id}/retry', response_model=DownloadJobResponse)

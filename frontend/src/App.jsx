@@ -64,6 +64,7 @@ import LibrariesPage from './components/LibrariesPage';
 import LibraryProfileEditor from './components/LibraryProfileEditor';
 import QrCodeModal from './components/QrCodeModal';
 import JobsPage from './components/JobsPage';
+import { removalMessage } from './components/jobs/rowActions';
 import LogsPage from './components/LogsPage';
 import SettingsPage from './components/SettingsPage';
 import { buildAttentionItems, buildNowItems, buildWaitingCounts, showInJobsQueue } from './lib/dashboard';
@@ -234,7 +235,7 @@ export default function App() {
   const onClearQueue = useEventCallback(() => handleClearQueue());
   const onAbortAllJobs = useEventCallback(() => handleAbortAllJobs());
   const onQueueAction = useEventCallback((action) => handleQueueAction(action));
-  const onPurgeHistory = useEventCallback(() => handlePurgeHistory());
+  const onPurgeHistory = useEventCallback((deleteInClient) => handlePurgeHistory(deleteInClient));
   const onPersistQueueSort = useEventCallback((nextSort) => persistQueueSort(nextSort));
   const onShowQrCode = useEventCallback((payload) => openQrModal(payload));
   const onRecoveryRun = useEventCallback(() => handleRecoveryRun());
@@ -1453,18 +1454,28 @@ export default function App() {
     }
   }
 
-  async function handlePurgeHistory() {
+  // Each download in `deleteInClient` goes through the same checks as a single
+  // removal. The first one that fails stops the rest, which then stay listed.
+  async function handlePurgeHistory(deleteInClient = []) {
+    let kept = 0;
     try {
+      for (const id of deleteInClient) {
+        const result = await deleteDownloadJob(id, true).catch((err) => { if (err.status !== 404) throw err; });
+        if (['finished', 'left'].includes(result?.client_result)) kept += 1;
+      }
       const result = await purgeHistory();
       // Remove terminal download jobs from local state immediately — the server
       // endpoint now clears both encode history and terminal download jobs.
       const removedEncodeCount = result?.removed_job_ids?.length ?? 0;
       const removedDownloadCount = result?.removed_download_job_ids?.length ?? 0;
-      pushToast(`Removed ${countOf(removedEncodeCount + removedDownloadCount, 'finished entry', 'finished entries')}.`, 'success');
+      const removedCount = removedEncodeCount + removedDownloadCount + deleteInClient.length;
+      const keptText = kept > 0 ? ` ${countOf(kept, 'download')} stayed in the download client.` : '';
+      pushToast(`Removed ${countOf(removedCount, 'finished entry', 'finished entries')}.${keptText}`, 'success');
       await refreshAll();
       await refreshLogs();
     } catch (actionError) {
       pushToast(actionError.message || 'Could not remove the finished entries.', 'error');
+      if (deleteInClient.length > 0) await refreshAll();
     }
   }
 
@@ -1773,8 +1784,9 @@ export default function App() {
   }
 
   // Takes every given record of one file off the list. With stopInClient the
-  // download is first taken out of its client along with its files.
-  async function handleRemoveFile({ jobIds = [], downloadIds = [], stopInClient = false }) {
+  // download is first taken out of its client along with its files, and so is
+  // the ended download `deleteInClient`: if that fails, everything stays listed.
+  async function handleRemoveFile({ jobIds = [], downloadIds = [], stopInClient = false, deleteInClient = null }) {
     if (jobIds.some((id) => pendingJobActions[id]) || downloadIds.some((id) => pendingDownloadActions[id])) return;
     const mark = (ids) => (prev) => ({ ...prev, ...Object.fromEntries(ids.map((id) => [id, 'remove'])) });
     const unmark = (ids) => (prev) => Object.fromEntries(Object.entries(prev).filter(([id]) => !ids.includes(Number(id))));
@@ -1784,16 +1796,22 @@ export default function App() {
     setPendingDownloadActions(mark(downloadIds));
     try {
       if (stopInClient) for (const id of downloadIds) await cancelIfOpen(id);
+      let clientResult = null;
+      if (deleteInClient != null) {
+        clientResult = (await deleteDownloadJob(deleteInClient, true).catch(unlessGone))?.client_result;
+        setQueueState((previous) => reconcileQueueState(previous, { type: 'download_remove', id: deleteInClient }));
+      }
       // The encode goes first: a queued one would start a new download search.
       for (const id of jobIds) {
         await deleteJob(id).catch(unlessGone);
         setQueueState((previous) => reconcileQueueState(previous, { type: 'job_remove', id }));
       }
-      for (const id of downloadIds) {
+      for (const id of downloadIds.filter((item) => item !== deleteInClient)) {
         await deleteDownloadJob(id).catch(unlessGone);
         setQueueState((previous) => reconcileQueueState(previous, { type: 'download_remove', id }));
       }
-      pushToast(stopInClient ? 'Download stopped and removed.' : 'Removed from the list.', 'success');
+      const removed = downloadJobs.find((item) => item.id === deleteInClient);
+      pushToast(stopInClient ? 'Stopped and removed from the list.' : removalMessage(clientResult, removed), 'success');
     } catch (err) {
       pushToast(err.message || 'Could not remove the file from the list.', 'error');
     } finally {

@@ -2,6 +2,7 @@
 from datetime import UTC, datetime, timedelta
 import logging
 from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -117,7 +118,7 @@ def _quiet(monkeypatch):
 def _job(status, client='qbittorrent', *, owned=True, **fields):
     client_id = HASH if client == 'qbittorrent' else NZO
     with SessionLocal() as db:
-        library = Library(name='Actions', path=f'/media/actions-{datetime.now(UTC).timestamp()}', enabled=True)
+        library = Library(name='Actions', path=f'/media/actions-{uuid4().hex}', enabled=True)
         db.add(library)
         db.commit()
         db.add(LibraryProfile(library_id=library.id, download_enabled=True, download_timeout_minutes=60))
@@ -301,4 +302,140 @@ def test_a_torrent_stopped_before_the_job_says_paused_gets_no_strikes(monkeypatc
     qbt.torrent['state'] = 'stoppedDL'
     with SessionLocal() as db:
         assert monitor._cleanup_stale_qbt_torrents(db, qbt.settings, force=True) == 0
+    assert qbt.posts == []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Remove a failed download from the client as well
+# ─────────────────────────────────────────────────────────────────────────────
+
+ENDED = ['failed', 'timed_out']
+
+
+def _remove(job_id, flag=True):
+    with TestClient(app) as client:
+        return client.delete(f'/download-jobs/{job_id}' + ('?remove_from_client=true' if flag else ''))
+
+
+def test_a_plain_remove_never_touches_the_client(qbt, sab):
+    job_id = _job('failed')
+    response = _remove(job_id, flag=False)
+    assert (response.status_code, response.content) == (204, b'')
+    assert _row(job_id) is None
+    assert qbt.posts == []
+
+
+@pytest.mark.parametrize('status', ENDED)
+def test_an_unfinished_own_torrent_is_deleted_with_its_files(qbt, sab, status):
+    job_id = _job(status)
+    response = _remove(job_id)
+    assert (response.status_code, response.json()) == (200, {'client_result': 'removed'})
+    assert qbt.posts == [('delete', {'hashes': HASH, 'deleteFiles': 'true'})]
+    assert _row(job_id) is None
+    with SessionLocal() as db:
+        assert ownership.get_owned_item(db, 'qbittorrent', HASH) is None
+
+
+@pytest.mark.parametrize('status', ENDED)
+@pytest.mark.parametrize('state, progress', [
+    ('uploading', 1.0), ('stalledUP', 1.0), ('forcedUP', 1.0), ('queuedUP', 1.0),
+    ('pausedUP', 1.0), ('stoppedUP', 1.0), ('checkingUP', 0.3), ('moving', 1.0),
+])
+def test_a_torrent_that_finished_since_keeps_seeding(qbt, sab, status, state, progress):
+    job_id = _job(status, progress_percent=40)   # what Optimizarr last saw
+    qbt.torrent.update(state=state, progress=progress)
+    response = _remove(job_id)
+    assert (response.status_code, response.json()) == (200, {'client_result': 'finished'})
+    assert qbt.posts == []
+    assert _row(job_id) is None
+    with SessionLocal() as db:
+        # Still ours, so "Remove completed" can take it out once it has seeded enough.
+        assert ownership.get_owned_item(db, 'qbittorrent', HASH) is not None
+
+
+def test_a_torrent_that_finishes_during_the_removal_is_kept(monkeypatch, qbt, sab):
+    job_id = _job('failed')
+    real = ownership.qbt_hash_is_owned
+
+    def finishes_now(*args):
+        qbt.torrent.update(state='uploading', progress=1.0)
+        return real(*args)
+
+    monkeypatch.setattr(ownership, 'qbt_hash_is_owned', finishes_now)
+    assert _remove(job_id).json() == {'client_result': 'finished'}
+    assert qbt.posts == []
+
+
+@pytest.mark.parametrize('client', ['qbittorrent', 'sabnzbd'])
+def test_an_unreadable_client_removes_nothing_and_keeps_the_record(qbt, sab, client):
+    job_id = _job('failed', client)
+    qbt.readable = sab.readable = False
+    response = _remove(job_id)
+    assert response.status_code == 502
+    assert 'nothing was removed' in response.json()['detail']
+    assert _row(job_id)[0] == 'failed'
+    assert qbt.posts == [] and sab.calls == []
+
+
+def test_a_torrent_qbittorrent_is_still_loading_is_not_judged(qbt, sab):
+    job_id = _job('failed')
+    qbt.torrent.update(state='checkingResumeData', progress=0)
+    assert _remove(job_id).status_code == 502
+    assert _row(job_id)[0] == 'failed'
+    assert qbt.posts == []
+
+
+@pytest.mark.parametrize('client', ['qbittorrent', 'sabnzbd'])
+def test_a_borrowed_download_is_never_removed(qbt, sab, client):
+    job_id = _job('failed', client, owned=False)
+    sab.slots[0]['cat'] = 'radarr'
+    assert _remove(job_id).json() == {'client_result': 'left'}
+    assert _row(job_id) is None
+    assert qbt.posts == [] and sab.calls == []
+
+
+def test_a_failed_removal_keeps_the_record(qbt, sab):
+    job_id = _job('failed')
+    qbt.refuse = True
+    assert _remove(job_id).status_code == 502
+    assert _row(job_id)[0] == 'failed'
+
+
+def test_an_own_sab_job_is_deleted_with_its_files(monkeypatch, qbt, sab):
+    purged = []
+    monkeypatch.setattr(monitor, '_purge_sab_completed_path', lambda path, _sab: purged.append(path))
+    job_id = _job('failed', 'sabnzbd')
+    assert _remove(job_id).json() == {'client_result': 'removed'}
+    assert [(call['mode'], call['value'], call['del_files']) for call in sab.calls] == [('queue', NZO, 1), ('history', NZO, 1)]
+    assert purged == []
+
+    sab.slots, sab.history = [], [{'nzo_id': NZO, 'status': 'Completed', 'storage': '/sab/complete/A.Movie', 'category': 'optimizarr'}]
+    assert _remove(_job('failed', 'sabnzbd')).json() == {'client_result': 'removed'}
+    assert purged == ['/sab/complete/A.Movie']
+
+
+def test_a_download_that_is_gone_from_the_client_only_leaves_the_list(qbt, sab):
+    job_id = _job('failed')
+    qbt.torrent = None
+    assert _remove(job_id).json() == {'client_result': 'gone'}
+    assert _row(job_id) is None
+
+
+@pytest.mark.parametrize('status, fields', [
+    ('complete', {'imported_file_path': '/media/new.mkv'}), ('file_deleted', {}), ('downloading', {}),
+    ('failed', {'imported_file_path': '/media/new.mkv'}),
+])
+def test_only_an_ended_download_that_was_not_imported_can_be_deleted(qbt, sab, status, fields):
+    job_id = _job(status, **fields)
+    assert _remove(job_id).status_code == 409
+    assert _row(job_id)[0] == status
+    assert qbt.posts == []
+
+
+def test_an_item_another_download_uses_is_kept(qbt, sab):
+    _job('downloading')
+    failed = _job('failed')
+    response = _remove(failed)
+    assert response.status_code == 409
+    assert _row(failed)[0] == 'failed'
     assert qbt.posts == []

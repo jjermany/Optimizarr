@@ -24,10 +24,33 @@ function encodedSoFar(job) {
 function clientRemoval(download) {
   if (!download?.download_hash) return null;
   const client = clientOf(download);
-  if (download.client_type === 'qbittorrent' && (Number(download.progress_percent) >= 100 || statusOf(download) === 'importing')) {
-    return 'If the torrent has finished, it stays in qBittorrent and keeps seeding; otherwise it is removed there with its files.';
+  // A download that ended here may have finished in the client since.
+  const mayHaveFinished = Number(download.progress_percent) >= 100
+    || ['importing', 'stalled', 'failed', 'timed_out'].includes(statusOf(download));
+  if (download.client_type === 'qbittorrent' && mayHaveFinished) {
+    return 'If the torrent has finished, it stays in qBittorrent and keeps seeding; otherwise it is deleted there with its files, unless another app added it.';
   }
   return `The download and its files are deleted from ${client}, unless another app added it there.`;
+}
+
+/** Whether a download that ended without an import can still be deleted from its client. */
+export function canDeleteInClient({ route, downloadJob }) {
+  return route === 'download'
+    && Boolean(downloadJob.download_hash)
+    && !downloadJob.imported_file_path
+    && ['failed', 'timed_out'].includes(statusOf(downloadJob));
+}
+
+/** What to tell the user after a removal; `result` is what the backend says became of the download. */
+export function removalMessage(result, download) {
+  const client = clientOf(download);
+  switch (result) {
+    case 'removed': return `Removed from the list and deleted from ${client}.`;
+    case 'finished': return `Removed from the list. The torrent has finished, so it stays in ${client}.`;
+    case 'left': return `Removed from the list. The download was left in ${client}.`;
+    case 'gone': return `Removed from the list. The download was no longer in ${client}.`;
+    default: return 'Removed from the list.';
+  }
 }
 
 const ask = (title, lines, choices) => ({ confirm: { title, lines: lines.filter(Boolean), choices } });
@@ -156,16 +179,46 @@ function remove(row) {
       [{ label: 'Remove', variant: 'danger', command: { ...command, stopInClient: true } }],
     );
   }
+  const deletable = canDeleteInClient(row);
   return ask(
     'Remove this file from the list?',
     [
       job && isActiveJob(job) ? encodedSoFar(job) : null,
-      route === 'download' && downloadJob.download_hash && `This does not remove the download from ${clientOf(downloadJob)}.`,
+      deletable && `“Remove” leaves the download in ${clientOf(downloadJob)}. “Remove and delete download” also deletes it there:`,
+      deletable && clientRemoval(downloadJob),
+      !deletable && route === 'download' && downloadJob.download_hash && `This does not remove the download from ${clientOf(downloadJob)}.`,
       ORIGINAL_SAFE,
       LEAVES_LIST,
     ],
-    [{ label: 'Remove', variant: 'danger', command }],
+    deletable
+      ? [
+        { label: 'Remove and delete download', variant: 'danger', command: { ...command, deleteInClient: downloadJob.id } },
+        { label: 'Remove', variant: 'secondary', command },
+      ]
+      : [{ label: 'Remove', variant: 'danger', command }],
   );
+}
+
+/** Emptying History, which also takes the failed files off the queue. */
+export function removeHistoryConfirm({ historyTotal, failedCount, deletableIds, onPurgeHistory }) {
+  const files = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`;
+  const choice = (label, variant, ids) => ({ label, variant, command: { type: 'bulk', run: () => onPurgeHistory(ids) } });
+  const some = deletableIds.length > 0;
+  return ask(
+    `Remove ${files(historyTotal + failedCount, 'finished file')}?`,
+    [
+      failedCount > 0
+        ? `This removes ${historyTotal} from History and ${failedCount} failed under Needs attention.`
+        : 'This removes everything in History.',
+      some
+        ? 'Files in the library are not changed.'
+        : 'Only the entries are deleted. Files in the library are not changed.',
+      some && `“Remove all” leaves downloads in their client. “Remove all and delete failed downloads” also deletes ${files(deletableIds.length, 'failed download')} there with the files. Torrents that have finished keep seeding, and downloads added by another app are left alone.`,
+    ],
+    some
+      ? [choice('Remove all and delete failed downloads', 'danger', deletableIds), choice('Remove all', 'secondary', [])]
+      : [choice('Remove all', 'danger', [])],
+  ).confirm;
 }
 
 /** The command or the confirmation behind one of the buttons fileLifecycle() put on a row. */

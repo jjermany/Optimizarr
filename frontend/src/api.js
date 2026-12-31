@@ -384,8 +384,8 @@ export function removeAndResetDownloadJob(jobId) {
   return request(`/download-jobs/${jobId}/cancel`, { method: 'POST' });
 }
 
-export function deleteDownloadJob(jobId) {
-  return request(`/download-jobs/${jobId}`, { method: 'DELETE' });
+export function deleteDownloadJob(jobId, removeFromClient = false) {
+  return request(`/download-jobs/${jobId}${removeFromClient ? '?remove_from_client=true' : ''}`, { method: 'DELETE' });
 }
 
 export function deleteAllDownloadJobs() {

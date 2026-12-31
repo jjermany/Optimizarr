@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { buildFileRows } from './fileRows';
 import { fileLifecycle } from './lifecycle';
-import { resolveRowAction } from './rowActions';
+import { removalMessage, removeHistoryConfirm, resolveRowAction } from './rowActions';
 
 const path = '/m/Dune (2021).mkv';
 const job = (status, extra = {}) => ({ id: 1, status, source_path: path, library_id: 1, ...extra });
@@ -68,6 +68,56 @@ describe('resolveRowAction', () => {
     expect(resolveRowAction('remove', held).confirm.choices[0].command).toEqual({ type: 'removeFile', jobIds: [1], downloadIds: [2], stopInClient: true });
     expect(resolveRowAction('retry', held).confirm.choices[0].command).toEqual({ type: 'review', action: 'retry', id: 2 });
     expect(resolveRowAction('encode', held).confirm.choices[0].command).toEqual({ type: 'review', action: 'fallback', id: 2 });
+  });
+
+  it('offers to delete an ended download from its client as well', () => {
+    for (const status of ['failed', 'timed_out']) {
+      const { confirm } = resolveRowAction('remove', rowOf([job('cancelled')], [download(status, { ...inClient, client_type: 'qbittorrent' })]));
+      expect(confirm.choices).toEqual([
+        { label: 'Remove and delete download', variant: 'danger', command: { type: 'removeFile', jobIds: [1], downloadIds: [2], deleteInClient: 2 } },
+        { label: 'Remove', variant: 'secondary', command: { type: 'removeFile', jobIds: [1], downloadIds: [2] } },
+      ]);
+      const text = confirm.lines.join(' ');
+      expect(text).toMatch(/finished, it stays in qBittorrent and keeps seeding; otherwise it is deleted there with its files, unless another app added it/);
+      expect(text).not.toContain('does not remove the download');
+    }
+    expect(resolveRowAction('remove', rowOf([], [download('failed', inClient)])).confirm.lines.join(' ')).toMatch(/files are deleted from SABnzbd/);
+  });
+
+  it('does not offer that for an imported download or one that is not in a client', () => {
+    const others = [
+      download('failed'),
+      download('failed', { ...inClient, imported_file_path: '/m/new.mkv' }),
+      download('complete', { ...inClient, imported_file_path: '/m/new.mkv' }),
+      download('file_deleted', inClient),
+    ];
+    for (const other of others) {
+      for (const choice of resolveRowAction('remove', rowOf([], [other])).confirm.choices) expect(choice.command.deleteInClient).toBeUndefined();
+    }
+  });
+
+  it('only says a download was deleted when it was', () => {
+    const torrent = download('failed', { client_type: 'qbittorrent' });
+    expect(removalMessage('removed', torrent)).toBe('Removed from the list and deleted from qBittorrent.');
+    expect(removalMessage('finished', torrent)).toMatch(/has finished, so it stays in qBittorrent/);
+    expect(removalMessage('left', torrent)).toMatch(/left in qBittorrent/);
+    expect(removalMessage('gone', torrent)).toMatch(/no longer in qBittorrent/);
+    expect(removalMessage(null, undefined)).toBe('Removed from the list.');
+  });
+
+  it('empties History with or without deleting the failed downloads', () => {
+    const runs = [];
+    const onPurgeHistory = (ids) => runs.push(ids);
+    const both = removeHistoryConfirm({ historyTotal: 3, failedCount: 2, deletableIds: [2, 5], onPurgeHistory });
+    expect(both.choices.map((choice) => [choice.label, choice.variant])).toEqual([
+      ['Remove all and delete failed downloads', 'danger'], ['Remove all', 'secondary'],
+    ]);
+    expect(both.lines.join(' ')).toMatch(/also deletes 2 failed downloads there with the files. Torrents that have finished keep seeding/);
+    both.choices.forEach((choice) => choice.command.run());
+    expect(runs).toEqual([[2, 5], []]);
+    const plain = removeHistoryConfirm({ historyTotal: 1, failedCount: 0, deletableIds: [], onPurgeHistory });
+    expect(plain.title).toBe('Remove 1 finished file?');
+    expect(plain.choices.map((choice) => choice.label)).toEqual(['Remove all']);
   });
 
   it('never deletes without asking, and handles every button any state offers', () => {
