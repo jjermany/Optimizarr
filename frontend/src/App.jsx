@@ -1870,11 +1870,11 @@ export default function App() {
 
   if (authStatus.loading) {
     return (
-      <main className="app-shell min-h-screen p-4 text-slate-100 md:p-6">
+      <main className="min-h-screen p-4 text-fg md:p-6">
         <div className="mx-auto flex min-h-[70vh] w-full min-w-0 max-w-md items-center justify-center">
           <SectionCard className="w-full">
             <SectionTitle>Loading</SectionTitle>
-            <p className="text-sm text-slate-300">Checking authentication status…</p>
+            <p className="text-sm text-fg-secondary">Checking authentication status…</p>
           </SectionCard>
         </div>
       </main>
@@ -1883,11 +1883,11 @@ export default function App() {
 
   if (authStatus.setup_required) {
     return (
-      <main className="app-shell min-h-screen p-4 text-slate-100 md:p-6">
+      <main className="min-h-screen p-4 text-fg md:p-6">
         <div className="mx-auto flex min-h-[70vh] w-full min-w-0 max-w-lg items-center justify-center">
           <SectionCard className="w-full space-y-4">
             <SectionTitle>Initial Admin Setup</SectionTitle>
-            <p className="text-sm text-slate-300">Create the first admin account to secure Optimizarr. Dual-factor authentication is optional and can be skipped.</p>
+            <p className="text-sm text-fg-secondary">Create the first admin account to secure Optimizarr. Dual-factor authentication is optional and can be skipped.</p>
             <form className="space-y-3" onSubmit={handleBootstrapSubmit}>
               <FormField label="Setup Token" hint="Use OPTIMIZARR_BOOTSTRAP_TOKEN or the one-time token printed in the server logs.">
                 <TextInput
@@ -1920,7 +1920,7 @@ export default function App() {
                   autoComplete="new-password"
                 />
               </FormField>
-              <label className="flex items-center gap-2 text-sm text-slate-200">
+              <label className="flex items-center gap-2 text-sm text-fg">
                 <input
                   type="checkbox"
                   checked={setupForm.enableTwoFactor}
@@ -1929,7 +1929,7 @@ export default function App() {
                 Enable dual-factor authentication (TOTP)
               </label>
               {setupForm.enableTwoFactor && (
-                <div className="space-y-3 rounded-xl border border-slate-700/80 bg-slate-950/50 p-3">
+                <div className="space-y-3 rounded-xl border border-line bg-sunken p-3">
                   <div className="flex flex-wrap gap-2">
                     <Btn variant="secondary" onClick={handleGenerateSetupSecret} disabled={setupSecretBusy} type="button">
                       {setupSecretBusy ? 'Generating…' : 'Generate 2FA Secret'}
@@ -1954,20 +1954,20 @@ export default function App() {
                   </FormField>
                 </div>
               )}
-              {setupError && <p role="alert" className="text-sm text-red-400">{setupError}</p>}
+              {setupError && <p role="alert" className="text-sm text-danger">{setupError}</p>}
               <Btn variant="primary" size="lg" className="w-full" disabled={setupBusy} type="submit">
                 {setupBusy ? 'Creating Admin…' : 'Create Admin Account'}
               </Btn>
             </form>
             <Modal open={qrModal.open} onClose={closeQrModal} title={qrModal.title}>
               <div className="space-y-3">
-                {qrModal.subtitle && <p className="text-xs text-slate-300">{qrModal.subtitle}</p>}
-                <div className="rounded-xl border border-slate-700 bg-slate-950/70 p-3">
-                  {qrImageBusy && <p className="text-xs text-slate-400">Rendering QR code…</p>}
+                {qrModal.subtitle && <p className="text-xs text-fg-secondary">{qrModal.subtitle}</p>}
+                <div className="rounded-xl border border-line bg-sunken p-3">
+                  {qrImageBusy && <p className="text-xs text-fg-muted">Rendering QR code…</p>}
                   {!qrImageBusy && qrImageDataUrl && (
                     <img src={qrImageDataUrl} alt="Authenticator setup QR code" className="mx-auto h-64 w-64 rounded-md bg-white p-2" />
                   )}
-                  {qrImageError && <p className="text-xs text-red-400">{qrImageError}</p>}
+                  {qrImageError && <p className="text-xs text-danger">{qrImageError}</p>}
                 </div>
                 <FormField label="Manual Secret (fallback)">
                   <TextInput readOnly value={qrModal.secret} />
@@ -1982,7 +1982,7 @@ export default function App() {
 
   if (!authStatus.authenticated) {
     return (
-      <main className="app-shell min-h-screen p-4 text-slate-100 md:p-6">
+      <main className="min-h-screen p-4 text-fg md:p-6">
         <div className="mx-auto flex min-h-[70vh] w-full min-w-0 max-w-md items-center justify-center">
           <SectionCard className="w-full space-y-4">
             <SectionTitle>Login</SectionTitle>
@@ -2011,12 +2011,12 @@ export default function App() {
                       inputMode="numeric"
                     />
                   </FormField>
-                  <p className="text-xs text-slate-400">
+                  <p className="text-xs text-fg-muted">
                     2FA is enabled for this account, so a valid 6-digit authenticator code is required.
                   </p>
                 </>
               )}
-              {loginError && <p role="alert" className="text-sm text-red-400">{loginError}</p>}
+              {loginError && <p role="alert" className="text-sm text-danger">{loginError}</p>}
               <Btn variant="primary" size="lg" className="w-full" disabled={loginBusy} type="submit">
                 {loginBusy ? 'Signing In…' : 'Sign In'}
               </Btn>
@@ -2029,15 +2029,15 @@ export default function App() {
 
   if (!initialDataLoaded) {
     return (
-      <main className="app-shell min-h-screen p-4 text-slate-100 md:p-6">
+      <main className="min-h-screen p-4 text-fg md:p-6">
         <div className="mx-auto flex min-h-[70vh] w-full min-w-0 max-w-md items-center justify-center">
           <SectionCard className="w-full space-y-4">
             <SectionTitle>Loading Workspace</SectionTitle>
             {!initialDataError ? (
-              <p className="text-sm text-slate-300">Loading dashboard, queue, libraries, and settings...</p>
+              <p className="text-sm text-fg-secondary">Loading dashboard, queue, libraries, and settings...</p>
             ) : (
               <>
-                <p className="text-sm text-red-300">{initialDataError}</p>
+                <p className="text-sm text-danger">{initialDataError}</p>
                 <div className="flex flex-wrap gap-2">
                   <Btn
                     variant="primary"
@@ -2066,36 +2066,35 @@ export default function App() {
   }
 
   return (
-    <main className="app-shell min-h-screen p-4 text-slate-100 md:p-6">
+    <main className="min-h-screen p-4 text-fg md:p-6">
       <div className="mx-auto max-w-7xl space-y-5">
 
         {/* Header */}
-        <header className="relative overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900/75 px-5 py-4 shadow-2xl shadow-slate-950/60 backdrop-blur-xs">
-          <div className="pointer-events-none absolute inset-0 bg-linear-to-r from-cyan-500/10 via-transparent to-sky-400/10" />
+        <header className="relative overflow-hidden rounded-panel border border-line bg-panel px-5 py-4">
           <div className="relative flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
             <div className="min-w-0">
               <div className="flex items-center gap-3">
-                <img src="/api/branding/logo" alt="Optimizarr" className="h-12 w-auto drop-shadow-md" />
+                <img src="/api/branding/logo" alt="Optimizarr" className="h-12 w-auto" />
                 <div className="hidden sm:block">
-                  <p className="text-lg font-semibold tracking-wide text-slate-100">Optimizarr Control Center</p>
-                  <p className="text-xs text-slate-400">Media optimization orchestration and monitoring</p>
+                  <p className="text-lg font-semibold tracking-wide text-fg">Optimizarr Control Center</p>
+                  <p className="text-xs text-fg-muted">Media optimization orchestration and monitoring</p>
                 </div>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <StatusDot status={connectionStatus} />
               {refreshingData && (
-                <span role="status" className="rounded-full border border-cyan-700/60 bg-cyan-950/30 px-2.5 py-1 text-xs text-cyan-200">
+                <span role="status" className="rounded-full border border-accent-line bg-accent-soft px-2.5 py-1 text-xs text-accent">
                   Syncing
                 </span>
               )}
-              <span className="rounded-full border border-slate-700 bg-slate-900/80 px-2.5 py-1 text-xs text-slate-300">
+              <span className="rounded-full border border-line bg-panel px-2.5 py-1 text-xs text-fg-secondary">
                 {authStatus.username}
               </span>
-              <span aria-label={`Queue items: ${queueCount}`} className="rounded-full border border-slate-700 bg-slate-900/80 px-2.5 py-1 text-xs text-slate-300">
+              <span aria-label={`Queue items: ${queueCount}`} className="rounded-full border border-line bg-panel px-2.5 py-1 text-xs text-fg-secondary">
                 Queue {queueCount}
               </span>
-              <span aria-label={`Active jobs: ${metrics?.active_jobs ?? 0}`} className="rounded-full border border-slate-700 bg-slate-900/80 px-2.5 py-1 text-xs text-slate-300">
+              <span aria-label={`Active jobs: ${metrics?.active_jobs ?? 0}`} className="rounded-full border border-line bg-panel px-2.5 py-1 text-xs text-fg-secondary">
                 Active {metrics?.active_jobs ?? 0}
               </span>
               <Btn variant="secondary" size="sm" onClick={handleLogout}>
@@ -2103,16 +2102,16 @@ export default function App() {
               </Btn>
             </div>
           </div>
-          <nav aria-label="Primary navigation" className="relative mt-3 flex gap-1 overflow-x-auto rounded-xl border border-slate-700/70 bg-slate-950/60 p-1">
+          <nav aria-label="Primary navigation" className="relative mt-3 flex gap-1 overflow-x-auto rounded-xl border border-line bg-sunken p-1">
             {Object.entries(PAGE_KEYS).map(([key, label]) => (
               <button
                 key={key}
                 type="button"
                 aria-current={activePage === key ? 'page' : undefined}
-                className={`shrink-0 rounded-lg px-2 py-2 text-xs font-medium transition-all duration-200 sm:px-4 sm:text-sm ${
+                className={`shrink-0 rounded-lg px-2 py-2 text-xs font-medium transition-colors sm:px-4 sm:text-sm ${
                   activePage === key
-                    ? 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950 shadow-xs shadow-cyan-500/30'
-                    : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-100'
+                    ? 'bg-accent text-accent-fg'
+                    : 'text-fg-muted hover:bg-raised hover:text-fg'
                 }`}
                 onClick={() => navigate(key)}
               >
@@ -2136,21 +2135,21 @@ export default function App() {
             <div
               key={toast.id}
               role={toast.tone === 'error' ? 'alert' : 'status'}
-              className={`animate-slide-in-right pointer-events-auto flex items-start gap-3 rounded-xl border px-4 py-2.5 text-sm shadow-xl backdrop-blur-xs ${
+              className={`animate-slide-in-right pointer-events-auto flex items-start gap-3 rounded-xl border px-4 py-2.5 text-sm shadow-overlay ${
                 toast.tone === 'error'
-                  ? 'border-red-700/60 bg-red-950/90 text-red-200'
+                  ? 'border-danger-line bg-danger-soft text-danger'
                   : toast.tone === 'warn'
-                    ? 'border-amber-600/60 bg-amber-950/90 text-amber-200'
+                    ? 'border-warning-line bg-warning-soft text-warning'
                     : toast.tone === 'success'
-                      ? 'border-emerald-700/60 bg-emerald-950/90 text-emerald-200'
-                      : 'border-cyan-700/60 bg-slate-900/95 text-cyan-200'
+                      ? 'border-success-line bg-success-soft text-success'
+                      : 'border-accent-line bg-panel text-accent'
               }`}
             >
               <span className="min-w-0 flex-1 wrap-break-word">{toast.message}</span>
               <button
                 type="button"
                 aria-label="Dismiss notification"
-                className="shrink-0 rounded-sm px-1 leading-5 opacity-70 hover:opacity-100 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-cyan-400"
+                className="shrink-0 rounded-sm px-1 leading-5 opacity-70 hover:opacity-100"
                 onClick={() => dismissToast(toast.id)}
               >
                 ✕
@@ -2163,31 +2162,31 @@ export default function App() {
           <div
             role="status"
             aria-live="polite"
-            className={`fixed left-4 right-4 bottom-4 z-40 rounded-xl border p-4 shadow-2xl backdrop-blur-xs sm:right-auto sm:w-[24rem] ${
+            className={`fixed left-4 right-4 bottom-4 z-40 rounded-xl border p-4 shadow-overlay sm:right-auto sm:w-[24rem] ${
               pinnedOperation.tone === 'error'
-                ? 'border-red-700/70 bg-red-950/95 text-red-100'
+                ? 'border-danger-line bg-danger-soft text-danger'
                 : pinnedOperation.tone === 'success'
-                  ? 'border-emerald-700/70 bg-emerald-950/95 text-emerald-100'
-                  : 'border-cyan-700/70 bg-slate-950/95 text-slate-100'
+                  ? 'border-success-line bg-success-soft text-success'
+                  : 'border-accent-line bg-sunken text-fg'
             }`}
           >
             <div className="mb-2 flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <p className="truncate text-sm font-semibold">{pinnedOperation.title}</p>
-                <p className="mt-0.5 text-xs text-slate-300">{pinnedOperation.detail}</p>
+                <p className="mt-0.5 text-xs text-fg-secondary">{pinnedOperation.detail}</p>
               </div>
               <span className="shrink-0 font-mono text-sm font-semibold">
                 {Math.round(pinnedOperation.progress)}%
               </span>
             </div>
-            <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+            <div className="h-2 overflow-hidden rounded-full bg-raised">
               <div
                 className={`h-full rounded-full transition-all duration-500 ${
                   pinnedOperation.tone === 'error'
-                    ? 'bg-red-400'
+                    ? 'bg-danger'
                     : pinnedOperation.tone === 'success'
-                      ? 'bg-emerald-400'
-                      : 'bg-cyan-400'
+                      ? 'bg-success'
+                      : 'bg-accent'
                 }`}
                 style={{ width: `${Math.max(0, Math.min(100, pinnedOperation.progress))}%` }}
               />
@@ -2200,18 +2199,18 @@ export default function App() {
           <section className="animate-fade-in space-y-5">
             <SectionCard className={`border-l-4 ${
               dashboardStatus.tone === 'paused'
-                ? 'border-l-amber-400'
+                ? 'border-l-warning'
                 : dashboardStatus.tone === 'working'
-                  ? 'border-l-cyan-400'
+                  ? 'border-l-accent'
                   : dashboardStatus.tone === 'setup'
-                    ? 'border-l-violet-400'
-                    : 'border-l-emerald-400'
+                    ? 'border-l-info'
+                    : 'border-l-success'
             }`}>
               <div className="relative flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                 <div>
-                  <p className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-500">Operational status</p>
-                  <p className="mt-1 text-lg font-semibold text-slate-100">{dashboardStatus.title}</p>
-                  <p className="mt-1 text-sm text-slate-400">{dashboardStatus.detail}</p>
+                  <p className="text-xs font-semibold uppercase tracking-wide text-fg-muted">Operational status</p>
+                  <p className="mt-1 text-lg font-semibold text-fg">{dashboardStatus.title}</p>
+                  <p className="mt-1 text-sm text-fg-muted">{dashboardStatus.detail}</p>
                 </div>
                 {queuePaused ? (
                   <Btn variant="success" onClick={() => handleQueueAction('resume')}>Resume New Jobs</Btn>
@@ -2236,22 +2235,22 @@ export default function App() {
               <SectionTitle>Library Status</SectionTitle>
               <div className="space-y-2">
                 {libraryRuntimeStates.length === 0 && (
-                  <div className="rounded-xl border border-dashed border-slate-700 bg-slate-950/25 px-4 py-8 text-center">
-                    <p className="text-sm font-medium text-slate-300">No libraries configured yet.</p>
-                    <p className="mt-1 text-xs text-slate-500">Add a movie or TV library to begin discovering eligible media.</p>
+                  <div className="rounded-xl border border-dashed border-line bg-sunken px-4 py-8 text-center">
+                    <p className="text-sm font-medium text-fg-secondary">No libraries configured yet.</p>
+                    <p className="mt-1 text-xs text-fg-muted">Add a movie or TV library to begin discovering eligible media.</p>
                     <Btn className="mt-4" size="sm" onClick={() => navigate('libraries')}>Add Library</Btn>
                   </div>
                 )}
                 {libraryRuntimeStates.map(({ library, state, queue }) => (
-                  <div key={library.id} className="flex flex-col gap-3 rounded-lg border border-slate-800/60 bg-slate-950/40 px-4 py-3 transition-colors duration-150 hover:border-slate-700/60 sm:flex-row sm:items-center sm:justify-between">
+                  <div key={library.id} className="flex flex-col gap-3 rounded-lg border border-line bg-sunken px-4 py-3 transition-colors duration-150 hover:border-line sm:flex-row sm:items-center sm:justify-between">
                     <div className="min-w-0">
-                      <p className="font-medium text-cyan-200">{library.name}</p>
-                      <p className="mt-0.5 truncate text-xs text-slate-500" title={library.path}>{library.path}</p>
+                      <p className="font-medium text-accent">{library.name}</p>
+                      <p className="mt-0.5 truncate text-xs text-fg-muted" title={library.path}>{library.path}</p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 sm:justify-end">
                       <div className="mr-1 sm:text-right">
-                        <p className="text-sm text-slate-300">{state}</p>
-                        <p className="mt-0.5 text-xs text-slate-500">Queue: {queue}</p>
+                        <p className="text-sm text-fg-secondary">{state}</p>
+                        <p className="mt-0.5 text-xs text-fg-muted">Queue: {queue}</p>
                       </div>
                       <Btn size="sm" variant="secondary" disabled={Boolean(library.scanning)} onClick={() => handleLibraryScan(library.id)}>
                         {library.scanning ? 'Scanning…' : 'Scan'}
@@ -2294,7 +2293,7 @@ export default function App() {
                         type="button"
                         title="Browse directories"
                         aria-label="Browse for new library path"
-                        className="shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-2 text-slate-300 hover:bg-slate-700 hover:text-cyan-300 transition-colors"
+                        className="shrink-0 rounded-lg border border-line bg-raised px-3 py-2 text-fg-secondary hover:bg-raised-hover hover:text-accent transition-colors"
                         onClick={() => openDirBrowser('new', libraryDraft.path)}
                       >
                         <svg className="h-4 w-4" fill="currentColor" viewBox="0 0 20 20"><path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z"/></svg>
@@ -2320,17 +2319,17 @@ export default function App() {
                   {libraries.map((library) => (
                     <div
                       key={library.id}
-                      className={`rounded-lg border p-3 transition-all duration-150 ${
+                      className={`rounded-lg border p-3 transition-colors ${
                         selectedLibraryId === library.id
-                          ? 'border-cyan-500/60 bg-cyan-950/20'
-                          : 'border-slate-800/60 bg-slate-950/30 hover:border-slate-700/60'
+                          ? 'border-accent-line bg-accent-soft'
+                          : 'border-line bg-sunken hover:border-line'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-3">
                         <button type="button" className="min-w-0 flex-1 text-left" onClick={() => selectLibrary(library.id)}>
-                          <p className="font-medium text-cyan-200 truncate">{library.name}</p>
-                          <p className="mt-0.5 text-xs text-slate-500 truncate">{library.path}</p>
-                          <p className="mt-0.5 text-xs text-slate-400">Queue: {libraryQueueCount(library, jobs, downloadJobs)}</p>
+                          <p className="font-medium text-accent truncate">{library.name}</p>
+                          <p className="mt-0.5 text-xs text-fg-muted truncate">{library.path}</p>
+                          <p className="mt-0.5 text-xs text-fg-muted">Queue: {libraryQueueCount(library, jobs, downloadJobs)}</p>
                         </button>
                         <div className="flex shrink-0 items-center gap-2">
                           <Toggle
@@ -2355,14 +2354,14 @@ export default function App() {
             {/* Right: profile editor */}
             <SectionCard>
               {!selectedLibrary || !profileDraft ? (
-                <p className="text-sm text-slate-400">Select a library to edit its encoding profile.</p>
+                <p className="text-sm text-fg-muted">Select a library to edit its encoding profile.</p>
               ) : (
                 <div className="space-y-5">
                   {hasUnsavedLibraryChanges && (
-                    <div role="status" className="sticky top-3 z-20 flex flex-col gap-3 rounded-xl border border-amber-500/40 bg-amber-950/95 px-4 py-3 shadow-xl shadow-slate-950/50 sm:flex-row sm:items-center sm:justify-between">
+                    <div role="status" className="sticky top-3 z-20 flex flex-col gap-3 rounded-control border border-warning-line bg-raised px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
                       <div>
-                        <p className="text-sm font-semibold text-amber-100">Unsaved library changes</p>
-                        <p className="text-xs text-amber-200/70">
+                        <p className="text-sm font-semibold text-warning">Unsaved library changes</p>
+                        <p className="text-xs text-warning">
                           {libraryDetailsDirty && libraryProfileDirty
                             ? 'Library details and profile settings have changed.'
                             : libraryDetailsDirty
@@ -2373,16 +2372,16 @@ export default function App() {
                       <Btn variant="secondary" size="sm" onClick={discardSelectedLibraryChanges}>Discard</Btn>
                     </div>
                   )}
-                  <div className="rounded-xl border border-cyan-700/40 bg-cyan-950/20 p-4">
+                  <div className="rounded-xl border border-accent-line bg-accent-soft p-4">
                     <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <p className="text-sm font-semibold text-cyan-100">Profile behavior</p>
-                        <p className="text-xs text-slate-400">A preview of how Optimizarr will handle this library.</p>
+                        <p className="text-sm font-semibold text-accent">Profile behavior</p>
+                        <p className="text-xs text-fg-muted">A preview of how Optimizarr will handle this library.</p>
                       </div>
                       <span className={`rounded-full border px-2.5 py-1 text-xs font-medium ${
                         selectedLibrary.enabled
-                          ? 'border-emerald-600/40 bg-emerald-950/30 text-emerald-300'
-                          : 'border-slate-600/60 bg-slate-900/60 text-slate-400'
+                          ? 'border-success-line bg-success-soft text-success'
+                          : 'border-line-strong bg-panel text-fg-muted'
                       }`}
                       >
                         {selectedLibrary.enabled ? 'Active' : 'Library paused'}
@@ -2390,16 +2389,16 @@ export default function App() {
                     </div>
                     <dl className="grid gap-2 sm:grid-cols-2">
                       {libraryProfileOverview.items.map((item) => (
-                        <div key={item.label} className="rounded-lg border border-slate-800/70 bg-slate-950/35 px-3 py-2">
-                          <dt className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">{item.label}</dt>
-                          <dd className="mt-0.5 text-sm text-slate-200">{item.value}</dd>
+                        <div key={item.label} className="rounded-lg border border-line bg-sunken px-3 py-2">
+                          <dt className="text-label font-semibold uppercase tracking-wider text-fg-muted">{item.label}</dt>
+                          <dd className="mt-0.5 text-sm text-fg">{item.value}</dd>
                         </div>
                       ))}
                     </dl>
                     {libraryProfileOverview.warnings.length > 0 && (
                       <div className="mt-3 space-y-2" role="alert">
                         {libraryProfileOverview.warnings.map((warning) => (
-                          <p key={warning} className="rounded-lg border border-amber-600/40 bg-amber-950/35 px-3 py-2 text-xs text-amber-200">
+                          <p key={warning} className="rounded-lg border border-warning-line bg-warning-soft px-3 py-2 text-xs text-warning">
                             {warning} Configure the integration in Settings.
                           </p>
                         ))}
@@ -2430,15 +2429,15 @@ export default function App() {
                             type="button"
                             title="Browse directories"
                             aria-label={`Browse for ${selectedLibrary.name} library path`}
-                            className="shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-2 text-slate-300 hover:bg-slate-700 hover:text-cyan-300 transition-colors"
+                            className="shrink-0 rounded-lg border border-line bg-raised px-3 py-2 text-fg-secondary hover:bg-raised-hover hover:text-accent transition-colors"
                             onClick={() => openDirBrowser(selectedLibrary.id, selectedLibrary.path)}
                           >
                             <svg className="h-4 w-4" fill="currentColor" viewBox="0 0 20 20"><path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z"/></svg>
                           </button>
                         </div>
                       </FormField>
-                      <p className="text-xs text-slate-400">
-                        Status: <span className="text-slate-200">{libraryRuntimeStates.find((item) => item.library.id === selectedLibrary.id)?.state}</span>
+                      <p className="text-xs text-fg-muted">
+                        Status: <span className="text-fg">{libraryRuntimeStates.find((item) => item.library.id === selectedLibrary.id)?.state}</span>
                       </p>
                       <div className="flex flex-wrap gap-2">
                         <Btn variant="primary" disabled={savingLibrary || !libraryDetailsDirty} onClick={handleSaveLibraryDetails}>
@@ -2476,9 +2475,9 @@ export default function App() {
 
                   <div className="grid gap-4 md:grid-cols-2">
                     {/* Library enabled */}
-                    <div className="rounded-lg border border-slate-800/60 bg-slate-950/30 p-3">
-                      <p className="mb-2 text-sm font-medium text-slate-200">Library Enabled</p>
-                      <p className="mb-3 text-xs text-slate-500">Disable to pause optimization for this library.</p>
+                    <div className="rounded-lg border border-line bg-sunken p-3">
+                      <p className="mb-2 text-sm font-medium text-fg">Library Enabled</p>
+                      <p className="mb-3 text-xs text-fg-muted">Disable to pause optimization for this library.</p>
                       <Toggle
                         ariaLabel={`Enable ${selectedLibrary.name}`}
                         checked={selectedLibrary.enabled}
@@ -2488,9 +2487,9 @@ export default function App() {
                     </div>
 
                     {/* HDR only */}
-                    <div className="rounded-lg border border-slate-800/60 bg-slate-950/30 p-3">
-                      <p className="mb-2 text-sm font-medium text-slate-200">HDR Only</p>
-                      <p className="mb-3 text-xs text-slate-500">Only process HDR media in this library.</p>
+                    <div className="rounded-lg border border-line bg-sunken p-3">
+                      <p className="mb-2 text-sm font-medium text-fg">HDR Only</p>
+                      <p className="mb-3 text-xs text-fg-muted">Only process HDR media in this library.</p>
                       <Toggle
                         ariaLabel="Only process HDR media"
                         checked={profileDraft.hdr_only}
@@ -2500,9 +2499,9 @@ export default function App() {
                     </div>
 
                     {/* Tone map HDR */}
-                    <div className="rounded-lg border border-slate-800/60 bg-slate-950/30 p-3 md:col-span-2">
-                      <p className="mb-2 text-sm font-medium text-slate-200">Tone Map HDR to SDR</p>
-                      <p className="mb-3 text-xs text-slate-500">Strip HDR metadata and convert to SDR during encoding. Reduces playback stutters on SDR devices.</p>
+                    <div className="rounded-lg border border-line bg-sunken p-3 md:col-span-2">
+                      <p className="mb-2 text-sm font-medium text-fg">Tone Map HDR to SDR</p>
+                      <p className="mb-3 text-xs text-fg-muted">Strip HDR metadata and convert to SDR during encoding. Reduces playback stutters on SDR devices.</p>
                       <Toggle
                         ariaLabel="Tone-map HDR to SDR"
                         checked={profileDraft.tone_map_hdr}
@@ -2609,9 +2608,9 @@ export default function App() {
                     </FormField>
 
                     {/* Bitrate mode */}
-                    <div className="rounded-lg border border-slate-800/60 bg-slate-950/30 p-3 md:col-span-2">
-                      <p className="mb-1 text-sm font-medium text-slate-200">Bitrate Mode</p>
-                      <p className="mb-3 text-xs text-slate-500">CRF targets visual quality. CBR targets a fixed bitrate.</p>
+                    <div className="rounded-lg border border-line bg-sunken p-3 md:col-span-2">
+                      <p className="mb-1 text-sm font-medium text-fg">Bitrate Mode</p>
+                      <p className="mb-3 text-xs text-fg-muted">CRF targets visual quality. CBR targets a fixed bitrate.</p>
                       <div className="flex gap-5 text-sm">
                         <label className="flex cursor-pointer items-center gap-2">
                           <input
@@ -2624,11 +2623,11 @@ export default function App() {
                               crf: Number.isInteger(prev.crf) ? prev.crf : 23,
                             }))}
                           />
-                          <span className="text-slate-200">CRF (quality target)</span>
+                          <span className="text-fg">CRF (quality target)</span>
                         </label>
                         <label className="flex cursor-pointer items-center gap-2">
                           <input type="radio" name="bitrate-mode" checked={profileDraft.bitrate_mode === 'cbr'} onChange={() => setProfileDraft((prev) => ({ ...prev, bitrate_mode: 'cbr' }))} />
-                          <span className="text-slate-200">CBR (size target)</span>
+                          <span className="text-fg">CBR (size target)</span>
                         </label>
                       </div>
                     </div>
@@ -2695,9 +2694,9 @@ export default function App() {
                     </FormField>
 
                     {/* Schedule */}
-                    <div className="rounded-lg border border-slate-800/60 bg-slate-950/30 p-3 md:col-span-2">
-                      <p className="mb-1 text-sm font-medium text-slate-200">Scheduled Run Window</p>
-                      <p className="mb-3 text-xs text-slate-500">Restrict this library to run only within a set time window. End hour is exclusive (runs up to, but not including, end hour). Disable to run all day.</p>
+                    <div className="rounded-lg border border-line bg-sunken p-3 md:col-span-2">
+                      <p className="mb-1 text-sm font-medium text-fg">Scheduled Run Window</p>
+                      <p className="mb-3 text-xs text-fg-muted">Restrict this library to run only within a set time window. End hour is exclusive (runs up to, but not including, end hour). Disable to run all day.</p>
                       <Toggle
                         checked={profileDraft.schedule_enabled !== false}
                         onChange={(e) => setProfileDraft((prev) => ({ ...prev, schedule_enabled: e.target.checked }))}
@@ -2755,7 +2754,7 @@ export default function App() {
                         label="Output Suffix"
                         hint="Set automatically from Target Resolution, so it always matches the output."
                       >
-                        <p className="rounded-xl border border-slate-700/60 bg-slate-950/40 px-3 py-2 font-mono text-sm text-slate-200" aria-label="Output suffix">
+                        <p className="rounded-xl border border-line bg-sunken px-3 py-2 font-mono text-sm text-fg" aria-label="Output suffix">
                           {resolutionSuffix(profileDraft.target_resolution)}
                         </p>
                       </FormField>
@@ -2806,10 +2805,10 @@ export default function App() {
                     onToggle={() => setProfileSectionsOpen((prev) => ({ ...prev, download: !prev.download }))}
                     divider
                   >
-                    <div className="mb-4 flex items-center justify-between rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-3">
+                    <div className="mb-4 flex items-center justify-between rounded-lg border border-line bg-sunken px-4 py-3">
                       <div>
-                        <p className="text-sm font-medium text-slate-200">Enable Download Mode</p>
-                        <p className="text-xs text-slate-500">Search Prowlarr for a pre-encoded version before falling back to transcoding. Requires Prowlarr and a download client to be configured in Settings.</p>
+                        <p className="text-sm font-medium text-fg">Enable Download Mode</p>
+                        <p className="text-xs text-fg-muted">Search Prowlarr for a pre-encoded version before falling back to transcoding. Requires Prowlarr and a download client to be configured in Settings.</p>
                       </div>
                       <Toggle
                         ariaLabel="Enable download mode"
@@ -2969,13 +2968,13 @@ export default function App() {
       </div>
       <Modal open={qrModal.open} onClose={closeQrModal} title={qrModal.title}>
         <div className="space-y-3">
-          {qrModal.subtitle && <p className="text-xs text-slate-300">{qrModal.subtitle}</p>}
-          <div className="rounded-xl border border-slate-700 bg-slate-950/70 p-3">
-            {qrImageBusy && <p className="text-xs text-slate-400">Rendering QR code…</p>}
+          {qrModal.subtitle && <p className="text-xs text-fg-secondary">{qrModal.subtitle}</p>}
+          <div className="rounded-xl border border-line bg-sunken p-3">
+            {qrImageBusy && <p className="text-xs text-fg-muted">Rendering QR code…</p>}
             {!qrImageBusy && qrImageDataUrl && (
               <img src={qrImageDataUrl} alt="Authenticator setup QR code" className="mx-auto h-64 w-64 rounded-md bg-white p-2" />
             )}
-            {qrImageError && <p className="text-xs text-red-400">{qrImageError}</p>}
+            {qrImageError && <p className="text-xs text-danger">{qrImageError}</p>}
           </div>
           <FormField label="Manual Secret (fallback)">
             <TextInput readOnly value={qrModal.secret} />

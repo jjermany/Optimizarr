@@ -642,18 +642,18 @@ export function logMatchesSearch(log, search) {
 
 export function logSeverityRowClass(severity) {
   const normalized = String(severity ?? '').toLowerCase();
-  if (normalized === 'error' || normalized === 'critical') return 'border-l-red-500/80 bg-red-950/8';
-  if (normalized === 'warning' || normalized === 'warn') return 'border-l-amber-400/80 bg-amber-950/[0.07]';
-  if (normalized === 'success') return 'border-l-emerald-400/80 bg-emerald-950/[0.07]';
-  return 'border-l-cyan-400/55';
+  if (normalized === 'error' || normalized === 'critical') return 'border-l-danger bg-danger-soft/30';
+  if (normalized === 'warning' || normalized === 'warn') return 'border-l-warning bg-warning-soft/30';
+  if (normalized === 'success') return 'border-l-success bg-success-soft/30';
+  return 'border-l-accent';
 }
 
 export function logSeverityTextClass(severity) {
   const normalized = String(severity ?? '').toLowerCase();
-  if (normalized === 'error') return 'text-red-300';
-  if (normalized === 'warning' || normalized === 'warn') return 'text-amber-300';
-  if (normalized === 'success') return 'text-emerald-300';
-  return 'text-cyan-300';
+  if (normalized === 'error') return 'text-danger';
+  if (normalized === 'warning' || normalized === 'warn') return 'text-warning';
+  if (normalized === 'success') return 'text-success';
+  return 'text-accent';
 }
 
 export function getElapsedSeconds(createdAt, nowMs = Date.now()) {
@@ -1179,10 +1179,10 @@ export function appLogText(entries) {
 
 export function appLogLevelTextClass(level) {
   const normalized = String(level ?? '').toUpperCase();
-  if (normalized === 'ERROR' || normalized === 'CRITICAL') return 'text-red-300';
-  if (normalized === 'WARNING') return 'text-amber-300';
-  if (normalized === 'DEBUG') return 'text-slate-400';
-  return 'text-cyan-300';
+  if (normalized === 'ERROR' || normalized === 'CRITICAL') return 'text-danger';
+  if (normalized === 'WARNING') return 'text-warning';
+  if (normalized === 'DEBUG') return 'text-fg-muted';
+  return 'text-accent';
 }
 
 // Must match SUPPORTED_CODES in app/services/audio_language.py.

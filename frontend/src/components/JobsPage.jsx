@@ -55,18 +55,18 @@ function DownloadReviewActions({ dj, actionPending, onReview }) {
   const [selectedPath, setSelectedPath] = useState(candidates[0]?.path ?? '');
   const reasons = Array.isArray(dj.review_data?.reasons) ? dj.review_data.reasons : [];
   return (
-    <div className="mt-3 rounded-xl border border-amber-500/30 bg-amber-950/20 p-3">
-      <p className="text-xs font-semibold uppercase tracking-wide text-amber-300">
+    <div className="mt-3 rounded-xl border border-warning-line bg-warning-soft p-3">
+      <p className="text-xs font-semibold uppercase tracking-wide text-warning">
         {String(dj.review_data?.confidence ?? 'low')} confidence — approval required
       </p>
       {reasons.length > 0 && (
-        <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-amber-100/80">
+        <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-warning">
           {reasons.map((reason) => <li key={reason}>{reason}</li>)}
         </ul>
       )}
       {candidates.length > 0 && (
         <select
-          className="mt-2 w-full rounded-lg border border-slate-600 bg-slate-900 px-2 py-1.5 text-xs text-slate-200"
+          className="mt-2 w-full rounded-lg border border-line-control bg-sunken px-2 py-1.5 text-xs text-fg"
           value={selectedPath}
           onChange={(event) => setSelectedPath(event.target.value)}
         >
@@ -104,15 +104,15 @@ function DownloadProgress({ job, compact = false }) {
         aria-valuemax={100}
         aria-valuenow={known ? progress : undefined}
         aria-valuetext={known ? `${progress}%` : 'Connecting to download client'}
-        className={`${compact ? 'w-24 md:w-32' : 'w-full'} h-1.5 overflow-hidden rounded-full bg-slate-700`}
+        className={`${compact ? 'w-24 md:w-32' : 'w-full'} h-1.5 overflow-hidden rounded-full bg-track`}
       >
         {known ? (
-          <div className="h-full rounded-full bg-linear-to-r from-violet-500 to-violet-400 transition-[width] duration-300" style={{ width: `${progress}%` }} />
+          <div className="h-full rounded-full bg-info transition-[width] duration-300" style={{ width: `${progress}%` }} />
         ) : (
-          <div className="progress-indeterminate h-full w-1/3 rounded-full bg-linear-to-r from-violet-500/40 via-violet-300 to-violet-500/40" />
+          <div className="progress-indeterminate h-full w-1/3 rounded-full bg-info" />
         )}
       </div>
-      <div className="mt-1.5 text-xs text-slate-500">{known ? `${progress}%` : 'Connecting…'}</div>
+      <div className="mt-1.5 text-xs text-fg-muted">{known ? `${progress}%` : 'Connecting…'}</div>
     </div>
   );
 }
@@ -214,12 +214,12 @@ function WorkerStatusBanner({ workerStatus, queuedEncodeCount }) {
   const activeCount = workerStatus.active_job_ids?.length ?? 0;
   const summary = `${activeCount} encoding · ${queuedEncodeCount} queued${heldCount ? ` · ${heldCount} on hold` : ''}`;
   const toneClass = {
-    error: 'border-red-500/40 bg-red-950/40 text-red-200',
-    warn: 'border-amber-500/40 bg-amber-950/30 text-amber-200',
+    error: 'border-danger-line bg-danger-soft text-danger',
+    warn: 'border-warning-line bg-warning-soft text-warning',
   };
   return (
     <div role="status" aria-live="polite" className="mt-3 space-y-1.5">
-      <p className="text-xs text-slate-400">Worker: {summary}</p>
+      <p className="text-xs text-fg-muted">Worker: {summary}</p>
       {messages.map((message) => (
         <p key={message.text} className={`rounded-lg border px-3 py-1.5 text-xs ${toneClass[message.tone]}`}>{message.text}</p>
       ))}
@@ -242,22 +242,22 @@ const QueueDownloadCard = memo(function QueueDownloadCard({ dj, libName, actionP
   const indexerLabel = dj.indexer_name || (dj.indexer_id != null ? `Indexer #${dj.indexer_id}` : null);
   const statusLabel = dj.status === 'searching' && retryLabel ? 'retrying' : dj.status.replace(/_/g, ' ');
   return (
-    <div className="rounded-2xl border border-slate-700/80 bg-linear-to-br from-slate-900/90 to-slate-900/65 p-3.5 shadow-lg shadow-slate-950/30">
+    <div className="rounded-panel border border-line bg-sunken p-3.5">
       <div className="mb-2 flex items-center justify-between">
-        <span className="rounded-full border border-slate-700 bg-slate-900/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-400">Download</span>
-        <span className="rounded-full border border-slate-700 bg-slate-900/80 px-2 py-0.5 text-[10px] text-slate-400">ID {dj.id}</span>
+        <span className="rounded-full border border-line bg-panel px-2 py-0.5 text-label font-semibold uppercase tracking-wide text-fg-muted">Download</span>
+        <span className="rounded-full border border-line bg-panel px-2 py-0.5 text-label text-fg-muted">ID {dj.id}</span>
       </div>
       <div className="flex items-start justify-between gap-2">
-        <p className="min-w-0 truncate text-sm font-semibold leading-5 text-slate-100" title={dj.source_file_path}>{title || 'Unknown Title'}</p>
-        <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize ${dj.status === 'importing' ? 'border-violet-500/40 bg-violet-950/30 text-violet-300' : ['checking', 'searching'].includes(dj.status) ? 'border-sky-500/40 bg-sky-950/30 text-sky-300' : ['queued', 'paused'].includes(dj.status) ? 'border-amber-500/40 bg-amber-950/30 text-amber-300' : dj.status === 'downloading' ? 'border-cyan-500/40 bg-cyan-950/30 text-cyan-300' : dj.status === 'repairing' ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300' : dj.status === 'unpacking' ? 'border-teal-500/40 bg-teal-950/30 text-teal-300' : dj.status === 'moving' ? 'border-indigo-500/40 bg-indigo-950/30 text-indigo-300' : dj.status === 'stalled' ? 'border-amber-500/40 bg-amber-950/30 text-amber-300' : dj.status === 'waiting_encode' ? 'border-fuchsia-500/40 bg-fuchsia-950/30 text-fuchsia-300' : 'border-slate-700 bg-slate-800/60 text-slate-300'}`}>
+        <p className="min-w-0 truncate text-sm font-semibold leading-5 text-fg" title={dj.source_file_path}>{title || 'Unknown Title'}</p>
+        <span className={`shrink-0 rounded-full border px-2 py-0.5 text-label font-medium capitalize ${dj.status === 'importing' ? 'border-info-line bg-info-soft text-info' : ['checking', 'searching'].includes(dj.status) ? 'border-info-line bg-info-soft text-info' : ['queued', 'paused'].includes(dj.status) ? 'border-warning-line bg-warning-soft text-warning' : dj.status === 'downloading' ? 'border-accent-line bg-accent-soft text-accent' : dj.status === 'repairing' ? 'border-success-line bg-success-soft text-success' : dj.status === 'unpacking' ? 'border-success-line bg-success-soft text-success' : dj.status === 'moving' ? 'border-info-line bg-info-soft text-info' : dj.status === 'stalled' ? 'border-warning-line bg-warning-soft text-warning' : dj.status === 'waiting_encode' ? 'border-info-line bg-info-soft text-info' : 'border-line bg-raised text-fg-secondary'}`}>
           {statusLabel}
         </span>
       </div>
-      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-muted">
         <span>{year ?? '—'}</span>
         <span>{libName}</span>
       </div>
-      <div className="mt-2.5 flex min-h-11 flex-wrap content-start items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+      <div className="mt-2.5 flex min-h-11 flex-wrap content-start items-center gap-x-3 gap-y-1 text-xs text-fg-muted">
         {showEta && <span>ETA: {etaLabel}</span>}
         {dj.status === 'queued' && <span>Elapsed: waiting</span>}
         {dj.status === 'paused' && <span>Elapsed: paused</span>}
@@ -272,8 +272,8 @@ const QueueDownloadCard = memo(function QueueDownloadCard({ dj, libName, actionP
           <DownloadProgress job={dj} />
         </div>
       )}
-      {waitNote && <p className={`mt-2.5 text-xs ${waitNote.tone === 'warn' ? 'text-amber-300' : 'text-fuchsia-300/90'}`}>{waitNote.text}</p>}
-      {dj.error_message && <p className="mt-2.5 text-xs text-red-400">{dj.error_message}</p>}
+      {waitNote && <p className={`mt-2.5 text-xs ${waitNote.tone === 'warn' ? 'text-warning' : 'text-info'}`}>{waitNote.text}</p>}
+      {dj.error_message && <p className="mt-2.5 text-xs text-danger">{dj.error_message}</p>}
       {dj.status === 'needs_review' && <DownloadReviewActions dj={dj} actionPending={actionPending} onReview={onReview} />}
       <MobileActionMenu>
         <ResumeEncodeButton waitNote={waitNote} actionPending={actionPending} encodeActionPending={encodeActionPending} onJobAction={onJobAction} />
@@ -314,34 +314,34 @@ const QueueEncodeCard = memo(function QueueEncodeCard({ job, libName, actionPend
   const jobModeLabel = downloadEnabled ? 'Auto' : 'Encode';
   const jobStatusLabel = queueWaitingForRoute ? 'awaiting download route' : job.status;
   return (
-    <div className="rounded-2xl border border-slate-700/80 bg-linear-to-br from-slate-900/90 to-slate-900/65 p-3.5 shadow-lg shadow-slate-950/30">
+    <div className="rounded-panel border border-line bg-sunken p-3.5">
       <div className="mb-2 flex items-center justify-between">
-        <span className={`rounded-full border bg-slate-900/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.16em] ${downloadEnabled ? 'border-cyan-500/40 text-cyan-300' : 'border-slate-700 text-slate-400'}`}>{jobModeLabel}</span>
-        <span className="rounded-full border border-slate-700 bg-slate-900/80 px-2 py-0.5 text-[10px] text-slate-400">ID {job.id}</span>
+        <span className={`rounded-full border bg-panel px-2 py-0.5 text-label font-semibold uppercase tracking-wide ${downloadEnabled ? 'border-accent-line text-accent' : 'border-line text-fg-muted'}`}>{jobModeLabel}</span>
+        <span className="rounded-full border border-line bg-panel px-2 py-0.5 text-label text-fg-muted">ID {job.id}</span>
       </div>
       <div className="flex items-start justify-between gap-2">
-        <p className="min-w-0 truncate text-sm font-semibold leading-5 text-slate-100" title={job.source_path}>{title || 'Unknown Title'}</p>
-        <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${queueWaitingForRoute ? 'border-sky-500/40 bg-sky-950/30 text-sky-300' : job.status === 'running' ? 'border-cyan-500/40 bg-cyan-950/30 text-cyan-300' : job.status === 'failed' ? 'border-red-500/40 bg-red-950/30 text-red-300' : job.status === 'paused' ? 'border-amber-500/40 bg-amber-950/30 text-amber-300' : 'border-slate-700 bg-slate-800/60 text-slate-300'}`}>{jobStatusLabel}</span>
+        <p className="min-w-0 truncate text-sm font-semibold leading-5 text-fg" title={job.source_path}>{title || 'Unknown Title'}</p>
+        <span className={`shrink-0 rounded-full border px-2 py-0.5 text-label font-medium ${queueWaitingForRoute ? 'border-info-line bg-info-soft text-info' : job.status === 'running' ? 'border-accent-line bg-accent-soft text-accent' : job.status === 'failed' ? 'border-danger-line bg-danger-soft text-danger' : job.status === 'paused' ? 'border-warning-line bg-warning-soft text-warning' : 'border-line bg-raised text-fg-secondary'}`}>{jobStatusLabel}</span>
       </div>
-      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-muted">
         <span>{year ?? '—'}</span>
         <span>{libName}</span>
       </div>
-      {fallbackEncode && <p className="mt-1.5 text-xs text-fuchsia-300/90">{NO_DOWNLOAD_ENCODE_NOTE}</p>}
-      {holdReason && job.status === 'queued' && <p className="mt-1.5 text-xs text-amber-300">On hold: {holdReason}</p>}
-      <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+      {fallbackEncode && <p className="mt-1.5 text-xs text-info">{NO_DOWNLOAD_ENCODE_NOTE}</p>}
+      {holdReason && job.status === 'queued' && <p className="mt-1.5 text-xs text-warning">On hold: {holdReason}</p>}
+      <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-muted">
         <span>{formatResolution(job.source_resolution)} · {formatHdrIndicator(job.source_is_hdr)}</span>
         {job.encoder_used && <span>{job.encoder_used}{job.hwaccel_used ? ' (HW)' : ''}</span>}
         {isRunning && job.fps != null && <span>{job.fps.toFixed(1)} fps</span>}
         {isRunning && eta && <span>{eta}</span>}
       </div>
-      {job.status === 'failed' && job.error_message && <p className="mt-2.5 text-xs text-red-400">{formatJobError(job.error_message)}</p>}
-      {queueWaitingForRoute && <p className="mt-2.5 text-xs text-sky-400">Auto-routing: download first, encode fallback.</p>}
-      {djIsActive && activeDj.status === 'searching' && <p className="mt-2.5 text-xs text-sky-400">Searching…</p>}
-      {djIsActive && activeDj.status === 'queued' && <p className="mt-2.5 text-xs text-amber-300">Queued in client</p>}
-      {djIsActive && activeDj.status === 'paused' && <p className="mt-2.5 text-xs text-amber-300">Paused in client</p>}
+      {job.status === 'failed' && job.error_message && <p className="mt-2.5 text-xs text-danger">{formatJobError(job.error_message)}</p>}
+      {queueWaitingForRoute && <p className="mt-2.5 text-xs text-info">Auto-routing: download first, encode fallback.</p>}
+      {djIsActive && activeDj.status === 'searching' && <p className="mt-2.5 text-xs text-info">Searching…</p>}
+      {djIsActive && activeDj.status === 'queued' && <p className="mt-2.5 text-xs text-warning">Queued in client</p>}
+      {djIsActive && activeDj.status === 'paused' && <p className="mt-2.5 text-xs text-warning">Paused in client</p>}
       {djIsActive && activeDj.status === 'downloading' && (
-        <p className="mt-2.5 text-xs text-violet-400">
+        <p className="mt-2.5 text-xs text-info">
           Downloading {activeDownloadProgress}
           {formatDownloadSpeed(activeDj.download_speed_bps) ? ` • ${formatDownloadSpeed(activeDj.download_speed_bps)}` : ''}
           {formatDownloadClient(activeDj.client_type) ? ` • ${formatDownloadClient(activeDj.client_type)}` : ''}
@@ -349,29 +349,29 @@ const QueueEncodeCard = memo(function QueueEncodeCard({ job, libName, actionPend
         </p>
       )}
       {djIsActive && activeDj.status === 'moving' && (
-        <p className="mt-2.5 text-xs text-indigo-400">
+        <p className="mt-2.5 text-xs text-info">
           Moving {activeDownloadProgress}
           {formatDownloadClient(activeDj.client_type) ? ` • ${formatDownloadClient(activeDj.client_type)}` : ''}
         </p>
       )}
       {djIsActive && activeDj.status === 'repairing' && (
-        <p className="mt-2.5 text-xs text-emerald-400">
+        <p className="mt-2.5 text-xs text-success">
           Repairing {activeDownloadProgress}
           {formatDownloadClient(activeDj.client_type) ? ` • ${formatDownloadClient(activeDj.client_type)}` : ''}
         </p>
       )}
       {djIsActive && activeDj.status === 'unpacking' && (
-        <p className="mt-2.5 text-xs text-teal-400">
+        <p className="mt-2.5 text-xs text-success">
           Unpacking {activeDownloadProgress}
           {formatDownloadClient(activeDj.client_type) ? ` • ${formatDownloadClient(activeDj.client_type)}` : ''}
         </p>
       )}
-      {djIsActive && activeDj.status === 'importing' && <p className="mt-2.5 text-xs text-violet-400">Importing…</p>}
+      {djIsActive && activeDj.status === 'importing' && <p className="mt-2.5 text-xs text-info">Importing…</p>}
       <div className="mt-2.5">
-        <div className="h-1.5 w-full rounded-full bg-slate-700">
-          <div className="h-full rounded-full bg-linear-to-r from-cyan-500 to-cyan-400 transition-all duration-500" style={{ width: `${progress}%` }} />
+        <div className="h-1.5 w-full rounded-full bg-track">
+          <div className="h-full rounded-full bg-accent transition-all duration-500" style={{ width: `${progress}%` }} />
         </div>
-        <div className="mt-1 text-xs text-slate-500">{progress}%</div>
+        <div className="mt-1 text-xs text-fg-muted">{progress}%</div>
       </div>
       <MobileActionMenu>
         {job.status === 'running' && <Btn size="sm" variant="warning" disabled={Boolean(actionPending)} onClick={() => onJobAction('pause', job.id)}>{actionPending === 'pause' ? 'Working…' : 'Pause Encode'}</Btn>}
@@ -398,17 +398,17 @@ const QueueDownloadRow = memo(function QueueDownloadRow({ dj, libName, actionPen
   const { year } = extractTitleYear(dj.source_file_path);
   const title = getDisplayTitle(dj.source_file_path);
   const statusColor =
-    ['queued', 'paused'].includes(dj.status) ? 'text-amber-400' :
-    dj.status === 'downloading' ? 'text-cyan-400' :
-    dj.status === 'repairing' ? 'text-emerald-400' :
-    dj.status === 'unpacking' ? 'text-teal-400' :
-    dj.status === 'moving' ? 'text-indigo-400' :
-    dj.status === 'importing' ? 'text-violet-400' :
-    dj.status === 'needs_review' ? 'text-amber-400' :
-    ['checking', 'searching'].includes(dj.status) ? 'text-sky-400' :
-    dj.status === 'stalled' ? 'text-amber-400' :
-    dj.status === 'waiting_encode' ? 'text-fuchsia-400' :
-    'text-slate-400';
+    ['queued', 'paused'].includes(dj.status) ? 'text-warning' :
+    dj.status === 'downloading' ? 'text-accent' :
+    dj.status === 'repairing' ? 'text-success' :
+    dj.status === 'unpacking' ? 'text-success' :
+    dj.status === 'moving' ? 'text-info' :
+    dj.status === 'importing' ? 'text-info' :
+    dj.status === 'needs_review' ? 'text-warning' :
+    ['checking', 'searching'].includes(dj.status) ? 'text-info' :
+    dj.status === 'stalled' ? 'text-warning' :
+    dj.status === 'waiting_encode' ? 'text-info' :
+    'text-fg-muted';
   const elapsedStart = dj.download_started_at ?? dj.created_at;
   const elapsedSeconds = getElapsedSeconds(elapsedStart, nowMs);
   const elapsedLabel = formatElapsed(elapsedSeconds);
@@ -428,41 +428,41 @@ const QueueDownloadRow = memo(function QueueDownloadRow({ dj, libName, actionPen
     dj.status === 'paused' ? 'Paused in client' : null,
   ].filter(Boolean);
   return (
-    <tr className="h-28 transition-colors duration-100 odd:bg-slate-900/20 hover:bg-slate-800/30">
-      <td className="hidden px-4 py-2.5 align-top text-xs text-slate-500 2xl:table-cell">{dj.id}</td>
-      <td className="max-w-[180px] truncate px-4 py-2.5 align-top text-sm text-slate-200" title={dj.source_file_path}>{title}</td>
-      <td className="hidden px-4 py-2.5 align-top text-sm text-slate-400 lg:table-cell">{year ?? '—'}</td>
-      <td className="hidden px-4 py-2.5 align-top text-sm text-slate-400 lg:table-cell">{libName}</td>
+    <tr className="h-28 transition-colors duration-100 odd:bg-sunken/50 hover:bg-raised/50">
+      <td className="hidden px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">{dj.id}</td>
+      <td className="max-w-[180px] truncate px-4 py-2.5 align-top text-sm text-fg" title={dj.source_file_path}>{title}</td>
+      <td className="hidden px-4 py-2.5 align-top text-sm text-fg-muted lg:table-cell">{year ?? '—'}</td>
+      <td className="hidden px-4 py-2.5 align-top text-sm text-fg-muted lg:table-cell">{libName}</td>
       <td className="px-4 py-2.5 align-top text-sm">
         <div className="min-h-18">
         <div className="flex items-center gap-1.5">
-          {['checking', 'searching'].includes(dj.status) && <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />}
-          {dj.status === 'repairing' && <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />}
-          {dj.status === 'unpacking' && <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-teal-400" />}
-          {dj.status === 'moving' && <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-400" />}
-          {dj.status === 'importing' && <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-violet-400" />}
-          <span className={`rounded-full border px-2 py-0.5 text-xs font-medium capitalize ${statusColor === 'text-violet-400' ? 'border-violet-500/40 bg-violet-950/30 text-violet-300' : statusColor === 'text-indigo-400' ? 'border-indigo-500/40 bg-indigo-950/30 text-indigo-300' : statusColor === 'text-emerald-400' ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300' : statusColor === 'text-teal-400' ? 'border-teal-500/40 bg-teal-950/30 text-teal-300' : statusColor === 'text-sky-400' ? 'border-sky-500/40 bg-sky-950/30 text-sky-300' : statusColor === 'text-cyan-400' ? 'border-cyan-500/40 bg-cyan-950/30 text-cyan-300' : statusColor === 'text-amber-400' ? 'border-amber-500/40 bg-amber-950/30 text-amber-300' : statusColor === 'text-fuchsia-400' ? 'border-fuchsia-500/40 bg-fuchsia-950/30 text-fuchsia-300' : 'border-slate-700 bg-slate-800/60 text-slate-300'}`}>{statusLabel}</span>
+          {['checking', 'searching'].includes(dj.status) && <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-info" />}
+          {dj.status === 'repairing' && <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-success" />}
+          {dj.status === 'unpacking' && <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-success" />}
+          {dj.status === 'moving' && <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-info" />}
+          {dj.status === 'importing' && <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-info" />}
+          <span className={`rounded-full border px-2 py-0.5 text-xs font-medium capitalize ${statusColor === 'text-info' ? 'border-info-line bg-info-soft text-info' : statusColor === 'text-info' ? 'border-info-line bg-info-soft text-info' : statusColor === 'text-success' ? 'border-success-line bg-success-soft text-success' : statusColor === 'text-success' ? 'border-success-line bg-success-soft text-success' : statusColor === 'text-info' ? 'border-info-line bg-info-soft text-info' : statusColor === 'text-accent' ? 'border-accent-line bg-accent-soft text-accent' : statusColor === 'text-warning' ? 'border-warning-line bg-warning-soft text-warning' : statusColor === 'text-info' ? 'border-info-line bg-info-soft text-info' : 'border-line bg-raised text-fg-secondary'}`}>{statusLabel}</span>
         </div>
-        {showEta && <p className="mt-0.5 text-xs text-slate-400">ETA: {etaLabel}</p>}
-        {speedLabel && <p className="mt-0.5 text-xs text-slate-400">Speed: {speedLabel}</p>}
-        {retryLabel && <p className="mt-0.5 text-xs text-amber-300">{retryLabel}</p>}
+        {showEta && <p className="mt-0.5 text-xs text-fg-muted">ETA: {etaLabel}</p>}
+        {speedLabel && <p className="mt-0.5 text-xs text-fg-muted">Speed: {speedLabel}</p>}
+        {retryLabel && <p className="mt-0.5 text-xs text-warning">{retryLabel}</p>}
         {downloadMetaParts.length > 0 && (
-          <p className="mt-0.5 text-xs text-slate-500" title={elapsedSeconds == null ? undefined : `${elapsedSeconds}s elapsed`}>
+          <p className="mt-0.5 text-xs text-fg-muted" title={elapsedSeconds == null ? undefined : `${elapsedSeconds}s elapsed`}>
             {downloadMetaParts.join(' · ')}
           </p>
         )}
-        {waitNote && <p className={`mt-0.5 text-xs ${waitNote.tone === 'warn' ? 'text-amber-300' : 'text-fuchsia-300/90'}`}>{waitNote.text}</p>}
-        {dj.error_message && <p className="mt-0.5 text-xs text-red-400">{dj.error_message}</p>}
+        {waitNote && <p className={`mt-0.5 text-xs ${waitNote.tone === 'warn' ? 'text-warning' : 'text-info'}`}>{waitNote.text}</p>}
+        {dj.error_message && <p className="mt-0.5 text-xs text-danger">{dj.error_message}</p>}
         </div>
       </td>
-      <td className="hidden max-w-[180px] truncate px-4 py-2.5 align-top text-xs text-slate-400 2xl:table-cell" title={dj.search_query}>
-        {dj.status === 'searching' && !dj.search_query ? <span className="italic text-slate-500">Building query…</span> : (dj.search_query ?? '—')}
+      <td className="hidden max-w-[180px] truncate px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell" title={dj.search_query}>
+        {dj.status === 'searching' && !dj.search_query ? <span className="italic text-fg-muted">Building query…</span> : (dj.search_query ?? '—')}
       </td>
-      <td className="hidden px-4 py-2.5 align-top text-xs text-slate-600 2xl:table-cell">—</td>
+      <td className="hidden px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">—</td>
       <td className="px-4 py-2.5 align-top">
         {['paused', 'downloading', 'repairing', 'unpacking', 'moving'].includes(dj.status) ? (
           <DownloadProgress job={dj} compact />
-        ) : <span className="text-xs text-slate-600">—</span>}
+        ) : <span className="text-xs text-fg-muted">—</span>}
       </td>
       <td className="px-4 py-2.5 align-top">
         <div className="flex flex-wrap gap-1.5">
@@ -519,45 +519,45 @@ const QueueEncodeRow = memo(function QueueEncodeRow({ job, libName, actionPendin
     );
   const jobStatusLabel = queueWaitingForRoute ? 'awaiting download route' : job.status;
   return (
-    <tr className="h-28 transition-colors duration-100 odd:bg-slate-900/20 hover:bg-slate-800/30">
-      <td className="hidden px-4 py-2.5 align-top text-xs text-slate-500 2xl:table-cell">{job.id}</td>
-      <td className="max-w-[180px] truncate px-4 py-2.5 align-top text-sm text-slate-200" title={job.source_path}>{title}</td>
-      <td className="hidden px-4 py-2.5 align-top text-sm text-slate-400 lg:table-cell">{year ?? '—'}</td>
-      <td className="hidden px-4 py-2.5 align-top text-sm text-slate-400 lg:table-cell">{libName}</td>
+    <tr className="h-28 transition-colors duration-100 odd:bg-sunken/50 hover:bg-raised/50">
+      <td className="hidden px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">{job.id}</td>
+      <td className="max-w-[180px] truncate px-4 py-2.5 align-top text-sm text-fg" title={job.source_path}>{title}</td>
+      <td className="hidden px-4 py-2.5 align-top text-sm text-fg-muted lg:table-cell">{year ?? '—'}</td>
+      <td className="hidden px-4 py-2.5 align-top text-sm text-fg-muted lg:table-cell">{libName}</td>
       <td className="px-4 py-3 text-sm capitalize">
-        <span className={`rounded-full border px-2 py-0.5 text-xs font-medium ${queueWaitingForRoute ? 'border-sky-500/40 bg-sky-950/30 text-sky-300' : job.status === 'running' ? 'border-cyan-500/40 bg-cyan-950/30 text-cyan-300' : job.status === 'failed' ? 'border-red-500/40 bg-red-950/30 text-red-300' : job.status === 'paused' ? 'border-amber-500/40 bg-amber-950/30 text-amber-300' : 'border-slate-700 bg-slate-800/60 text-slate-300'}`}>{jobStatusLabel}</span>
+        <span className={`rounded-full border px-2 py-0.5 text-xs font-medium ${queueWaitingForRoute ? 'border-info-line bg-info-soft text-info' : job.status === 'running' ? 'border-accent-line bg-accent-soft text-accent' : job.status === 'failed' ? 'border-danger-line bg-danger-soft text-danger' : job.status === 'paused' ? 'border-warning-line bg-warning-soft text-warning' : 'border-line bg-raised text-fg-secondary'}`}>{jobStatusLabel}</span>
         {queueWaitingForRoute && (
-          <p className="mt-0.5 text-xs text-sky-400">Auto-routing: download first, encode fallback.</p>
+          <p className="mt-0.5 text-xs text-info">Auto-routing: download first, encode fallback.</p>
         )}
         {fallbackEncode && (
-          <p className="mt-0.5 text-xs normal-case text-fuchsia-300/90">{NO_DOWNLOAD_ENCODE_NOTE}</p>
+          <p className="mt-0.5 text-xs normal-case text-info">{NO_DOWNLOAD_ENCODE_NOTE}</p>
         )}
         {holdReason && job.status === 'queued' && (
-          <p className="mt-0.5 text-xs normal-case text-amber-300">On hold: {holdReason}</p>
+          <p className="mt-0.5 text-xs normal-case text-warning">On hold: {holdReason}</p>
         )}
         {job.status === 'failed' && job.error_message && (
-          <p className="mt-0.5 text-xs normal-case text-red-400">{formatJobError(job.error_message)}</p>
+          <p className="mt-0.5 text-xs normal-case text-danger">{formatJobError(job.error_message)}</p>
         )}
         {djIsActive && activeDj.status === 'searching' && (
-          <p className="mt-0.5 flex items-center gap-1 text-xs text-sky-400">
-            <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
+          <p className="mt-0.5 flex items-center gap-1 text-xs text-info">
+            <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-info" />
             Searching…
           </p>
         )}
         {djIsActive && activeDj.status === 'queued' && (
-          <p className="mt-0.5 flex items-center gap-1 text-xs text-amber-300">
-            <span className="inline-block h-1.5 w-1.5 rounded-full bg-amber-300" />
+          <p className="mt-0.5 flex items-center gap-1 text-xs text-warning">
+            <span className="inline-block h-1.5 w-1.5 rounded-full bg-warning" />
             Queued in client
           </p>
         )}
         {djIsActive && activeDj.status === 'paused' && (
-          <p className="mt-0.5 flex items-center gap-1 text-xs text-amber-300">
-            <span className="inline-block h-1.5 w-1.5 rounded-full bg-amber-300" />
+          <p className="mt-0.5 flex items-center gap-1 text-xs text-warning">
+            <span className="inline-block h-1.5 w-1.5 rounded-full bg-warning" />
             Paused in client
           </p>
         )}
         {djIsActive && activeDj.status === 'downloading' && (
-          <p className="mt-0.5 text-xs text-violet-400">
+          <p className="mt-0.5 text-xs text-info">
             ↓ Downloading {activeDownloadProgress}
             {formatDownloadSpeed(activeDj.download_speed_bps) ? ` • ${formatDownloadSpeed(activeDj.download_speed_bps)}` : ''}
             {formatDownloadClient(activeDj.client_type) ? ` • ${formatDownloadClient(activeDj.client_type)}` : ''}
@@ -565,68 +565,68 @@ const QueueEncodeRow = memo(function QueueEncodeRow({ job, libName, actionPendin
           </p>
         )}
         {djIsActive && activeDj.status === 'moving' && (
-          <p className="mt-0.5 flex items-center gap-1 text-xs text-indigo-400">
-            <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-400" />
+          <p className="mt-0.5 flex items-center gap-1 text-xs text-info">
+            <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-info" />
             Moving {activeDownloadProgress}
             {formatDownloadClient(activeDj.client_type) ? ` • ${formatDownloadClient(activeDj.client_type)}` : ''}
           </p>
         )}
         {djIsActive && activeDj.status === 'repairing' && (
-          <p className="mt-0.5 flex items-center gap-1 text-xs text-emerald-400">
-            <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+          <p className="mt-0.5 flex items-center gap-1 text-xs text-success">
+            <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-success" />
             Repairing {activeDownloadProgress}
             {formatDownloadClient(activeDj.client_type) ? ` • ${formatDownloadClient(activeDj.client_type)}` : ''}
           </p>
         )}
         {djIsActive && activeDj.status === 'unpacking' && (
-          <p className="mt-0.5 flex items-center gap-1 text-xs text-teal-400">
-            <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-teal-400" />
+          <p className="mt-0.5 flex items-center gap-1 text-xs text-success">
+            <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-success" />
             Unpacking {activeDownloadProgress}
             {formatDownloadClient(activeDj.client_type) ? ` • ${formatDownloadClient(activeDj.client_type)}` : ''}
           </p>
         )}
         {djIsActive && activeDj.status === 'importing' && (
-          <p className="mt-0.5 flex items-center gap-1 text-xs text-violet-400">
-            <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-violet-400" />
+          <p className="mt-0.5 flex items-center gap-1 text-xs text-info">
+            <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-info" />
             Importing…
           </p>
         )}
       </td>
-      <td className="hidden px-4 py-2.5 align-top text-xs text-slate-400 2xl:table-cell">
+      <td className="hidden px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">
         <span>{formatResolution(job.source_resolution)}</span>
-        <span className="mx-1.5 text-slate-600">·</span>
+        <span className="mx-1.5 text-fg-muted">·</span>
         <span>{formatHdrIndicator(job.source_is_hdr)}</span>
       </td>
-      <td className="hidden px-4 py-2.5 align-top text-xs text-slate-400 2xl:table-cell">
+      <td className="hidden px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">
         {job.encoder_used ? (
           <>
-            <span className={job.hwaccel_used ? 'font-medium text-cyan-400' : ''}>{job.encoder_used}</span>
+            <span className={job.hwaccel_used ? 'font-medium text-accent' : ''}>{job.encoder_used}</span>
             {job.hwaccel_used && (
-              <span className="ml-1.5 rounded-sm bg-cyan-900/50 px-1.5 py-0.5 text-cyan-300">HW</span>
+              <span className="ml-1.5 rounded-sm bg-accent-soft px-1.5 py-0.5 text-accent">HW</span>
             )}
           </>
         ) : (
-          <span className="text-slate-600">—</span>
+          <span className="text-fg-muted">—</span>
         )}
       </td>
       <td className="px-4 py-2.5 align-top">
-        <div className="h-1.5 w-24 rounded-full bg-slate-700 md:w-32">
+        <div className="h-1.5 w-24 rounded-full bg-track md:w-32">
           <div
-            className="h-full rounded-full bg-linear-to-r from-cyan-500 to-cyan-400 transition-all duration-500"
+            className="h-full rounded-full bg-accent transition-all duration-500"
             style={{ width: `${progress}%` }}
           />
         </div>
-        <div className="mt-1.5 flex items-center gap-2 text-xs text-slate-500">
+        <div className="mt-1.5 flex items-center gap-2 text-xs text-fg-muted">
           <span>{progress}%</span>
           {isRunning && job.fps != null && <span>{job.fps.toFixed(1)} fps</span>}
           {isRunning && eta && <span>{eta}</span>}
         </div>
         {/* The Source and Encoder columns only appear on very wide screens;
             repeat them here so they are never hidden entirely. */}
-        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 2xl:hidden">
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-fg-muted 2xl:hidden">
           <span>{formatResolution(job.source_resolution)} · {formatHdrIndicator(job.source_is_hdr)}</span>
           {job.encoder_used && (
-            <span className={job.hwaccel_used ? 'font-medium text-cyan-400' : 'text-slate-400'}>
+            <span className={job.hwaccel_used ? 'font-medium text-accent' : 'text-fg-muted'}>
               {job.encoder_used}{job.hwaccel_used ? ' (HW)' : ' (software)'}
             </span>
           )}
@@ -678,21 +678,21 @@ const HistoryDownloadCard = memo(function HistoryDownloadCard({ dj, libName, act
   const title = getDisplayTitle(dj.source_file_path);
   const completedDate = formatHistoryCompletedAt(dj.completed_at);
   return (
-    <div className="rounded-2xl border border-slate-700/80 bg-linear-to-br from-slate-900/90 to-slate-900/65 p-3.5 shadow-lg shadow-slate-950/30">
+    <div className="rounded-panel border border-line bg-sunken p-3.5">
       <div className="mb-2 flex items-center justify-between">
         <HistoryTypeBadge type="download" clientType={dj.client_type} />
-        <span className="rounded-full border border-slate-700 bg-slate-900/80 px-2 py-0.5 text-[10px] text-slate-400">ID {dj.id}</span>
+        <span className="rounded-full border border-line bg-panel px-2 py-0.5 text-label text-fg-muted">ID {dj.id}</span>
       </div>
       <div className="flex items-start justify-between gap-2">
-        <p className="min-w-0 truncate text-sm font-semibold leading-5 text-slate-100" title={dj.source_file_path}>{title || 'Unknown Title'}</p>
-        <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize ${dj.status === 'complete' ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300' : dj.status === 'failed' || dj.status === 'timed_out' ? 'border-red-500/40 bg-red-950/30 text-red-300' : 'border-slate-700 bg-slate-800/60 text-slate-300'}`}>{dj.status.replace(/_/g, ' ')}</span>
+        <p className="min-w-0 truncate text-sm font-semibold leading-5 text-fg" title={dj.source_file_path}>{title || 'Unknown Title'}</p>
+        <span className={`shrink-0 rounded-full border px-2 py-0.5 text-label font-medium capitalize ${dj.status === 'complete' ? 'border-success-line bg-success-soft text-success' : dj.status === 'failed' || dj.status === 'timed_out' ? 'border-danger-line bg-danger-soft text-danger' : 'border-line bg-raised text-fg-secondary'}`}>{dj.status.replace(/_/g, ' ')}</span>
       </div>
-      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-muted">
         <span>{year ?? '—'}</span>
         <span>{libName}</span>
       </div>
-      <p className="mt-2.5 text-xs text-slate-500">{completedDate}</p>
-      {dj.error_message && <p className="mt-2.5 text-xs text-red-400">{dj.error_message}</p>}
+      <p className="mt-2.5 text-xs text-fg-muted">{completedDate}</p>
+      {dj.error_message && <p className="mt-2.5 text-xs text-danger">{dj.error_message}</p>}
       <MobileActionMenu>
         {dj.status === 'complete' && dj.imported_file_path && (
           <>
@@ -729,32 +729,32 @@ const HistoryEncodeCard = memo(function HistoryEncodeCard({ job, libName, action
   const completedDate = formatHistoryCompletedAt(job.completed_at);
   const encodeDuration = formatElapsed(job.encode_duration_seconds);
   return (
-    <div className="rounded-2xl border border-slate-700/80 bg-linear-to-br from-slate-900/90 to-slate-900/65 p-3.5 shadow-lg shadow-slate-950/30">
+    <div className="rounded-panel border border-line bg-sunken p-3.5">
       <div className="mb-2 flex items-center justify-between">
         <HistoryTypeBadge
           type="encode"
           encoderUsed={job.encoder_used}
           hwaccelUsed={job.hwaccel_used}
         />
-        <span className="rounded-full border border-slate-700 bg-slate-900/80 px-2 py-0.5 text-[10px] text-slate-400">ID {job.id}</span>
+        <span className="rounded-full border border-line bg-panel px-2 py-0.5 text-label text-fg-muted">ID {job.id}</span>
       </div>
       <div className="flex items-start justify-between gap-2">
-        <p className="min-w-0 truncate text-sm font-semibold leading-5 text-slate-100" title={job.source_path}>{title || 'Unknown Title'}</p>
-        <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${job.status === 'complete' ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300' : job.status === 'failed' ? 'border-red-500/40 bg-red-950/30 text-red-300' : 'border-slate-700 bg-slate-800/60 text-slate-300'}`}>{job.status}</span>
+        <p className="min-w-0 truncate text-sm font-semibold leading-5 text-fg" title={job.source_path}>{title || 'Unknown Title'}</p>
+        <span className={`shrink-0 rounded-full border px-2 py-0.5 text-label font-medium ${job.status === 'complete' ? 'border-success-line bg-success-soft text-success' : job.status === 'failed' ? 'border-danger-line bg-danger-soft text-danger' : 'border-line bg-raised text-fg-secondary'}`}>{job.status}</span>
       </div>
-      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-muted">
         <span>{year ?? '—'}</span>
         <span>{libName}</span>
       </div>
-      <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+      <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-muted">
         {hasFallback && <FallbackIndicator />}
         <span>{formatResolution(job.source_resolution)} · {formatHdrIndicator(job.source_is_hdr)}</span>
         {job.encoder_used && <span>{job.encoder_used}{job.hwaccel_used ? ' (HW)' : ''}</span>}
         <span>Encode: {encodeDuration}</span>
       </div>
-      <p className="mt-2.5 text-xs text-slate-500">{completedDate}</p>
+      <p className="mt-2.5 text-xs text-fg-muted">{completedDate}</p>
       {['failed', 'skipped'].includes(job.status) && job.error_message && (
-        <p className={`mt-2.5 text-xs ${job.status === 'failed' ? 'text-red-400' : 'text-slate-400'}`}>{formatJobError(job.error_message)}</p>
+        <p className={`mt-2.5 text-xs ${job.status === 'failed' ? 'text-danger' : 'text-fg-muted'}`}>{formatJobError(job.error_message)}</p>
       )}
       <MobileActionMenu>
         {['failed', 'cancelled'].includes(job.status) && (
@@ -775,20 +775,20 @@ const HistoryDownloadRow = memo(function HistoryDownloadRow({ dj, libName, actio
   const title = getDisplayTitle(dj.source_file_path);
   const completedDate = formatHistoryCompletedAt(dj.completed_at);
   return (
-    <tr className="transition-colors duration-100 odd:bg-slate-900/20 hover:bg-slate-800/30">
+    <tr className="transition-colors duration-100 odd:bg-sunken/50 hover:bg-raised/50">
       <td className="px-4 py-2.5 align-top text-sm"><HistoryTypeBadge type="download" clientType={dj.client_type} /></td>
-      <td className="hidden px-4 py-2.5 align-top text-xs text-slate-500 2xl:table-cell">{dj.id}</td>
-      <td className="max-w-[180px] truncate px-4 py-2.5 align-top text-sm text-slate-200" title={dj.source_file_path}>{title}</td>
-      <td className="hidden px-4 py-2.5 align-top text-sm text-slate-400 lg:table-cell">{year ?? '—'}</td>
-      <td className="hidden px-4 py-2.5 align-top text-sm text-slate-400 lg:table-cell">{libName}</td>
+      <td className="hidden px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">{dj.id}</td>
+      <td className="max-w-[180px] truncate px-4 py-2.5 align-top text-sm text-fg" title={dj.source_file_path}>{title}</td>
+      <td className="hidden px-4 py-2.5 align-top text-sm text-fg-muted lg:table-cell">{year ?? '—'}</td>
+      <td className="hidden px-4 py-2.5 align-top text-sm text-fg-muted lg:table-cell">{libName}</td>
       <td className="px-4 py-2.5 align-top text-sm">
-        <span className={`rounded-full border px-2 py-0.5 text-xs font-medium capitalize ${dj.status === 'complete' ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300' : dj.status === 'failed' || dj.status === 'timed_out' ? 'border-red-500/40 bg-red-950/30 text-red-300' : 'border-slate-700 bg-slate-800/60 text-slate-300'}`}>{dj.status.replace(/_/g, ' ')}</span>
-        {dj.error_message && <p className="mt-0.5 text-xs text-red-400">{dj.error_message}</p>}
+        <span className={`rounded-full border px-2 py-0.5 text-xs font-medium capitalize ${dj.status === 'complete' ? 'border-success-line bg-success-soft text-success' : dj.status === 'failed' || dj.status === 'timed_out' ? 'border-danger-line bg-danger-soft text-danger' : 'border-line bg-raised text-fg-secondary'}`}>{dj.status.replace(/_/g, ' ')}</span>
+        {dj.error_message && <p className="mt-0.5 text-xs text-danger">{dj.error_message}</p>}
       </td>
-      <td className="hidden px-4 py-2.5 align-top text-xs text-slate-400 2xl:table-cell">—</td>
-      <td className="hidden px-4 py-2.5 align-top text-xs text-slate-400 2xl:table-cell">—</td>
-      <td className="hidden px-4 py-2.5 align-top text-xs text-slate-400 2xl:table-cell">—</td>
-      <td className="whitespace-nowrap px-4 py-2.5 align-top text-xs text-slate-400">{completedDate}</td>
+      <td className="hidden px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">—</td>
+      <td className="hidden px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">—</td>
+      <td className="hidden px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">—</td>
+      <td className="whitespace-nowrap px-4 py-2.5 align-top text-xs text-fg-muted">{completedDate}</td>
       <td className="px-4 py-2.5 align-top">
         <MobileActionMenu label="Manage">
           {dj.status === 'complete' && dj.imported_file_path && (
@@ -827,7 +827,7 @@ const HistoryEncodeRow = memo(function HistoryEncodeRow({ job, libName, actionPe
   const completedDate = formatHistoryCompletedAt(job.completed_at);
   const encodeDuration = formatElapsed(job.encode_duration_seconds);
   return (
-    <tr className="transition-colors duration-100 odd:bg-slate-900/20 hover:bg-slate-800/30">
+    <tr className="transition-colors duration-100 odd:bg-sunken/50 hover:bg-raised/50">
       <td className="px-4 py-2.5 align-top text-sm">
         <HistoryTypeBadge
           type="encode"
@@ -835,40 +835,40 @@ const HistoryEncodeRow = memo(function HistoryEncodeRow({ job, libName, actionPe
           hwaccelUsed={job.hwaccel_used}
         />
       </td>
-      <td className="hidden px-4 py-2.5 align-top text-xs text-slate-500 2xl:table-cell">{job.id}</td>
-      <td className="max-w-[180px] truncate px-4 py-2.5 align-top text-sm text-slate-200" title={job.source_path}>{title}</td>
-      <td className="hidden px-4 py-2.5 align-top text-sm text-slate-400 lg:table-cell">{year ?? '—'}</td>
-      <td className="hidden px-4 py-2.5 align-top text-sm text-slate-400 lg:table-cell">{libName}</td>
+      <td className="hidden px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">{job.id}</td>
+      <td className="max-w-[180px] truncate px-4 py-2.5 align-top text-sm text-fg" title={job.source_path}>{title}</td>
+      <td className="hidden px-4 py-2.5 align-top text-sm text-fg-muted lg:table-cell">{year ?? '—'}</td>
+      <td className="hidden px-4 py-2.5 align-top text-sm text-fg-muted lg:table-cell">{libName}</td>
       <td className="px-4 py-3 text-sm capitalize">
-        <span className={`rounded-full border px-2 py-0.5 text-xs font-medium ${job.status === 'complete' ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300' : job.status === 'failed' ? 'border-red-500/40 bg-red-950/30 text-red-300' : 'border-slate-700 bg-slate-800/60 text-slate-300'}`}>{job.status}</span>
+        <span className={`rounded-full border px-2 py-0.5 text-xs font-medium ${job.status === 'complete' ? 'border-success-line bg-success-soft text-success' : job.status === 'failed' ? 'border-danger-line bg-danger-soft text-danger' : 'border-line bg-raised text-fg-secondary'}`}>{job.status}</span>
         {['failed', 'skipped'].includes(job.status) && job.error_message && (
-          <p className={`mt-0.5 text-xs normal-case ${job.status === 'failed' ? 'text-red-400' : 'text-slate-400'}`}>{formatJobError(job.error_message)}</p>
+          <p className={`mt-0.5 text-xs normal-case ${job.status === 'failed' ? 'text-danger' : 'text-fg-muted'}`}>{formatJobError(job.error_message)}</p>
         )}
       </td>
-      <td className="hidden px-4 py-2.5 align-top text-xs text-slate-400 2xl:table-cell">
+      <td className="hidden px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">
         <div className="space-y-1">
           <div className="flex items-center gap-2">
             {hasFallback && <FallbackIndicator />}
             <span>{formatResolution(job.source_resolution)}</span>
-            <span className="mx-1.5 text-slate-600">·</span>
+            <span className="mx-1.5 text-fg-muted">·</span>
             <span>{formatHdrIndicator(job.source_is_hdr)}</span>
           </div>
         </div>
       </td>
-      <td className="hidden px-4 py-2.5 align-top text-xs text-slate-400 2xl:table-cell">
+      <td className="hidden px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">
         {job.encoder_used ? (
           <>
-            <span className={job.hwaccel_used ? 'font-medium text-cyan-400' : ''}>{job.encoder_used}</span>
+            <span className={job.hwaccel_used ? 'font-medium text-accent' : ''}>{job.encoder_used}</span>
             {job.hwaccel_used && (
-              <span className="ml-1.5 rounded-sm bg-cyan-900/50 px-1.5 py-0.5 text-cyan-300">HW</span>
+              <span className="ml-1.5 rounded-sm bg-accent-soft px-1.5 py-0.5 text-accent">HW</span>
             )}
           </>
         ) : (
-          <span className="text-slate-600">—</span>
+          <span className="text-fg-muted">—</span>
         )}
       </td>
-      <td className="hidden whitespace-nowrap px-4 py-2.5 align-top text-xs text-slate-400 2xl:table-cell">{encodeDuration}</td>
-      <td className="whitespace-nowrap px-4 py-2.5 align-top text-xs text-slate-400">{completedDate}</td>
+      <td className="hidden whitespace-nowrap px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">{encodeDuration}</td>
+      <td className="whitespace-nowrap px-4 py-2.5 align-top text-xs text-fg-muted">{completedDate}</td>
       <td className="whitespace-nowrap px-4 py-2.5 align-top">
         <div className="flex flex-wrap gap-1.5">
           {['failed', 'cancelled'].includes(job.status) && (
@@ -1165,16 +1165,16 @@ function JobsPage({
     <section className="animate-fade-in space-y-5">
 
       {/* Queue / History tab card */}
-      <div className="overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900/75 shadow-2xl shadow-slate-950/45 backdrop-blur-xs">
-        <div className="border-b border-slate-700/70 px-5 py-3">
+      <div className="overflow-hidden rounded-panel border border-line bg-panel">
+        <div className="border-b border-line px-5 py-3">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <p className="text-sm font-semibold tracking-wide text-slate-200">Job Activity</p>
-              <p className="text-xs text-slate-500">Track current queue operations and historical processing outcomes.</p>
+              <p className="text-sm font-semibold tracking-wide text-fg">Job Activity</p>
+              <p className="text-xs text-fg-muted">Track current queue operations and historical processing outcomes.</p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               {jobsView === 'queue' && (
-                <span aria-label={`Queue status: ${queuePaused ? 'new jobs paused' : 'accepting new jobs'}`} className={`rounded-full border px-2.5 py-1 text-xs ${queuePaused ? 'border-amber-500/40 bg-amber-950/40 text-amber-300' : 'border-emerald-500/40 bg-emerald-950/40 text-emerald-300'}`}>
+                <span aria-label={`Queue status: ${queuePaused ? 'new jobs paused' : 'accepting new jobs'}`} className={`rounded-full border px-2.5 py-1 text-xs ${queuePaused ? 'border-warning-line bg-warning-soft text-warning' : 'border-success-line bg-success-soft text-success'}`}>
                   {queuePaused ? 'New Jobs Paused' : 'Queue Active'}
                 </span>
               )}
@@ -1193,7 +1193,7 @@ function JobsPage({
               setJobsView(next);
               document.getElementById(`jobs-tab-${next}`)?.focus();
             }}
-            className="flex gap-1 rounded-xl border border-slate-700/70 bg-slate-950/60 p-1">
+            className="flex gap-1 rounded-xl border border-line bg-sunken p-1">
             <button
               type="button"
               role="tab"
@@ -1201,10 +1201,10 @@ function JobsPage({
               tabIndex={jobsView === 'queue' ? 0 : -1}
               aria-selected={jobsView === 'queue'}
               onClick={() => setJobsView('queue')}
-              className={`flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-all duration-200 ${jobsView === 'queue' ? 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950 shadow-xs shadow-cyan-500/30' : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'}`}
+              className={`flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-colors ${jobsView === 'queue' ? 'bg-accent text-accent-fg' : 'text-fg-muted hover:bg-raised hover:text-fg'}`}
             >
               Queue
-              <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${jobsView === 'queue' ? 'bg-slate-950/30 text-slate-900' : 'bg-slate-700 text-slate-300'}`}>{queueCount}</span>
+              <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${jobsView === 'queue' ? 'bg-black/15 text-accent-fg' : 'bg-track text-fg-secondary'}`}>{queueCount}</span>
             </button>
             <button
               type="button"
@@ -1213,11 +1213,11 @@ function JobsPage({
               tabIndex={jobsView === 'history' ? 0 : -1}
               aria-selected={jobsView === 'history'}
               onClick={() => setJobsView('history')}
-              className={`flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-all duration-200 ${jobsView === 'history' ? 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950 shadow-xs shadow-cyan-500/30' : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'}`}
+              className={`flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-colors ${jobsView === 'history' ? 'bg-accent text-accent-fg' : 'text-fg-muted hover:bg-raised hover:text-fg'}`}
             >
               History
               <span
-                className={`rounded-full px-2 py-0.5 text-xs font-semibold ${jobsView === 'history' ? 'bg-slate-950/30 text-slate-900' : 'bg-slate-700 text-slate-300'}`}
+                className={`rounded-full px-2 py-0.5 text-xs font-semibold ${jobsView === 'history' ? 'bg-black/15 text-accent-fg' : 'bg-track text-fg-secondary'}`}
                 title={historySearch ? `Showing ${visibleHistoryCount} filtered result(s)` : 'Total history entries'}
               >
                 {totalHistoryCount}
@@ -1241,7 +1241,7 @@ function JobsPage({
                     type="button"
                     aria-label="Clear queue search"
                     onClick={() => { setQueueSearch(''); setJobsPage(1); }}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded-sm p-0.5 text-xs font-semibold text-slate-400 transition-colors hover:text-slate-100"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded-sm p-0.5 text-xs font-semibold text-fg-muted transition-colors hover:text-fg"
                   >
                     <span aria-hidden="true">×</span>
                   </button>
@@ -1263,25 +1263,25 @@ function JobsPage({
               </Btn>
               {/* Bulk actions are grouped and ordered from least to most destructive. */}
               <details className="group relative">
-                <summary className="cursor-pointer list-none rounded-xl border border-slate-600/80 bg-slate-800/70 px-3 py-1.5 text-xs font-semibold text-slate-200 transition-colors hover:bg-slate-700/70 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-cyan-400">
+                <summary className="cursor-pointer list-none rounded-xl border border-line-strong bg-raised px-3 py-1.5 text-xs font-semibold text-fg transition-colors hover:bg-raised-hover">
                   Bulk actions <span aria-hidden="true" className="inline-block transition-transform group-open:rotate-180">▾</span>
                 </summary>
-                <div className="absolute left-0 z-20 mt-2 w-72 space-y-2 rounded-xl border border-slate-700 bg-slate-900/95 p-3 shadow-2xl shadow-black/50 backdrop-blur-xs">
+                <div className="absolute left-0 z-20 mt-2 w-72 space-y-2 rounded-xl border border-line bg-panel p-3 shadow-overlay">
                   <div>
                     <Btn size="sm" variant="secondary" className="w-full" disabled={queuedEncodeCount === 0} onClick={onCancelAllQueued}>Cancel queued encodes ({queuedEncodeCount})</Btn>
-                    <p className="mt-1 text-[11px] text-slate-400">Removes encodes that haven't started. Running encodes and downloads continue.</p>
+                    <p className="mt-1 text-label text-fg-muted">Removes encodes that haven't started. Running encodes and downloads continue.</p>
                   </div>
                   <div>
                     <Btn size="sm" variant="danger" className="w-full" disabled={allEncodeCount === 0} onClick={onAbortAllJobs}>Stop all encodes ({allEncodeCount})</Btn>
-                    <p className="mt-1 text-[11px] text-slate-400">Aborts running encodes and cancels queued ones.</p>
+                    <p className="mt-1 text-label text-fg-muted">Aborts running encodes and cancels queued ones.</p>
                   </div>
                   <div>
                     <Btn size="sm" variant="danger" className="w-full" disabled={queueCount === 0} onClick={onClearQueue}>Clear entire queue ({queueCount})</Btn>
-                    <p className="mt-1 text-[11px] text-slate-400">Removes every queue item, including downloads.</p>
+                    <p className="mt-1 text-label text-fg-muted">Removes every queue item, including downloads.</p>
                   </div>
                 </div>
               </details>
-              <p className={`basis-full text-xs ${queuePaused ? 'text-amber-300' : 'text-slate-400'}`}>
+              <p className={`basis-full text-xs ${queuePaused ? 'text-warning' : 'text-fg-muted'}`}>
                 {queuePaused
                   ? 'Paused: queued items remain in place, and current work may finish.'
                   : 'Pause New Jobs stops new queue starts without interrupting current work.'}
@@ -1290,7 +1290,7 @@ function JobsPage({
           )}
           {jobsView === 'history' && (
             <div className="flex flex-wrap items-center gap-2">
-              <div className="flex gap-1 rounded-xl border border-slate-700/70 bg-slate-950/60 p-1">
+              <div className="flex gap-1 rounded-xl border border-line bg-sunken p-1">
                 {[
                   ['all', 'All'],
                   ['encode', 'Encodes'],
@@ -1304,10 +1304,10 @@ function JobsPage({
                       setHistoryTypeFilter(value);
                       setHistoryPage(1);
                     }}
-                    className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-all duration-200 ${
+                    className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
                       historyTypeFilter === value
-                        ? 'bg-slate-800 text-slate-100 shadow-xs shadow-slate-950/40'
-                        : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'
+                        ? 'bg-raised text-fg'
+                        : 'text-fg-muted hover:bg-raised hover:text-fg'
                     }`}
                   >
                     {label}
@@ -1348,7 +1348,7 @@ function JobsPage({
           <>
             <div className="space-y-3 p-3 xl:hidden">
               {pagedJobs.length === 0 && (
-                <div className="rounded-xl border border-slate-700/70 bg-slate-900/60 px-4 py-10 text-center text-sm text-slate-500">
+                <div className="rounded-xl border border-line bg-panel px-4 py-10 text-center text-sm text-fg-muted">
                   {queueEmptyMessage}
                 </div>
               )}
@@ -1383,24 +1383,24 @@ function JobsPage({
               ))}
             </div>
             <div className="hidden xl:block">
-              <table className="w-full table-fixed divide-y divide-slate-800">
-                <thead className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-xs">
+              <table className="w-full table-fixed divide-y divide-line">
+                <thead className="sticky top-0 z-10 bg-panel">
                   <tr>
-                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400 2xl:table-cell">ID</th>
-                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400">Title</th>
-                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400 lg:table-cell">Year</th>
-                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400 lg:table-cell">Library</th>
-                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400">Status</th>
-                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400 2xl:table-cell">Details</th>
-                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400 2xl:table-cell">Encoder</th>
-                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400">Progress</th>
-                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400">Actions</th>
+                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted 2xl:table-cell">ID</th>
+                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted">Title</th>
+                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted lg:table-cell">Year</th>
+                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted lg:table-cell">Library</th>
+                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted">Status</th>
+                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted 2xl:table-cell">Details</th>
+                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted 2xl:table-cell">Encoder</th>
+                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted">Progress</th>
+                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/60">
+                <tbody className="divide-y divide-line">
                   {pagedJobs.length === 0 && (
                     <tr>
-                      <td colSpan={9} className="px-4 py-10 text-center text-sm text-slate-500">
+                      <td colSpan={9} className="px-4 py-10 text-center text-sm text-fg-muted">
                         {queueEmptyMessage}
                       </td>
                     </tr>
@@ -1438,7 +1438,7 @@ function JobsPage({
               </table>
             </div>
             {totalJobPages > 1 && (
-              <div className="flex items-center justify-between border-t border-slate-700/70 px-5 py-3 text-sm text-slate-400">
+              <div className="flex items-center justify-between border-t border-line px-5 py-3 text-sm text-fg-muted">
                 <p>Page {jobsPage} of {totalJobPages}</p>
                 <div className="flex items-center gap-1">
                   {buildPaginationItems(jobsPage, totalJobPages).map((item) => (
@@ -1449,11 +1449,11 @@ function JobsPage({
                         aria-current={jobsPage === item ? 'page' : undefined}
                         aria-label={`Queue page ${item}`}
                         onClick={() => setJobsPage(item)}
-                        className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-all duration-150 ${jobsPage === item ? 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                        className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${jobsPage === item ? 'bg-accent text-accent-fg' : 'bg-raised text-fg-secondary hover:bg-raised-hover'}`}
                       >
                         {item}
                       </button>
-                    ) : <span key={item} aria-hidden="true" className="px-1 text-slate-600">…</span>
+                    ) : <span key={item} aria-hidden="true" className="px-1 text-fg-muted">…</span>
                   ))}
                 </div>
               </div>
@@ -1466,7 +1466,7 @@ function JobsPage({
           <>
             <div className="space-y-3 p-3 xl:hidden">
               {pagedHistoryItems.length === 0 && (
-                <div className="rounded-xl border border-slate-700/70 bg-slate-900/60 px-4 py-10 text-center text-sm text-slate-500">
+                <div className="rounded-xl border border-line bg-panel px-4 py-10 text-center text-sm text-fg-muted">
                   {historySearch ? 'No matching history.' : 'No completed jobs yet.'}
                 </div>
               )}
@@ -1496,26 +1496,26 @@ function JobsPage({
               ))}
             </div>
             <div className="hidden xl:block">
-              <table className="w-full table-fixed divide-y divide-slate-800">
-                <thead className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur-xs">
+              <table className="w-full table-fixed divide-y divide-line">
+                <thead className="sticky top-0 z-10 bg-panel">
                   <tr>
-                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400">Type</th>
-                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400 2xl:table-cell">ID</th>
-                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400">Title</th>
-                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400 lg:table-cell">Year</th>
-                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400 lg:table-cell">Library</th>
-                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400">Status</th>
-                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400 2xl:table-cell">Details</th>
-                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400 2xl:table-cell">Encoder</th>
-                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400 2xl:table-cell">Encode Time</th>
-                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400">Completed</th>
-                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-400">Actions</th>
+                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted">Type</th>
+                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted 2xl:table-cell">ID</th>
+                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted">Title</th>
+                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted lg:table-cell">Year</th>
+                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted lg:table-cell">Library</th>
+                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted">Status</th>
+                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted 2xl:table-cell">Details</th>
+                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted 2xl:table-cell">Encoder</th>
+                    <th className="hidden px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted 2xl:table-cell">Encode Time</th>
+                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted">Completed</th>
+                    <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-fg-muted">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/60">
+                <tbody className="divide-y divide-line">
                   {pagedHistoryItems.length === 0 && (
                     <tr>
-                      <td colSpan={11} className="px-4 py-10 text-center text-sm text-slate-500">
+                      <td colSpan={11} className="px-4 py-10 text-center text-sm text-fg-muted">
                         {historySearch ? 'No matching history.' : 'No completed jobs yet.'}
                       </td>
                     </tr>
@@ -1548,7 +1548,7 @@ function JobsPage({
               </table>
             </div>
             {totalHistoryPages > 1 && (
-              <div className="flex items-center justify-between border-t border-slate-700/70 px-5 py-3 text-sm text-slate-400">
+              <div className="flex items-center justify-between border-t border-line px-5 py-3 text-sm text-fg-muted">
                 <p>Page {historyPage} of {totalHistoryPages}</p>
                 <div className="flex items-center gap-1">
                   {buildPaginationItems(historyPage, totalHistoryPages).map((item) => (
@@ -1559,11 +1559,11 @@ function JobsPage({
                         aria-current={historyPage === item ? 'page' : undefined}
                         aria-label={`History page ${item}`}
                         onClick={() => setHistoryPage(item)}
-                        className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-all duration-150 ${historyPage === item ? 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                        className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${historyPage === item ? 'bg-accent text-accent-fg' : 'bg-raised text-fg-secondary hover:bg-raised-hover'}`}
                       >
                         {item}
                       </button>
-                    ) : <span key={item} aria-hidden="true" className="px-1 text-slate-600">…</span>
+                    ) : <span key={item} aria-hidden="true" className="px-1 text-fg-muted">…</span>
                   ))}
                 </div>
               </div>

@@ -8,7 +8,7 @@ import {
   filterAppLog,
   logSeverityRowClass,
 } from '../lib/appUtils';
-import { Btn, SelectInput, TextInput } from './ui';
+import { Btn, btnClass, SelectInput, TextInput } from './ui';
 
 const REFRESH_MS = 5000;
 const LINE_LIMITS = [500, 1000, 2500, 5000];
@@ -99,45 +99,45 @@ function AppLogView({ pushToast, onAuthError }) {
         <a
           href={APP_LOG_DOWNLOAD_URL}
           download
-          className="inline-flex items-center justify-center rounded-xl border border-slate-600/80 bg-slate-800/85 px-3 py-1.5 text-xs font-semibold text-slate-100 transition-all duration-150 hover:border-slate-500 hover:bg-slate-700/85"
+          className={btnClass({ variant: 'secondary', size: 'sm' })}
         >
           Download log file
         </a>
-        <label className="ml-auto flex items-center gap-2 text-xs text-slate-300">
+        <label className="ml-auto flex items-center gap-2 text-xs text-fg-secondary">
           <input type="checkbox" checked={newestFirst} onChange={(event) => setNewestFirst(event.target.checked)} />
           Newest first
         </label>
-        <label className="flex items-center gap-2 text-xs text-slate-300">
+        <label className="flex items-center gap-2 text-xs text-fg-secondary">
           <input type="checkbox" checked={live} onChange={(event) => setLive(event.target.checked)} />
           Update every 5 s
         </label>
       </div>
 
-      <div className="overflow-hidden rounded-lg border border-slate-800/80 bg-slate-950/55 shadow-inner shadow-black/30">
+      <div className="overflow-hidden rounded-lg border border-line bg-sunken">
         {loaded && entries.length === 0 && (
-          <p className="px-4 py-5 text-sm text-slate-400">The log file is empty or has not been created yet.</p>
+          <p className="px-4 py-5 text-sm text-fg-muted">The log file is empty or has not been created yet.</p>
         )}
         {entries.length > 0 && filtered.length === 0 && (
-          <p className="px-4 py-5 text-sm text-slate-400">No lines match the current filters.</p>
+          <p className="px-4 py-5 text-sm text-fg-muted">No lines match the current filters.</p>
         )}
         {shown.length > 0 && (
           <div className="max-h-[66vh] overflow-auto">
             {shown.map((entry) => (
               <div
                 key={`${entry.id}-${entry.time}`}
-                className={`border-b border-l-2 border-slate-900/90 px-3 py-1.5 font-mono text-[12px] leading-5 last:border-b-0 ${logSeverityRowClass(entry.level)}`}
+                className={`border-b border-l-2 border-line px-3 py-1.5 font-mono text-meta leading-5 last:border-b-0 ${logSeverityRowClass(entry.level)}`}
               >
-                <span className="text-slate-500">{entry.time}</span>{' '}
+                <span className="text-fg-muted">{entry.time}</span>{' '}
                 <span className={`font-semibold ${appLogLevelTextClass(entry.level)}`}>{entry.level}</span>{' '}
-                <span className="text-slate-500" title={entry.logger}>[{String(entry.logger).split('.').pop()}]</span>{' '}
-                <span className="whitespace-pre-wrap wrap-break-word text-slate-100">{entry.message}</span>
+                <span className="text-fg-muted" title={entry.logger}>[{String(entry.logger).split('.').pop()}]</span>{' '}
+                <span className="whitespace-pre-wrap wrap-break-word text-fg">{entry.message}</span>
               </div>
             ))}
           </div>
         )}
       </div>
 
-      <p className="mt-3 text-xs text-slate-400">
+      <p className="mt-3 text-xs text-fg-muted">
         Showing {filtered.length} of {entries.length} loaded lines. Times are the server&apos;s local time.
       </p>
     </div>

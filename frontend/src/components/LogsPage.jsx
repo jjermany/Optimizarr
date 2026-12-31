@@ -111,13 +111,13 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
               role="tab"
               aria-selected={logsView === view.id}
               onClick={() => chooseLogsView(view.id)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-all duration-150 ${logsView === view.id ? 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${logsView === view.id ? 'bg-accent text-accent-fg' : 'bg-raised text-fg-secondary hover:bg-raised-hover'}`}
             >
               {view.label}
             </button>
           ))}
         </div>
-        <p className="mb-4 text-xs text-slate-400">{LOG_VIEWS.find((view) => view.id === logsView)?.hint}</p>
+        <p className="mb-4 text-xs text-fg-muted">{LOG_VIEWS.find((view) => view.id === logsView)?.hint}</p>
 
         {logsView === 'app' && <AppLogView pushToast={pushToast} onAuthError={onAuthError} />}
 
@@ -144,8 +144,8 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
           </SelectInput>
         </div>
 
-        <div className="overflow-hidden rounded-lg border border-slate-800/80 bg-slate-950/55 shadow-inner shadow-black/30">
-          <div className="grid grid-cols-[9rem_5.5rem_minmax(8rem,12rem)_minmax(0,1fr)] items-center border-b border-slate-800/80 bg-slate-950/80 px-3 py-2 font-mono text-[11px] uppercase text-slate-400 max-lg:hidden">
+        <div className="overflow-hidden rounded-lg border border-line bg-sunken">
+          <div className="grid grid-cols-[9rem_5.5rem_minmax(8rem,12rem)_minmax(0,1fr)] items-center border-b border-line bg-sunken px-3 py-2 font-mono text-label uppercase text-fg-muted max-lg:hidden">
             <span>Time</span>
             <span>Level</span>
             <span>Event</span>
@@ -153,10 +153,10 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
           </div>
 
           {logs.length === 0 && (
-            <p className="px-4 py-5 text-sm text-slate-400">No logged events yet.</p>
+            <p className="px-4 py-5 text-sm text-fg-muted">No logged events yet.</p>
           )}
           {logs.length > 0 && filteredLogs.length === 0 && (
-            <p className="px-4 py-5 text-sm text-slate-400">No events match the current filters.</p>
+            <p className="px-4 py-5 text-sm text-fg-muted">No events match the current filters.</p>
           )}
 
           {pagedLogs.length > 0 && (
@@ -168,26 +168,26 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
                 return (
                   <div
                     key={log.id}
-                    className={`border-l-2 border-b border-slate-900/90 px-3 py-2.5 last:border-b-0 ${logSeverityRowClass(log.severity)}`}
+                    className={`border-l-2 border-b border-line px-3 py-2.5 last:border-b-0 ${logSeverityRowClass(log.severity)}`}
                   >
                     <div className="grid gap-2 lg:grid-cols-[9rem_5.5rem_minmax(8rem,12rem)_minmax(0,1fr)] lg:items-start">
-                      <time className="font-mono text-[12px] leading-5 text-slate-400">
+                      <time className="font-mono text-meta leading-5 text-fg-muted">
                         {formatLogCreatedAt(log.created_at)}
                       </time>
-                      <span className={`font-mono text-[12px] font-semibold uppercase leading-5 ${logSeverityTextClass(log.severity)}`}>
+                      <span className={`font-mono text-meta font-semibold uppercase leading-5 ${logSeverityTextClass(log.severity)}`}>
                         {severity}
                       </span>
-                      <span className="truncate font-mono text-[12px] leading-5 text-slate-400" title={formatLogEventType(log.event_type)}>
+                      <span className="truncate font-mono text-meta leading-5 text-fg-muted" title={formatLogEventType(log.event_type)}>
                         {formatLogEventType(log.event_type)}
                       </span>
                       <div className="min-w-0">
-                        <p className="wrap-break-word text-sm leading-5 text-slate-100">{log.message}</p>
+                        <p className="wrap-break-word text-sm leading-5 text-fg">{log.message}</p>
                         {detailEntries.length > 0 && (
-                          <dl className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] leading-5 text-slate-400">
+                          <dl className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-label leading-5 text-fg-muted">
                             {detailEntries.map(([key, value]) => (
                               <div key={key} className="min-w-0 max-w-full">
-                                <dt className="inline text-slate-400">{key}=</dt>
-                                <dd className="inline break-all text-slate-400" title={formatLogDetailValue(value)}>
+                                <dt className="inline text-fg-muted">{key}=</dt>
+                                <dd className="inline break-all text-fg-muted" title={formatLogDetailValue(value)}>
                                   {formatLogDetailValue(value)}
                                 </dd>
                               </div>
@@ -203,12 +203,12 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
           )}
         </div>
 
-        <p className="mt-3 text-xs text-slate-400">
+        <p className="mt-3 text-xs text-fg-muted">
           Showing {pagedLogs.length} of {filteredLogs.length} matching events ({logs.length} total)
         </p>
 
         {filteredLogs.length > LOGS_PAGE_SIZE && (
-          <div className="flex items-center justify-between border-t border-slate-700/70 pt-3 text-sm text-slate-400">
+          <div className="flex items-center justify-between border-t border-line pt-3 text-sm text-fg-muted">
             <p>Page {logsPage} of {totalLogPages}</p>
             <div className="flex flex-wrap items-center gap-1">
               {Array.from({ length: totalLogPages }, (_, i) => i + 1).map((pageNum) => (
@@ -216,7 +216,7 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
                   key={pageNum}
                   type="button"
                   onClick={() => setLogsPage(pageNum)}
-                  className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-all duration-150 ${logsPage === pageNum ? 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${logsPage === pageNum ? 'bg-accent text-accent-fg' : 'bg-raised text-fg-secondary hover:bg-raised-hover'}`}
                 >
                   {pageNum}
                 </button>

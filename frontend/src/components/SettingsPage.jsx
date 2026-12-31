@@ -49,23 +49,23 @@ const TORRENT_CLEANUP_SETTING_KEYS = new Set([
 
 function NotificationAgentPanel({ name, description, enabled, onToggleEnabled, open, onToggleOpen, children }) {
   return (
-    <div className="overflow-hidden rounded-xl border border-slate-800/60 bg-slate-950/30">
+    <div className="overflow-hidden rounded-xl border border-line bg-sunken">
       <div className="flex items-center gap-4 px-4 py-3">
         <button
           type="button"
           onClick={onToggleOpen}
           aria-expanded={open}
-          className="flex flex-1 items-center justify-between gap-3 text-left transition-colors hover:text-slate-100"
+          className="flex flex-1 items-center justify-between gap-3 text-left transition-colors hover:text-fg"
         >
           <div>
-            <p className="text-sm font-medium text-slate-200">{name}</p>
-            <p className="text-xs text-slate-500">{description}</p>
+            <p className="text-sm font-medium text-fg">{name}</p>
+            <p className="text-xs text-fg-muted">{description}</p>
           </div>
-          <span className={`inline-block text-slate-400 transition-transform duration-200 ${open ? 'rotate-180' : ''}`} aria-hidden="true">⌄</span>
+          <span className={`inline-block text-fg-muted transition-transform duration-200 ${open ? 'rotate-180' : ''}`} aria-hidden="true">⌄</span>
         </button>
         <Toggle checked={enabled} onChange={onToggleEnabled} ariaLabel={`Enable ${name}`} />
       </div>
-      {open && <div className="border-t border-slate-800/60 px-4 py-4">{children}</div>}
+      {open && <div className="border-t border-line px-4 py-4">{children}</div>}
     </div>
   );
 }
@@ -578,7 +578,7 @@ function SettingsPage({
       <section className="animate-fade-in">
         <SectionCard>
           <SectionTitle>Settings</SectionTitle>
-          <p className="text-sm text-slate-300">Loading settings...</p>
+          <p className="text-sm text-fg-secondary">Loading settings...</p>
         </SectionCard>
       </section>
     );
@@ -587,9 +587,9 @@ function SettingsPage({
   return (
     <section className="animate-fade-in space-y-5">
       {hasUnsavedSettings && (
-        <div role="status" className="sticky top-3 z-30 rounded-xl border border-amber-500/40 bg-amber-950/95 px-4 py-3 shadow-xl shadow-slate-950/50">
-          <p className="text-sm font-semibold text-amber-100">Unsaved settings</p>
-          <p className="text-xs text-amber-200/70">Sections with pending changes are marked below. General settings and torrent cleanup rules share one save operation.</p>
+        <div role="status" className="sticky top-3 z-20 rounded-control border border-warning-line bg-raised px-4 py-3">
+          <p className="text-sm font-semibold text-warning">Unsaved settings</p>
+          <p className="text-xs text-warning">Sections with pending changes are marked below. General settings and torrent cleanup rules share one save operation.</p>
         </div>
       )}
       <SettingsSectionCard dirty={dirtySections.account} title="Account Settings" open={settingsSectionsOpen.account} onToggle={() => toggleSettingsSection('account')}>
@@ -632,15 +632,15 @@ function SettingsPage({
           <Btn variant="violet" disabled={savingAccountSettings || !accountCredentialsDirty} onClick={saveAccountSettings}>
             {savingAccountSettings ? 'Saving…' : 'Save Account'}
           </Btn>
-          <span className="rounded-full border border-slate-700 bg-slate-900/80 px-3 py-2 text-xs text-slate-300">
+          <span className="rounded-full border border-line bg-panel px-3 py-2 text-xs text-fg-secondary">
             2FA: {accountSettings.two_factor_enabled ? 'Enabled' : 'Disabled'}
           </span>
         </div>
 
         {!accountSettings.two_factor_enabled && (
-          <div className="mt-5 space-y-3 rounded-xl border border-slate-700/80 bg-slate-950/50 p-4">
-            <p className="text-sm font-medium text-slate-200">Enable Dual-Factor Authentication</p>
-            <p className="text-xs text-slate-500">Generate a TOTP secret, add it to your authenticator app, then verify with a live code.</p>
+          <div className="mt-5 space-y-3 rounded-xl border border-line bg-sunken p-4">
+            <p className="text-sm font-medium text-fg">Enable Dual-Factor Authentication</p>
+            <p className="text-xs text-fg-muted">Generate a TOTP secret, add it to your authenticator app, then verify with a live code.</p>
             <div className="flex flex-wrap gap-3">
               <Btn variant="primary" disabled={generatingAccountTotpSecret} onClick={openAccountQrCode}>
                 {generatingAccountTotpSecret ? 'Generating…' : 'Use QR Code'}
@@ -683,9 +683,9 @@ function SettingsPage({
         )}
 
         {accountSettings.two_factor_enabled && (
-          <div className="mt-5 space-y-3 rounded-xl border border-red-900/40 bg-red-950/10 p-4">
-            <p className="text-sm font-medium text-red-200">Disable Dual-Factor Authentication</p>
-            <p className="text-xs text-red-300/80">For security, confirm with your current password and a valid authenticator code.</p>
+          <div className="mt-5 space-y-3 rounded-xl border border-danger-line bg-danger-soft p-4">
+            <p className="text-sm font-medium text-danger">Disable Dual-Factor Authentication</p>
+            <p className="text-xs text-danger">For security, confirm with your current password and a valid authenticator code.</p>
             <div className="grid gap-4 md:grid-cols-2">
               <FormField label="Current Password">
                 <TextInput
@@ -740,11 +740,11 @@ function SettingsPage({
               min={1}
               value={settings.scan_probe_workers}
               disabled={settings.discovery_method === 'watcher'}
-              className={settings.discovery_method === 'watcher' ? 'cursor-not-allowed border-slate-700/70 bg-slate-900/40 text-slate-500' : ''}
+              className={settings.discovery_method === 'watcher' ? 'cursor-not-allowed border-line bg-panel text-fg-muted' : ''}
               onChange={(e) => setSettings((prev) => ({ ...prev, scan_probe_workers: parseNumberInput(e.target.value) }))}
             />
             {settings.discovery_method === 'watcher' && (
-              <p className="text-xs text-slate-500">Watcher mode probes new files one at a time, so probe workers are not used.</p>
+              <p className="text-xs text-fg-muted">Watcher mode probes new files one at a time, so probe workers are not used.</p>
             )}
           </FormField>
 
@@ -758,17 +758,17 @@ function SettingsPage({
               min={1}
               value={settings.duplicate_cleanup_interval_hours}
               disabled={!settings.duplicate_cleanup_enabled}
-              className={!settings.duplicate_cleanup_enabled ? 'cursor-not-allowed border-slate-700/70 bg-slate-900/40 text-slate-500' : ''}
+              className={!settings.duplicate_cleanup_enabled ? 'cursor-not-allowed border-line bg-panel text-fg-muted' : ''}
               onChange={(e) => setSettings((prev) => ({ ...prev, duplicate_cleanup_interval_hours: parseNumberInput(e.target.value) }))}
             />
           </FormField>
         </div>
 
         <div className="mt-4 space-y-3">
-          <div className="flex items-center justify-between rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-3">
+          <div className="flex items-center justify-between rounded-lg border border-line bg-sunken px-4 py-3">
             <div>
-              <p className="text-sm font-medium text-slate-200">Auto Discovery</p>
-              <p className="text-xs text-slate-500">Automatically scan libraries for new media files.</p>
+              <p className="text-sm font-medium text-fg">Auto Discovery</p>
+              <p className="text-xs text-fg-muted">Automatically scan libraries for new media files.</p>
             </div>
             <Toggle
               ariaLabel="Enable automatic discovery"
@@ -777,10 +777,10 @@ function SettingsPage({
             />
           </div>
 
-          <div className="flex items-center justify-between rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-3">
+          <div className="flex items-center justify-between rounded-lg border border-line bg-sunken px-4 py-3">
             <div>
-              <p className="text-sm font-medium text-slate-200">Requeue Interrupted Jobs on Startup</p>
-              <p className="text-xs text-slate-500">Automatically re-add jobs that were interrupted by an unexpected shutdown.</p>
+              <p className="text-sm font-medium text-fg">Requeue Interrupted Jobs on Startup</p>
+              <p className="text-xs text-fg-muted">Automatically re-add jobs that were interrupted by an unexpected shutdown.</p>
             </div>
             <Toggle
               ariaLabel="Requeue interrupted jobs"
@@ -789,10 +789,10 @@ function SettingsPage({
             />
           </div>
 
-          <div className="flex items-center justify-between rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-3">
+          <div className="flex items-center justify-between rounded-lg border border-line bg-sunken px-4 py-3">
             <div>
-              <p className="text-sm font-medium text-slate-200">Clean Up Workspaces on Startup</p>
-              <p className="text-xs text-slate-500">Remove leftover temporary encoding directories on startup.</p>
+              <p className="text-sm font-medium text-fg">Clean Up Workspaces on Startup</p>
+              <p className="text-xs text-fg-muted">Remove leftover temporary encoding directories on startup.</p>
             </div>
             <Toggle
               ariaLabel="Clean workspaces on startup"
@@ -801,10 +801,10 @@ function SettingsPage({
             />
           </div>
 
-          <div className="flex items-center justify-between rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-3">
+          <div className="flex items-center justify-between rounded-lg border border-line bg-sunken px-4 py-3">
             <div>
-              <p className="text-sm font-medium text-slate-200">Scheduled Duplicate Cleanup</p>
-              <p className="text-xs text-slate-500">Automatically remove duplicate optimized/source artifacts on the configured interval.</p>
+              <p className="text-sm font-medium text-fg">Scheduled Duplicate Cleanup</p>
+              <p className="text-xs text-fg-muted">Automatically remove duplicate optimized/source artifacts on the configured interval.</p>
             </div>
             <Toggle
               ariaLabel="Enable duplicate cleanup"
@@ -838,7 +838,7 @@ function SettingsPage({
 
       {/* Notifications */}
       <SettingsSectionCard dirty={dirtySections.notifications} title="Notifications" open={settingsSectionsOpen.notifications} onToggle={() => toggleSettingsSection('notifications')}>
-        <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">Agents</p>
+        <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-fg-muted">Agents</p>
         <div className="space-y-3">
           <NotificationAgentPanel
             name="Email (SMTP)"
@@ -873,7 +873,7 @@ function SettingsPage({
               </div>
               <FormField label="Recipient Emails" hint="Comma or newline separated." span2>
                 <textarea
-                  className="w-full rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-2 text-sm text-slate-100 outline-hidden transition-all duration-150 focus:border-cyan-500/70 focus:ring-1 focus:ring-cyan-500/30"
+                  className="w-full rounded-control border border-line-control bg-sunken px-3 py-2 text-body text-fg focus:border-accent"
                   rows={3}
                   value={notificationSettings.to_emails.join(', ')}
                   onChange={(e) => setNotificationSettings((prev) => ({
@@ -907,16 +907,16 @@ function SettingsPage({
                 <TextInput type="password" value={notificationSettings.pushover_user_key} onChange={(e) => setNotificationSettings((prev) => ({ ...prev, pushover_user_key: e.target.value }))} />
               </FormField>
             </div>
-            <div className="mt-4 flex items-center gap-3 rounded-lg border border-slate-800/60 bg-slate-900/40 px-4 py-3">
+            <div className="mt-4 flex items-center gap-3 rounded-lg border border-line bg-panel px-4 py-3">
               <img src={`${API_BASE}/branding/pushover-icon`} alt="Optimizarr Pushover icon" className="h-9 w-9 rounded-lg" />
               <div className="flex-1">
-                <p className="text-sm text-slate-200">Application icon</p>
-                <p className="text-xs text-slate-500">Upload this 128×128 JPG as the icon for your Optimizarr application on pushover.net.</p>
+                <p className="text-sm text-fg">Application icon</p>
+                <p className="text-xs text-fg-muted">Upload this 128×128 JPG as the icon for your Optimizarr application on pushover.net.</p>
               </div>
               <a
                 href={`${API_BASE}/branding/pushover-icon`}
                 download="optimizarr-pushover-icon.jpg"
-                className="inline-flex items-center rounded-xl border border-slate-600/80 bg-slate-800/85 px-3 py-1.5 text-xs font-semibold text-slate-100 transition-all duration-150 hover:border-slate-500 hover:bg-slate-700/85"
+                className="inline-flex items-center rounded-xl border border-line-strong bg-raised px-3 py-1.5 text-xs font-semibold text-fg transition-colors hover:border-line-strong hover:bg-raised-hover"
               >
                 Download Icon
               </a>
@@ -930,7 +930,7 @@ function SettingsPage({
         </div>
 
         <div className="mt-4">
-          <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">Notify On</p>
+          <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-fg-muted">Notify On</p>
           <div className="grid gap-2 sm:grid-cols-2">
             {[
               { key: 'job_complete', label: 'Job Complete' },
@@ -941,8 +941,8 @@ function SettingsPage({
               { key: 'batch_complete', label: 'Batch Complete' },
               { key: 'manual_interaction', label: 'Manual Interaction Needed' },
             ].map(({ key, label }) => (
-              <div key={key} className="flex items-center justify-between rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-2.5">
-                <span className="text-sm text-slate-200">{label}</span>
+              <div key={key} className="flex items-center justify-between rounded-lg border border-line bg-sunken px-4 py-2.5">
+                <span className="text-sm text-fg">{label}</span>
                 <Toggle
                   ariaLabel={`Notify on ${label}`}
                   checked={notificationSettings.notify_on[key]}
@@ -963,10 +963,10 @@ function SettingsPage({
       {/* Prowlarr Integration */}
       {prowlarrSettings && (
         <SettingsSectionCard dirty={dirtySections.prowlarr || dirtySections.cleanup} title="Prowlarr & Torrent Cleanup" open={settingsSectionsOpen.prowlarr} onToggle={() => toggleSettingsSection('prowlarr')}>
-          <div className="mb-4 flex items-center justify-between rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-3">
+          <div className="mb-4 flex items-center justify-between rounded-lg border border-line bg-sunken px-4 py-3">
             <div>
-              <p className="text-sm font-medium text-slate-200">Enable Prowlarr</p>
-              <p className="text-xs text-slate-500">Search Prowlarr indexers for pre-encoded releases instead of transcoding.</p>
+              <p className="text-sm font-medium text-fg">Enable Prowlarr</p>
+              <p className="text-xs text-fg-muted">Search Prowlarr indexers for pre-encoded releases instead of transcoding.</p>
             </div>
             <Toggle
               ariaLabel="Enable Prowlarr"
@@ -993,8 +993,8 @@ function SettingsPage({
             </FormField>
           </div>
           {settings && (
-            <div className="mt-5 border-t border-slate-800/70 pt-5">
-              <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">Owned Torrent Cleanup</p>
+            <div className="mt-5 border-t border-line pt-5">
+              <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-fg-muted">Owned Torrent Cleanup</p>
               <div className="grid gap-4 md:grid-cols-2">
                 <FormField label="Check Interval (Seconds)" hint="How often Optimizarr checks owned qBittorrent torrents.">
                   <TextInput
@@ -1037,10 +1037,10 @@ function SettingsPage({
                   />
                 </FormField>
                 <div className="flex items-end">
-                  <div className="flex w-full items-center justify-between rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-3">
+                  <div className="flex w-full items-center justify-between rounded-lg border border-line bg-sunken px-4 py-3">
                     <div>
-                      <p className="text-sm font-medium text-slate-200">Ignore Private Slow Torrents</p>
-                      <p className="text-xs text-slate-500">Private torrents still receive metadata and stalled strikes.</p>
+                      <p className="text-sm font-medium text-fg">Ignore Private Slow Torrents</p>
+                      <p className="text-xs text-fg-muted">Private torrents still receive metadata and stalled strikes.</p>
                     </div>
                     <Toggle
                       ariaLabel="Ignore private slow torrents"
@@ -1071,10 +1071,10 @@ function SettingsPage({
       {/* qBittorrent */}
       {qbtSettings && (
         <SettingsSectionCard dirty={dirtySections.qbittorrent} title="qBittorrent" open={settingsSectionsOpen.qbittorrent} onToggle={() => toggleSettingsSection('qbittorrent')}>
-          <div className="mb-4 flex items-center justify-between rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-3">
+          <div className="mb-4 flex items-center justify-between rounded-lg border border-line bg-sunken px-4 py-3">
             <div>
-              <p className="text-sm font-medium text-slate-200">Enable qBittorrent</p>
-              <p className="text-xs text-slate-500">Used for torrent releases from Prowlarr. Downloads Optimizarr adds are tagged "optimizarr" and put in the category below. They seed under qBittorrent's own rules after import.</p>
+              <p className="text-sm font-medium text-fg">Enable qBittorrent</p>
+              <p className="text-xs text-fg-muted">Used for torrent releases from Prowlarr. Downloads Optimizarr adds are tagged "optimizarr" and put in the category below. They seed under qBittorrent's own rules after import.</p>
             </div>
             <Toggle
               ariaLabel="Enable qBittorrent"
@@ -1143,10 +1143,10 @@ function SettingsPage({
               />
             </FormField>
           </div>
-          <div className="mt-4 flex items-center justify-between gap-4 rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-3">
+          <div className="mt-4 flex items-center justify-between gap-4 rounded-lg border border-line bg-sunken px-4 py-3">
             <div>
-              <p className="text-sm font-medium text-slate-200">Remove completed</p>
-              <p className="text-xs text-slate-500">Removes the torrent and its files after qBittorrent reaches its seeding limit and stops it. Your library copy is kept. Only torrents Optimizarr added are removed. In qBittorrent, set the seeding limit action to "Stop torrent".</p>
+              <p className="text-sm font-medium text-fg">Remove completed</p>
+              <p className="text-xs text-fg-muted">Removes the torrent and its files after qBittorrent reaches its seeding limit and stops it. Your library copy is kept. Only torrents Optimizarr added are removed. In qBittorrent, set the seeding limit action to "Stop torrent".</p>
             </div>
             <Toggle
               ariaLabel="Remove completed torrents"
@@ -1168,10 +1168,10 @@ function SettingsPage({
       {/* SABnzbd */}
       {sabSettings && (
         <SettingsSectionCard dirty={dirtySections.sabnzbd} title="SABnzbd" open={settingsSectionsOpen.sabnzbd} onToggle={() => toggleSettingsSection('sabnzbd')}>
-          <div className="mb-4 flex items-center justify-between rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-3">
+          <div className="mb-4 flex items-center justify-between rounded-lg border border-line bg-sunken px-4 py-3">
             <div>
-              <p className="text-sm font-medium text-slate-200">Enable SABnzbd</p>
-              <p className="text-xs text-slate-500">Used for usenet/NZB releases from Prowlarr. History entry is automatically removed from SABnzbd after a successful import.</p>
+              <p className="text-sm font-medium text-fg">Enable SABnzbd</p>
+              <p className="text-xs text-fg-muted">Used for usenet/NZB releases from Prowlarr. History entry is automatically removed from SABnzbd after a successful import.</p>
             </div>
             <Toggle
               ariaLabel="Enable SABnzbd"
@@ -1230,7 +1230,7 @@ function SettingsPage({
                 onChange={(e) => setSabSettings((prev) => ({ ...prev, category: e.target.value }))}
                 placeholder="optimizarr"
               />
-              <p className="wrap-break-word text-xs text-slate-400">Finished downloads are removed from SABnzbd automatically after import.</p>
+              <p className="wrap-break-word text-xs text-fg-muted">Finished downloads are removed from SABnzbd automatically after import.</p>
             </FormField>
           </div>
           <div className="mt-5 flex flex-wrap gap-3">
@@ -1246,10 +1246,10 @@ function SettingsPage({
 
       {/* Plex Integration */}
       <SettingsSectionCard dirty={dirtySections.plex} title="Plex Integration" open={settingsSectionsOpen.plex} onToggle={() => toggleSettingsSection('plex')}>
-        <div className="mb-4 flex items-center justify-between rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-3">
+        <div className="mb-4 flex items-center justify-between rounded-lg border border-line bg-sunken px-4 py-3">
           <div>
-            <p className="text-sm font-medium text-slate-200">Enable Plex Scan</p>
-            <p className="text-xs text-slate-500">Trigger a Plex library scan after each file finishes encoding.</p>
+            <p className="text-sm font-medium text-fg">Enable Plex Scan</p>
+            <p className="text-xs text-fg-muted">Trigger a Plex library scan after each file finishes encoding.</p>
           </div>
           <Toggle
             ariaLabel="Enable Plex scans"
@@ -1286,17 +1286,17 @@ function SettingsPage({
         </div>
         {plexLibraries.length > 0 && (
           <div className="mt-4">
-            <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">Discovered Sections</p>
+            <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-fg-muted">Discovered Sections</p>
             <div className="space-y-1">
               {plexLibraries.map((section) => (
-                <div key={section.id} className="flex items-center gap-2 rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-2 text-sm">
-                  <span className="rounded-sm bg-slate-700 px-1.5 py-0.5 text-xs font-mono text-slate-300">{section.id}</span>
-                  <span className="text-slate-200">{section.name}</span>
-                  <span className="ml-auto text-xs text-slate-500">{section.type}</span>
+                <div key={section.id} className="flex items-center gap-2 rounded-lg border border-line bg-sunken px-4 py-2 text-sm">
+                  <span className="rounded-sm bg-track px-1.5 py-0.5 text-xs font-mono text-fg-secondary">{section.id}</span>
+                  <span className="text-fg">{section.name}</span>
+                  <span className="ml-auto text-xs text-fg-muted">{section.type}</span>
                 </div>
               ))}
             </div>
-            <p className="mt-2 text-xs text-slate-500">Assign sections to each library in the Libraries tab.</p>
+            <p className="mt-2 text-xs text-fg-muted">Assign sections to each library in the Libraries tab.</p>
           </div>
         )}
         <div className="mt-5 flex flex-wrap gap-3">

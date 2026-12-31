@@ -1,11 +1,18 @@
 import { useEffect, useId, useRef, useState } from 'react';
 
 import { fetchDirs } from '../api';
+import { ChevronIcon } from './icons';
+
+// Tailwind's CSS order, not the order in the class attribute, decides which of
+// two conflicting utilities wins, so a default is only added when the caller
+// did not pass its own.
+function unlessGiven(className, pattern, fallback) {
+  return pattern.test(className) ? '' : fallback;
+}
 
 export function SectionCard({ children, className = '' }) {
   return (
-    <div className={`relative min-w-0 overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900/72 p-5 shadow-xl shadow-slate-950/45 backdrop-blur-xs ${className}`}>
-      <div className="pointer-events-none absolute inset-0 bg-linear-to-b from-white/3 via-transparent to-transparent" />
+    <div className={`min-w-0 rounded-panel border border-line bg-panel ${unlessGiven(className, /(^|\s)p-/, 'p-4')} ${className}`}>
       {children}
     </div>
   );
@@ -13,41 +20,52 @@ export function SectionCard({ children, className = '' }) {
 
 export function SectionTitle({ children, className = '' }) {
   return (
-    <h2 className={`mb-4 flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.2em] text-slate-400 ${className}`}>
-      <span className="inline-block h-1.5 w-1.5 rounded-full bg-cyan-300/80" />
+    <h2 className={`text-body font-semibold text-fg ${unlessGiven(className, /(^|\s)mb-/, 'mb-3')} ${className}`}>
       {children}
     </h2>
   );
 }
 
+const BADGE_TONES = {
+  neutral: 'border-line-strong bg-raised text-fg-secondary',
+  accent: 'border-accent-line bg-accent-soft text-accent',
+  success: 'border-success-line bg-success-soft text-success',
+  warning: 'border-warning-line bg-warning-soft text-warning',
+  danger: 'border-danger-line bg-danger-soft text-danger',
+  info: 'border-info-line bg-info-soft text-info',
+};
+
+export function Badge({ tone = 'neutral', className = '', children, ...props }) {
+  return (
+    <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-label font-medium ${BADGE_TONES[tone] ?? BADGE_TONES.neutral} ${className}`} {...props}>
+      {children}
+    </span>
+  );
+}
 
 export function SettingsSectionCard({ title, open, onToggle, children, dirty = false }) {
   const contentId = useId();
 
   return (
-    <SectionCard className={!open ? 'p-0' : ''}>
+    <SectionCard className="p-0">
       <button
         type="button"
         aria-expanded={open}
         aria-controls={contentId}
         onClick={onToggle}
-        className={`relative flex w-full items-center justify-between gap-4 px-5 text-left transition-colors hover:bg-slate-800/40 ${open ? 'pb-4' : 'py-5'}`}
+        className="flex w-full items-center justify-between gap-4 rounded-panel px-4 py-3 text-left hover:bg-raised/50"
       >
-        <div className="flex min-w-0 items-center gap-2">
+        <span className="flex min-w-0 items-center gap-2">
           <SectionTitle className="mb-0">{title}</SectionTitle>
-          {dirty && (
-            <span className="rounded-full border border-amber-500/40 bg-amber-950/40 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
-              Unsaved
-            </span>
-          )}
-        </div>
-        <span className="flex shrink-0 items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
+          {dirty && <Badge tone="warning">Unsaved</Badge>}
+        </span>
+        <span className="flex shrink-0 items-center gap-1.5 text-meta text-fg-muted">
           {open ? 'Collapse' : 'Expand'}
-          <span className={`inline-block transition-transform duration-200 ${open ? 'rotate-180' : ''}`} aria-hidden="true">⌄</span>
+          <ChevronIcon className={`h-4 w-4 transition-transform duration-200 ${open ? 'rotate-180' : ''}`} />
         </span>
       </button>
       {open && (
-        <div id={contentId} className="relative px-5 pb-5">
+        <div id={contentId} className="border-t border-line p-4">
           {children}
         </div>
       )}
@@ -58,19 +76,21 @@ export function SettingsSectionCard({ title, open, onToggle, children, dirty = f
 export function CollapsibleSection({ title, open, onToggle, children, divider = false }) {
   const contentId = useId();
   return (
-    <div>
-      {divider && <hr className="mb-5 border-slate-800" />}
+    <div className={divider ? 'border-t border-line pt-3' : ''}>
       <button
         type="button"
         aria-expanded={open}
         aria-controls={contentId}
         onClick={onToggle}
-        className="mb-4 flex w-full items-center justify-between rounded-xl border border-slate-800/70 bg-slate-950/25 px-4 py-3 text-left transition-colors hover:bg-slate-950/40"
+        className="flex w-full items-center justify-between gap-4 rounded-control px-2 py-2 text-left hover:bg-raised/50"
       >
-        <SectionTitle>{title}</SectionTitle>
-        <span className="text-sm text-slate-400">{open ? 'Hide' : 'Show'}</span>
+        <SectionTitle className="mb-0">{title}</SectionTitle>
+        <span className="flex shrink-0 items-center gap-1.5 text-meta text-fg-muted">
+          {open ? 'Hide' : 'Show'}
+          <ChevronIcon className={`h-4 w-4 transition-transform duration-200 ${open ? 'rotate-180' : ''}`} />
+        </span>
       </button>
-      {open && <div id={contentId}>{children}</div>}
+      {open && <div id={contentId} className="px-2 pt-3 pb-2">{children}</div>}
     </div>
   );
 }
@@ -78,24 +98,21 @@ export function CollapsibleSection({ title, open, onToggle, children, divider = 
 export function FormField({ label, hint, error, children, span2 = false }) {
   return (
     <label className={`flex flex-col gap-1.5 ${span2 ? 'md:col-span-2' : ''}`}>
-      <span className="text-sm font-medium text-slate-200">{label}</span>
-      {hint && <p className="wrap-break-word text-xs text-slate-400">{hint}</p>}
+      <span className="text-body font-medium text-fg">{label}</span>
+      {hint && <p className="wrap-break-word text-meta text-fg-muted">{hint}</p>}
       {children}
-      {error && <p className="text-xs text-red-400">{error}</p>}
+      {error && <p className="text-meta text-danger">{error}</p>}
     </label>
   );
 }
 
-// Callers that pass their own width (e.g. "w-44") must win over the default
-// full width; with both classes present Tailwind's CSS order picks w-full.
-function defaultWidth(className) {
-  return /(^|\s)([a-z0-9]+:)?!?w-/.test(className) ? '' : 'w-full ';
-}
+const CONTROL_CLASS = 'rounded-control border border-line-control bg-sunken px-3 py-2 text-body text-fg focus:border-accent disabled:cursor-not-allowed disabled:opacity-50';
+const WIDTH_CLASS = /(^|\s)([a-z0-9]+:)?!?w-/;
 
 export function TextInput({ className = '', ...props }) {
   return (
     <input
-      className={`${defaultWidth(className)}rounded-xl border border-slate-600/80 bg-slate-900/80 px-3 py-2 text-sm text-slate-100 placeholder-slate-500/90 shadow-inner shadow-black/20 outline-hidden transition-all duration-150 focus:border-cyan-400/70 focus:bg-slate-900 ${className}`}
+      className={`${unlessGiven(className, WIDTH_CLASS, 'w-full')} ${CONTROL_CLASS} placeholder:text-fg-muted ${className}`}
       {...props}
     />
   );
@@ -104,7 +121,7 @@ export function TextInput({ className = '', ...props }) {
 export function SelectInput({ children, className = '', ...props }) {
   return (
     <select
-      className={`${defaultWidth(className)}rounded-xl border border-slate-600/80 bg-slate-900/80 px-3 py-2 text-sm text-slate-100 shadow-inner shadow-black/20 outline-hidden transition-all duration-150 focus:border-cyan-400/70 focus:bg-slate-900 ${className}`}
+      className={`${unlessGiven(className, WIDTH_CLASS, 'w-full')} ${CONTROL_CLASS} ${className}`}
       {...props}
     >
       {children}
@@ -112,24 +129,34 @@ export function SelectInput({ children, className = '', ...props }) {
   );
 }
 
+const BTN_SIZES = {
+  sm: 'px-3 py-1.5 text-meta',
+  md: 'px-4 py-2 text-body',
+  lg: 'px-5 py-2.5 text-body',
+};
+
+// One filled button per group: primary. Everything else is quieter.
+const BTN_PRIMARY = 'border-transparent bg-accent text-accent-fg hover:bg-accent-hover';
+const BTN_SECONDARY = 'border-line-strong bg-raised text-fg hover:bg-raised-hover';
+const BTN_VARIANTS = {
+  primary: BTN_PRIMARY,
+  secondary: BTN_SECONDARY,
+  ghost: 'border-transparent text-fg-secondary hover:bg-raised hover:text-fg',
+  danger: 'border-danger-line bg-danger-soft text-danger hover:border-danger-solid hover:bg-danger-solid hover:text-white',
+  warning: 'border-warning-line bg-warning-soft text-warning hover:border-warning',
+  success: 'border-success-line bg-success-soft text-success hover:border-success',
+  // Older names still used by Settings: violet is its Save button.
+  violet: BTN_PRIMARY,
+  indigo: BTN_SECONDARY,
+};
+
+export function btnClass({ variant = 'primary', size = 'md', className = '' } = {}) {
+  return `inline-flex items-center justify-center rounded-control border font-semibold disabled:cursor-not-allowed disabled:opacity-50 ${BTN_SIZES[size]} ${BTN_VARIANTS[variant]} ${className}`;
+}
+
 export function Btn({ variant = 'primary', size = 'md', className = '', children, ...props }) {
-  const base = 'inline-flex items-center justify-center rounded-xl font-semibold transition-all duration-150 focus:outline-hidden focus:ring-2 focus:ring-offset-1 focus:ring-offset-slate-950 disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.98]';
-  const sizes = {
-    sm: 'px-3 py-1.5 text-xs',
-    md: 'px-4 py-2 text-sm',
-    lg: 'px-5 py-2.5 text-sm',
-  };
-  const variants = {
-    primary: 'bg-linear-to-r from-cyan-400 to-sky-400 text-slate-950 shadow-lg shadow-cyan-950/40 hover:from-cyan-300 hover:to-sky-300 focus:ring-cyan-400',
-    danger: 'bg-linear-to-r from-rose-600 to-red-500 text-white shadow-lg shadow-rose-950/45 hover:from-rose-500 hover:to-red-400 focus:ring-rose-500',
-    warning: 'bg-linear-to-r from-amber-400 to-orange-400 text-slate-950 shadow-lg shadow-amber-950/40 hover:from-amber-300 hover:to-orange-300 focus:ring-amber-400',
-    success: 'bg-linear-to-r from-emerald-400 to-teal-400 text-slate-950 shadow-lg shadow-emerald-950/40 hover:from-emerald-300 hover:to-teal-300 focus:ring-emerald-400',
-    secondary: 'border border-slate-600/80 bg-slate-800/85 text-slate-100 hover:border-slate-500 hover:bg-slate-700/85 focus:ring-slate-500',
-    violet: 'bg-linear-to-r from-indigo-400 to-cyan-400 text-slate-950 shadow-lg shadow-indigo-950/40 hover:from-indigo-300 hover:to-cyan-300 focus:ring-indigo-400',
-    indigo: 'bg-linear-to-r from-blue-400 to-indigo-400 text-slate-950 shadow-lg shadow-indigo-950/40 hover:from-blue-300 hover:to-indigo-300 focus:ring-indigo-400',
-  };
   return (
-    <button type="button" className={`${base} ${sizes[size]} ${variants[variant]} ${className}`} {...props}>
+    <button type="button" className={btnClass({ variant, size, className })} {...props}>
       {children}
     </button>
   );
@@ -184,17 +211,17 @@ export function Modal({ open, title, onClose, children }) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <button type="button" tabIndex={-1} aria-hidden="true" className="absolute inset-0 bg-slate-950/85" onClick={onClose} />
+      <button type="button" tabIndex={-1} aria-hidden="true" className="absolute inset-0 bg-black/70 backdrop-blur-xs" onClick={onClose} />
       <div
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
-        className="relative z-10 w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl shadow-black/50"
+        className="relative z-10 max-h-[calc(100dvh-2rem)] w-full max-w-md overflow-y-auto rounded-panel border border-line-strong bg-panel p-4 shadow-overlay"
       >
         <div className="mb-4 flex items-center justify-between gap-3">
-          <h3 id={titleId} className="text-sm font-semibold tracking-wide text-slate-100">{title}</h3>
+          <h3 id={titleId} className="text-title font-semibold text-fg">{title}</h3>
           <Btn variant="secondary" size="sm" onClick={onClose}>Close</Btn>
         </div>
         {children}
@@ -249,17 +276,17 @@ export function MobileActionMenu({ children, label = 'Actions' }) {
         aria-controls={menuId}
         aria-expanded={open}
         aria-label={`${label} menu`}
-        className="flex cursor-pointer list-none items-center justify-between rounded-lg border border-slate-700/80 bg-slate-800/70 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-700/80 [&::-webkit-details-marker]:hidden"
+        className="flex cursor-pointer list-none items-center justify-between rounded-lg border border-line bg-raised px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:bg-raised-hover [&::-webkit-details-marker]:hidden"
       >
         {label}
-        <span className="text-slate-400 transition-transform duration-150 group-open:rotate-180">▾</span>
+        <span className="text-fg-muted transition-transform duration-150 group-open:rotate-180">▾</span>
       </summary>
       <div
         id={menuId}
         ref={menuPanelRef}
         role="group"
         aria-label={`${label} options`}
-        className="mt-2 flex flex-wrap gap-1.5 rounded-lg border border-slate-700/70 bg-slate-900/70 p-2"
+        className="mt-2 flex flex-wrap gap-1.5 rounded-lg border border-line bg-panel p-2"
         onClickCapture={(event) => {
           if (event.target.closest('button')) setOpen(false);
         }}
@@ -275,7 +302,7 @@ export function FallbackIndicator() {
     <span
       title="Fallback route used. Download was attempted first; encode completed the job."
       aria-label="Fallback route used"
-      className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-amber-500/30 bg-amber-500/10 text-amber-300"
+      className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-warning-line bg-warning-soft text-warning"
     >
       <svg viewBox="0 0 16 16" className="h-2.5 w-2.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <path d="M3.5 4.5h4a2 2 0 0 1 2 2v5" />
@@ -292,14 +319,12 @@ function historyBadgeDetail({ type, clientType, encoderUsed, hwaccelUsed }) {
       return {
         label: 'qBIT',
         title: 'Downloaded via qBittorrent',
-        className: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300',
       };
     }
     if (clientType === 'sabnzbd') {
       return {
         label: 'SAB',
         title: 'Downloaded via SABnzbd',
-        className: 'border-amber-500/30 bg-amber-500/10 text-amber-300',
       };
     }
     return null;
@@ -308,24 +333,23 @@ function historyBadgeDetail({ type, clientType, encoderUsed, hwaccelUsed }) {
   const encoder = String(encoderUsed ?? '').trim().toLowerCase();
   if (!encoder) return null;
   if (encoder.includes('vaapi')) {
-    return { label: 'VAAPI', title: `Encoded with ${encoderUsed} via VAAPI`, className: 'border-violet-500/30 bg-violet-500/10 text-violet-300' };
+    return { label: 'VAAPI', title: `Encoded with ${encoderUsed} via VAAPI` };
   }
   if (encoder.includes('qsv')) {
-    return { label: 'QSV', title: `Encoded with ${encoderUsed} via Intel Quick Sync`, className: 'border-sky-500/30 bg-sky-500/10 text-sky-300' };
+    return { label: 'QSV', title: `Encoded with ${encoderUsed} via Intel Quick Sync` };
   }
   if (encoder.includes('nvenc') || encoder.includes('cuda')) {
-    return { label: 'NVENC', title: `Encoded with ${encoderUsed} via NVIDIA NVENC`, className: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' };
+    return { label: 'NVENC', title: `Encoded with ${encoderUsed} via NVIDIA NVENC` };
   }
   if (encoder.includes('videotoolbox')) {
-    return { label: 'VT', title: `Encoded with ${encoderUsed} via VideoToolbox`, className: 'border-indigo-500/30 bg-indigo-500/10 text-indigo-300' };
+    return { label: 'VT', title: `Encoded with ${encoderUsed} via VideoToolbox` };
   }
   if (encoder.includes('amf')) {
-    return { label: 'AMF', title: `Encoded with ${encoderUsed} via AMD AMF`, className: 'border-rose-500/30 bg-rose-500/10 text-rose-300' };
+    return { label: 'AMF', title: `Encoded with ${encoderUsed} via AMD AMF` };
   }
   return {
     label: hwaccelUsed ? 'HW' : 'CPU',
     title: `Encoded with ${encoderUsed}${hwaccelUsed ? ' using hardware acceleration' : ' in software'}`,
-    className: 'border-slate-500/30 bg-slate-500/10 text-slate-300',
   };
 }
 
@@ -337,15 +361,11 @@ export function HistoryTypeBadge({ type, clientType = null, encoderUsed = null, 
     <span
       title={title}
       aria-label={title}
-      className={`inline-flex overflow-hidden rounded-full border text-[10px] font-semibold uppercase tracking-[0.14em] ${
-      isEncode
-        ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
-        : 'border-indigo-500/30 bg-indigo-500/10 text-indigo-300'
-    }`}
+      className={`inline-flex overflow-hidden rounded-full border text-label font-medium ${isEncode ? BADGE_TONES.accent : BADGE_TONES.info}`}
     >
       <span className="px-2 py-0.5">{isEncode ? 'Encode' : 'Download'}</span>
       {detail && (
-        <span className={`border-l px-1.5 py-0.5 tracking-widest ${detail.className}`}>
+        <span className="border-l border-line-strong bg-raised px-1.5 py-0.5 text-fg-secondary">
           {detail.label}
         </span>
       )}
@@ -356,33 +376,29 @@ export function HistoryTypeBadge({ type, clientType = null, encoderUsed = null, 
 export function Toggle({ checked, onChange, label, ariaLabel }) {
   return (
     <label className="flex cursor-pointer items-center gap-3">
-      <div className="relative">
+      <span className="relative block shrink-0">
         <input type="checkbox" aria-label={ariaLabel || label} className="peer sr-only" checked={checked} onChange={onChange} />
-        <div className={`h-6 w-11 rounded-full border transition-colors duration-200 peer-focus-visible:ring-2 peer-focus-visible:ring-cyan-400 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-slate-900 ${checked ? 'border-cyan-400/70 bg-cyan-500/40' : 'border-slate-600 bg-slate-700/80'}`} />
-        <div className={`absolute top-1 left-1 h-4 w-4 rounded-full bg-white shadow-sm transition-transform duration-200 ${checked ? 'translate-x-5' : 'translate-x-0'}`} />
-      </div>
-      {label && <span className="text-sm text-slate-200">{label}</span>}
+        <span className={`block h-6 w-11 rounded-full border outline-offset-2 outline-accent transition-colors peer-focus-visible:outline-2 ${checked ? 'border-accent bg-accent/45' : 'border-line-control bg-track'}`} />
+        <span className={`absolute top-1 left-1 h-4 w-4 rounded-full bg-white transition-transform duration-200 ${checked ? 'translate-x-5' : 'translate-x-0'}`} />
+      </span>
+      {label && <span className="text-body text-fg">{label}</span>}
     </label>
   );
 }
 
+const STATUS_DOTS = {
+  online: { label: 'Live', dot: 'bg-success' },
+  reconnecting: { label: 'Reconnecting', dot: 'bg-warning' },
+  offline: { label: 'Offline (polling)', shortLabel: 'Offline', dot: 'bg-danger' },
+  connecting: { label: 'Connecting', dot: 'bg-fg-muted' },
+};
+
 export function StatusDot({ status }) {
-  const colors = {
-    online: 'bg-emerald-400 shadow-emerald-400/50',
-    reconnecting: 'bg-amber-400 shadow-amber-400/50',
-    offline: 'bg-red-400 shadow-red-400/50',
-    connecting: 'bg-slate-400 shadow-slate-400/50',
-  };
-  const labels = {
-    online: 'Live',
-    reconnecting: 'Reconnecting',
-    offline: 'Offline (polling)',
-    connecting: 'Connecting',
-  };
+  const { label, shortLabel, dot } = STATUS_DOTS[status] ?? { label: status, dot: STATUS_DOTS.connecting.dot };
   return (
-    <div role="status" aria-live="polite" aria-label={`Connection status: ${labels[status] ?? status}`} className="flex items-center gap-2 rounded-full border border-slate-700/70 bg-slate-900/70 px-2.5 py-1">
-      <span className={`inline-block h-2 w-2 rounded-full shadow-xs ${colors[status] ?? colors.connecting} ${status === 'online' ? 'animate-pulse' : ''}`} />
-      <span className="text-xs text-slate-400">{labels[status] ?? status}</span>
+    <div role="status" aria-live="polite" aria-label={`Connection status: ${label}`} title={label} className="flex items-center gap-1.5 text-meta text-fg-secondary">
+      <span className={`inline-block h-2 w-2 shrink-0 rounded-full ${dot}`} />
+      <span>{shortLabel ?? label}</span>
     </div>
   );
 }
@@ -474,54 +490,54 @@ export function DirBrowserModal({ open, initialPath, onSelect, onClose }) {
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs" onClick={onClose}>
       <div
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
-        className="w-full max-w-md rounded-xl border border-slate-700 bg-slate-900 shadow-2xl"
+        className="w-full max-w-md rounded-panel border border-line-strong bg-panel shadow-overlay"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-          <h3 id={titleId} className="text-sm font-semibold text-slate-200">Browse Directories</h3>
-          <button type="button" aria-label="Close directory browser" className="text-slate-400 hover:text-slate-200 text-lg leading-none" onClick={onClose}>✕</button>
+        <div className="flex items-center justify-between border-b border-line px-4 py-3">
+          <h3 id={titleId} className="text-sm font-semibold text-fg">Browse Directories</h3>
+          <button type="button" aria-label="Close directory browser" className="rounded-sm px-1 text-title leading-none text-fg-muted hover:text-fg" onClick={onClose}>✕</button>
         </div>
 
         {/* Current path */}
-        <div className="flex items-center gap-2 border-b border-slate-800/60 px-4 py-2">
+        <div className="flex items-center gap-2 border-b border-line px-4 py-2">
           {current?.parent && (
-            <button type="button" onClick={() => navigate(current.parent)} className="shrink-0 rounded-sm px-2 py-1 text-xs text-slate-400 hover:bg-slate-800 hover:text-slate-200">
+            <button type="button" onClick={() => navigate(current.parent)} className="shrink-0 rounded-sm px-2 py-1 text-xs text-fg-muted hover:bg-raised hover:text-fg">
               ← Up
             </button>
           )}
-          <span className="min-w-0 truncate font-mono text-xs text-slate-400" title={current?.path}>{current?.path ?? '…'}</span>
+          <span className="min-w-0 truncate font-mono text-xs text-fg-muted" title={current?.path}>{current?.path ?? '…'}</span>
         </div>
 
         {/* Directory listing */}
         <div className="max-h-72 overflow-y-auto px-2 py-2">
-          {loading && <p role="status" className="px-2 py-3 text-sm text-slate-400">Loading…</p>}
-          {error && <p role="alert" className="px-2 py-3 text-sm text-red-400">{error}</p>}
+          {loading && <p role="status" className="px-2 py-3 text-sm text-fg-muted">Loading…</p>}
+          {error && <p role="alert" className="px-2 py-3 text-sm text-danger">{error}</p>}
           {!loading && !error && current && current.dirs.length === 0 && (
-            <p className="px-2 py-3 text-xs text-slate-500">No subdirectories here.</p>
+            <p className="px-2 py-3 text-xs text-fg-muted">No subdirectories here.</p>
           )}
           {!loading && !error && current && current.dirs.map((dir) => (
             <button
               key={dir}
               type="button"
-              className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-slate-100 hover:bg-slate-800 active:bg-slate-700"
+              className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-fg hover:bg-raised active:bg-raised-hover"
               onClick={() => navigate(`${current.path}/${dir}`)}
             >
-              <svg className="h-4 w-4 shrink-0 text-cyan-400" fill="currentColor" viewBox="0 0 20 20"><path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z"/></svg>
+              <svg className="h-4 w-4 shrink-0 text-accent" fill="currentColor" viewBox="0 0 20 20"><path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z"/></svg>
               {dir}
             </button>
           ))}
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2 border-t border-slate-800 px-4 py-3">
+        <div className="flex items-center justify-end gap-2 border-t border-line px-4 py-3">
           <Btn variant="secondary" size="sm" onClick={onClose}>Cancel</Btn>
           <Btn variant="primary" size="sm" disabled={!current || Boolean(error) || loading} onClick={() => { onSelect(current.path); onClose(); }}>
             Select This Folder
