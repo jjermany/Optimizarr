@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 
 import { fetchDirs } from '../api';
-import { ChevronIcon } from './icons';
+import { ChevronIcon, LibrariesIcon } from './icons';
 
 // Tailwind's CSS order, not the order in the class attribute, decides which of
 // two conflicting utilities wins, so a default is only added when the caller
@@ -130,10 +130,12 @@ export function SelectInput({ children, className = '', ...props }) {
 }
 
 const BTN_SIZES = {
-  sm: 'px-3 py-1.5 text-meta',
-  md: 'px-4 py-2 text-body',
-  lg: 'px-5 py-2.5 text-body',
+  sm: 'py-1.5 text-meta',
+  md: 'py-2 text-body',
+  lg: 'py-2.5 text-body',
 };
+
+const BTN_PADDING = { sm: 'px-3', md: 'px-4', lg: 'px-5' };
 
 // One filled button per group: primary. Everything else is quieter.
 const BTN_PRIMARY = 'border-transparent bg-accent text-accent-fg hover:bg-accent-hover';
@@ -151,7 +153,7 @@ const BTN_VARIANTS = {
 };
 
 export function btnClass({ variant = 'primary', size = 'md', className = '' } = {}) {
-  return `inline-flex items-center justify-center rounded-control border font-semibold disabled:cursor-not-allowed disabled:opacity-50 ${BTN_SIZES[size]} ${BTN_VARIANTS[variant]} ${className}`;
+  return `inline-flex items-center justify-center rounded-control border font-semibold disabled:cursor-not-allowed disabled:opacity-50 ${unlessGiven(className, /(^|\s)px-/, BTN_PADDING[size])} ${BTN_SIZES[size]} ${BTN_VARIANTS[variant]} ${className}`;
 }
 
 export function Btn({ variant = 'primary', size = 'md', className = '', children, ...props }) {
@@ -159,6 +161,15 @@ export function Btn({ variant = 'primary', size = 'md', className = '', children
     <button type="button" className={btnClass({ variant, size, className })} {...props}>
       {children}
     </button>
+  );
+}
+
+/** Folder button that sits next to a path field. */
+export function BrowseButton({ label, onClick }) {
+  return (
+    <Btn variant="secondary" className="shrink-0 px-3" title="Browse directories" aria-label={label} onClick={onClick}>
+      <LibrariesIcon className="h-4 w-4" />
+    </Btn>
   );
 }
 

@@ -788,7 +788,7 @@ const HistoryDownloadRow = memo(function HistoryDownloadRow({ dj, libName, actio
       <td className="hidden px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">—</td>
       <td className="hidden px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">—</td>
       <td className="hidden px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">—</td>
-      <td className="whitespace-nowrap px-4 py-2.5 align-top text-xs text-fg-muted">{completedDate}</td>
+      <td className="px-4 py-2.5 align-top text-xs text-fg-muted">{completedDate}</td>
       <td className="px-4 py-2.5 align-top">
         <MobileActionMenu label="Manage">
           {dj.status === 'complete' && dj.imported_file_path && (
@@ -868,7 +868,7 @@ const HistoryEncodeRow = memo(function HistoryEncodeRow({ job, libName, actionPe
         )}
       </td>
       <td className="hidden whitespace-nowrap px-4 py-2.5 align-top text-xs text-fg-muted 2xl:table-cell">{encodeDuration}</td>
-      <td className="whitespace-nowrap px-4 py-2.5 align-top text-xs text-fg-muted">{completedDate}</td>
+      <td className="px-4 py-2.5 align-top text-xs text-fg-muted">{completedDate}</td>
       <td className="whitespace-nowrap px-4 py-2.5 align-top">
         <div className="flex flex-wrap gap-1.5">
           {['failed', 'cancelled'].includes(job.status) && (

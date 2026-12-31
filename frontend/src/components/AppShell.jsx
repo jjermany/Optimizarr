@@ -114,7 +114,7 @@ function BottomTabs({ activePage, onNavigate }) {
 /**
  * The frame around every signed-in page: sidebar (large screens) or bottom tab
  * bar (small ones), a 3rem sticky status bar, and the page itself as children.
- * Anything a page makes sticky must clear the status bar: use `top-15`.
+ * Anything a page makes sticky must clear the status bar: use `top-12`.
  */
 export default function AppShell({
   activePage,

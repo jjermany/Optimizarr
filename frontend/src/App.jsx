@@ -56,7 +56,11 @@ import {
 } from './api';
 import AppShell from './components/AppShell';
 import { PinnedOperation, ToastStack } from './components/Notifications';
-import StatCard from './components/StatCard';
+import { AuthLoadingScreen, LoginScreen, SetupScreen, WorkspaceLoadingScreen } from './components/AuthScreens';
+import DashboardPage from './components/DashboardPage';
+import LibrariesPage from './components/LibrariesPage';
+import LibraryProfileEditor from './components/LibraryProfileEditor';
+import QrCodeModal from './components/QrCodeModal';
 import JobsPage from './components/JobsPage';
 import LogsPage from './components/LogsPage';
 import SettingsPage from './components/SettingsPage';
@@ -77,22 +81,16 @@ import {
   RECONNECT_MAX_DELAY_MS,
   PROFILE_SECTIONS_DEFAULT,
   PAGE_KEYS,
-  QUALITY_PRESETS,
   TARGET_RESOLUTION_PRESETS,
   MIN_SOURCE_RESOLUTION_PRESETS,
-  CODEC_LABELS,
-  formatHour,
-  parseHour,
   TERMINAL_STATUSES,
   ACTIVE_DL_STATUSES,
   TERMINAL_DL_STATUSES,
   QUEUE_DEDUPE_DL_STATUSES,
   LOG_REFRESH_SYSTEM_EVENTS,
-  AUDIO_LANGUAGE_OPTIONS,
   isActiveEncodeStatus,
   reconcileQueueState,
   libraryQueueCount,
-  formatGpuPercent,
   buildQrCodeDataUrl,
   normalizeDownloadJob,
   extractTitleYear,
@@ -100,30 +98,16 @@ import {
   loadJobsUiPrefs,
   loadLibrariesUiPrefs,
   validateLibraryDraft,
-  parseNumberInput,
-  getAvailableDownloadFallbackCodecs,
   validateLibraryForm,
   libraryDetailsHaveChanges,
   libraryProfileHasChanges,
   buildLibraryProfileOverview,
   buildDashboardOperationalStatus,
   mergeLibraryScanProgress,
-  resolutionSuffix,
 } from './lib/appUtils';
 export * from './lib/appUtils';
 
-import {
-  SectionCard,
-  SectionTitle,
-  CollapsibleSection,
-  FormField,
-  TextInput,
-  SelectInput,
-  Btn,
-  Modal,
-  Toggle,
-  DirBrowserModal,
-} from './components/ui';
+import { DirBrowserModal } from './components/ui';
 
 // ── Main App ─────────────────────────────────────────────────────────────────
 
@@ -1622,14 +1606,6 @@ export default function App() {
     }
   }
 
-
-
-
-
-
-
-
-
   useEffect(() => {
     let cancelled = false;
     if (!qrModal.open || !qrModal.otpauthUrl) {
@@ -1659,16 +1635,6 @@ export default function App() {
       cancelled = true;
     };
   }, [qrModal.open, qrModal.otpauthUrl]);
-
-
-
-
-
-
-
-
-
-
 
   async function handleCancelDownloadJob(jobId) {
     if (pendingDownloadActions[jobId]) return;
@@ -1867,202 +1833,71 @@ export default function App() {
     }
   }
 
+  async function handleInitialDataRetry() {
+    setInitialDataError(null);
+    const [dataOk, librariesOk] = await Promise.all([
+      refreshAll({ showToast: false, markRefreshing: false }),
+      refreshLibrariesAndProfiles({ showToast: false }),
+    ]);
+    if (dataOk && librariesOk) setInitialDataLoaded(true);
+    else setInitialDataError('Could not load the Optimizarr workspace. Check that the API is reachable and try again.');
+  }
+
   // ── Render ──────────────────────────────────────────────────────────────────
 
-  if (authStatus.loading) {
-    return (
-      <main className="min-h-screen p-4 text-fg md:p-6">
-        <div className="mx-auto flex min-h-[70vh] w-full min-w-0 max-w-md items-center justify-center">
-          <SectionCard className="w-full">
-            <SectionTitle>Loading</SectionTitle>
-            <p className="text-sm text-fg-secondary">Checking authentication status…</p>
-          </SectionCard>
-        </div>
-      </main>
-    );
-  }
+  const qrCodeModal = (
+    <QrCodeModal
+      open={qrModal.open}
+      title={qrModal.title}
+      subtitle={qrModal.subtitle}
+      secret={qrModal.secret}
+      imageDataUrl={qrImageDataUrl}
+      busy={qrImageBusy}
+      error={qrImageError}
+      onClose={closeQrModal}
+    />
+  );
+
+  if (authStatus.loading) return <AuthLoadingScreen />;
 
   if (authStatus.setup_required) {
     return (
-      <main className="min-h-screen p-4 text-fg md:p-6">
-        <div className="mx-auto flex min-h-[70vh] w-full min-w-0 max-w-lg items-center justify-center">
-          <SectionCard className="w-full space-y-4">
-            <SectionTitle>Initial Admin Setup</SectionTitle>
-            <p className="text-sm text-fg-secondary">Create the first admin account to secure Optimizarr. Dual-factor authentication is optional and can be skipped.</p>
-            <form className="space-y-3" onSubmit={handleBootstrapSubmit}>
-              <FormField label="Setup Token" hint="Use OPTIMIZARR_BOOTSTRAP_TOKEN or the one-time token printed in the server logs.">
-                <TextInput
-                  type="password"
-                  value={setupForm.bootstrapToken}
-                  onChange={(event) => setSetupForm((prev) => ({ ...prev, bootstrapToken: event.target.value }))}
-                  autoComplete="off"
-                />
-              </FormField>
-              <FormField label="Admin Username">
-                <TextInput
-                  value={setupForm.username}
-                  onChange={(event) => setSetupForm((prev) => ({ ...prev, username: event.target.value }))}
-                  autoComplete="username"
-                />
-              </FormField>
-              <FormField label="Password" hint="Minimum 12 characters.">
-                <TextInput
-                  type="password"
-                  value={setupForm.password}
-                  onChange={(event) => setSetupForm((prev) => ({ ...prev, password: event.target.value }))}
-                  autoComplete="new-password"
-                />
-              </FormField>
-              <FormField label="Confirm Password">
-                <TextInput
-                  type="password"
-                  value={setupForm.confirmPassword}
-                  onChange={(event) => setSetupForm((prev) => ({ ...prev, confirmPassword: event.target.value }))}
-                  autoComplete="new-password"
-                />
-              </FormField>
-              <label className="flex items-center gap-2 text-sm text-fg">
-                <input
-                  type="checkbox"
-                  checked={setupForm.enableTwoFactor}
-                  onChange={(event) => setSetupForm((prev) => ({ ...prev, enableTwoFactor: event.target.checked }))}
-                />
-                Enable dual-factor authentication (TOTP)
-              </label>
-              {setupForm.enableTwoFactor && (
-                <div className="space-y-3 rounded-xl border border-line bg-sunken p-3">
-                  <div className="flex flex-wrap gap-2">
-                    <Btn variant="secondary" onClick={handleGenerateSetupSecret} disabled={setupSecretBusy} type="button">
-                      {setupSecretBusy ? 'Generating…' : 'Generate 2FA Secret'}
-                    </Btn>
-                    <Btn variant="primary" onClick={openSetupQrCode} disabled={setupSecretBusy} type="button">
-                      {setupSecretBusy ? 'Generating…' : 'Use QR Code'}
-                    </Btn>
-                  </div>
-                  <FormField label="TOTP Secret" hint="Add this secret in your authenticator app.">
-                    <TextInput
-                      value={setupForm.totpSecret}
-                      onChange={(event) => setSetupForm((prev) => ({ ...prev, totpSecret: event.target.value, totpUri: '' }))}
-                    />
-                  </FormField>
-                  <FormField label="Current 2FA Code" hint="Enter the 6-digit code from your authenticator app.">
-                    <TextInput
-                      value={setupForm.totpCode}
-                      onChange={(event) => setSetupForm((prev) => ({ ...prev, totpCode: event.target.value }))}
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
-                    />
-                  </FormField>
-                </div>
-              )}
-              {setupError && <p role="alert" className="text-sm text-danger">{setupError}</p>}
-              <Btn variant="primary" size="lg" className="w-full" disabled={setupBusy} type="submit">
-                {setupBusy ? 'Creating Admin…' : 'Create Admin Account'}
-              </Btn>
-            </form>
-            <Modal open={qrModal.open} onClose={closeQrModal} title={qrModal.title}>
-              <div className="space-y-3">
-                {qrModal.subtitle && <p className="text-xs text-fg-secondary">{qrModal.subtitle}</p>}
-                <div className="rounded-xl border border-line bg-sunken p-3">
-                  {qrImageBusy && <p className="text-xs text-fg-muted">Rendering QR code…</p>}
-                  {!qrImageBusy && qrImageDataUrl && (
-                    <img src={qrImageDataUrl} alt="Authenticator setup QR code" className="mx-auto h-64 w-64 rounded-md bg-white p-2" />
-                  )}
-                  {qrImageError && <p className="text-xs text-danger">{qrImageError}</p>}
-                </div>
-                <FormField label="Manual Secret (fallback)">
-                  <TextInput readOnly value={qrModal.secret} />
-                </FormField>
-              </div>
-            </Modal>
-          </SectionCard>
-        </div>
-      </main>
+      <>
+        <SetupScreen
+          form={setupForm}
+          setForm={setSetupForm}
+          busy={setupBusy}
+          secretBusy={setupSecretBusy}
+          error={setupError}
+          onSubmit={handleBootstrapSubmit}
+          onGenerateSecret={handleGenerateSetupSecret}
+          onShowQrCode={openSetupQrCode}
+        />
+        {qrCodeModal}
+      </>
     );
   }
 
   if (!authStatus.authenticated) {
     return (
-      <main className="min-h-screen p-4 text-fg md:p-6">
-        <div className="mx-auto flex min-h-[70vh] w-full min-w-0 max-w-md items-center justify-center">
-          <SectionCard className="w-full space-y-4">
-            <SectionTitle>Login</SectionTitle>
-            <form className="space-y-3" onSubmit={handleLoginSubmit}>
-              <FormField label="Username">
-                <TextInput
-                  value={loginForm.username}
-                  onChange={(event) => setLoginForm((prev) => ({ ...prev, username: event.target.value }))}
-                  autoComplete="username"
-                />
-              </FormField>
-              <FormField label="Password">
-                <TextInput
-                  type="password"
-                  value={loginForm.password}
-                  onChange={(event) => setLoginForm((prev) => ({ ...prev, password: event.target.value }))}
-                  autoComplete="current-password"
-                />
-              </FormField>
-              {authStatus.two_factor_enabled && (
-                <>
-                  <FormField label="2FA Code">
-                    <TextInput
-                      value={loginForm.otpCode}
-                      onChange={(event) => setLoginForm((prev) => ({ ...prev, otpCode: event.target.value }))}
-                      inputMode="numeric"
-                    />
-                  </FormField>
-                  <p className="text-xs text-fg-muted">
-                    2FA is enabled for this account, so a valid 6-digit authenticator code is required.
-                  </p>
-                </>
-              )}
-              {loginError && <p role="alert" className="text-sm text-danger">{loginError}</p>}
-              <Btn variant="primary" size="lg" className="w-full" disabled={loginBusy} type="submit">
-                {loginBusy ? 'Signing In…' : 'Sign In'}
-              </Btn>
-            </form>
-          </SectionCard>
-        </div>
-      </main>
+      <LoginScreen
+        form={loginForm}
+        setForm={setLoginForm}
+        twoFactorEnabled={authStatus.two_factor_enabled}
+        busy={loginBusy}
+        error={loginError}
+        onSubmit={handleLoginSubmit}
+      />
     );
   }
 
   if (!initialDataLoaded) {
     return (
-      <main className="min-h-screen p-4 text-fg md:p-6">
-        <div className="mx-auto flex min-h-[70vh] w-full min-w-0 max-w-md items-center justify-center">
-          <SectionCard className="w-full space-y-4">
-            <SectionTitle>Loading Workspace</SectionTitle>
-            {!initialDataError ? (
-              <p className="text-sm text-fg-secondary">Loading dashboard, queue, libraries, and settings...</p>
-            ) : (
-              <>
-                <p className="text-sm text-danger">{initialDataError}</p>
-                <div className="flex flex-wrap gap-2">
-                  <Btn
-                    variant="primary"
-                    onClick={async () => {
-                      setInitialDataError(null);
-                      const [dataOk, librariesOk] = await Promise.all([
-                        refreshAll({ showToast: false, markRefreshing: false }),
-                        refreshLibrariesAndProfiles({ showToast: false }),
-                      ]);
-                      if (dataOk && librariesOk) setInitialDataLoaded(true);
-                      else setInitialDataError('Could not load the Optimizarr workspace. Check that the API is reachable and try again.');
-                    }}
-                  >
-                    Retry
-                  </Btn>
-                  <Btn variant="secondary" onClick={handleLogout}>
-                    Logout
-                  </Btn>
-                </div>
-              </>
-            )}
-          </SectionCard>
-        </div>
-      </main>
+      <WorkspaceLoadingScreen
+        error={initialDataError}
+        onRetry={handleInitialDataRetry}
+        onLogout={handleLogout}
+      />
     );
   }
 
@@ -2080,701 +1915,71 @@ export default function App() {
       >
         {/* ── Dashboard ──────────────────────────────────────────────────────── */}
         {activePage === 'dashboard' && (
-          <section className="animate-fade-in space-y-5">
-            <SectionCard className={`border-l-4 ${
-              dashboardStatus.tone === 'paused'
-                ? 'border-l-warning'
-                : dashboardStatus.tone === 'working'
-                  ? 'border-l-accent'
-                  : dashboardStatus.tone === 'setup'
-                    ? 'border-l-info'
-                    : 'border-l-success'
-            }`}>
-              <div className="relative flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <p className="text-xs font-semibold uppercase tracking-wide text-fg-muted">Operational status</p>
-                  <p className="mt-1 text-lg font-semibold text-fg">{dashboardStatus.title}</p>
-                  <p className="mt-1 text-sm text-fg-muted">{dashboardStatus.detail}</p>
-                </div>
-                {queuePaused ? (
-                  <Btn variant="success" onClick={() => handleQueueAction('resume')}>Resume New Jobs</Btn>
-                ) : (
-                  <Btn variant="secondary" onClick={() => navigate(dashboardStatus.action)}>
-                    {dashboardStatus.action === 'jobs' ? 'View Queue' : libraries.length === 0 ? 'Add Library' : 'Manage Libraries'}
-                  </Btn>
-                )}
-              </div>
-            </SectionCard>
-
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-6">
-              <StatCard label="GPU" value={formatGpuPercent(metrics)} />
-              <StatCard label="CPU" value={`${metrics?.cpu_percent ?? 0}%`} />
-              <StatCard label="RAM" value={`${metrics?.ram_percent ?? 0}%`} />
-              <StatCard label="Active Jobs" value={metrics?.active_jobs ?? 0} />
-              <StatCard label="Queue" value={queueCount} />
-              <StatCard label="Libraries" value={libraries.length} />
-            </div>
-
-            <SectionCard>
-              <SectionTitle>Library Status</SectionTitle>
-              <div className="space-y-2">
-                {libraryRuntimeStates.length === 0 && (
-                  <div className="rounded-xl border border-dashed border-line bg-sunken px-4 py-8 text-center">
-                    <p className="text-sm font-medium text-fg-secondary">No libraries configured yet.</p>
-                    <p className="mt-1 text-xs text-fg-muted">Add a movie or TV library to begin discovering eligible media.</p>
-                    <Btn className="mt-4" size="sm" onClick={() => navigate('libraries')}>Add Library</Btn>
-                  </div>
-                )}
-                {libraryRuntimeStates.map(({ library, state, queue }) => (
-                  <div key={library.id} className="flex flex-col gap-3 rounded-lg border border-line bg-sunken px-4 py-3 transition-colors duration-150 hover:border-line sm:flex-row sm:items-center sm:justify-between">
-                    <div className="min-w-0">
-                      <p className="font-medium text-accent">{library.name}</p>
-                      <p className="mt-0.5 truncate text-xs text-fg-muted" title={library.path}>{library.path}</p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 sm:justify-end">
-                      <div className="mr-1 sm:text-right">
-                        <p className="text-sm text-fg-secondary">{state}</p>
-                        <p className="mt-0.5 text-xs text-fg-muted">Queue: {queue}</p>
-                      </div>
-                      <Btn size="sm" variant="secondary" disabled={Boolean(library.scanning)} onClick={() => handleLibraryScan(library.id)}>
-                        {library.scanning ? 'Scanning…' : 'Scan'}
-                      </Btn>
-                      <Btn size="sm" variant="secondary" onClick={() => { setSelectedLibraryId(library.id); navigate('libraries'); }}>Edit</Btn>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </SectionCard>
-          </section>
+          <DashboardPage
+            status={dashboardStatus}
+            metrics={metrics}
+            queuePaused={queuePaused}
+            queueCount={queueCount}
+            libraries={libraries}
+            libraryRuntimeStates={libraryRuntimeStates}
+            onResumeQueue={() => handleQueueAction('resume')}
+            onNavigate={navigate}
+            onScanLibrary={handleLibraryScan}
+            onEditLibrary={(libraryId) => { setSelectedLibraryId(libraryId); navigate('libraries'); }}
+          />
         )}
 
         {/* ── Libraries ──────────────────────────────────────────────────────── */}
         {activePage === 'libraries' && (
-          <section className="min-w-0 animate-fade-in grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]">
-
-            {/* Left: list + add form */}
-            <div className="min-w-0 space-y-4">
-              <SectionCard>
-                <SectionTitle>Add Library</SectionTitle>
-                <div className="grid gap-3 md:grid-cols-2">
-                  <FormField label="Name" error={libraryFormErrors.name} span2>
-                    <TextInput
-                      type="text"
-                      value={libraryDraft.name}
-                      onChange={(e) => setLibraryDraft((prev) => ({ ...prev, name: e.target.value }))}
-                      placeholder="My Movies"
-                    />
-                  </FormField>
-                  <FormField label="Path" error={libraryFormErrors.path} span2>
-                    <div className="flex gap-2">
-                      <TextInput
-                        type="text"
-                        value={libraryDraft.path}
-                        onChange={(e) => setLibraryDraft((prev) => ({ ...prev, path: e.target.value }))}
-                        placeholder="/data/movies"
-                      />
-                      <button
-                        type="button"
-                        title="Browse directories"
-                        aria-label="Browse for new library path"
-                        className="shrink-0 rounded-lg border border-line bg-raised px-3 py-2 text-fg-secondary hover:bg-raised-hover hover:text-accent transition-colors"
-                        onClick={() => openDirBrowser('new', libraryDraft.path)}
-                      >
-                        <svg className="h-4 w-4" fill="currentColor" viewBox="0 0 20 20"><path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z"/></svg>
-                      </button>
-                    </div>
-                  </FormField>
-                  <div className="md:col-span-2">
-                    <Toggle
-                      checked={libraryDraft.enabled}
-                      onChange={(e) => setLibraryDraft((prev) => ({ ...prev, enabled: e.target.checked }))}
-                      label="Enabled"
-                    />
-                  </div>
-                </div>
-                <Btn variant="primary" className="mt-4" disabled={savingLibrary} onClick={handleCreateLibrary}>
-                  {savingLibrary ? 'Adding…' : 'Add Library'}
-                </Btn>
-              </SectionCard>
-
-              <SectionCard>
-                <SectionTitle>Libraries</SectionTitle>
-                <div className="space-y-2">
-                  {libraries.map((library) => (
-                    <div
-                      key={library.id}
-                      className={`rounded-lg border p-3 transition-colors ${
-                        selectedLibraryId === library.id
-                          ? 'border-accent-line bg-accent-soft'
-                          : 'border-line bg-sunken hover:border-line'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <button type="button" className="min-w-0 flex-1 text-left" onClick={() => selectLibrary(library.id)}>
-                          <p className="font-medium text-accent truncate">{library.name}</p>
-                          <p className="mt-0.5 text-xs text-fg-muted truncate">{library.path}</p>
-                          <p className="mt-0.5 text-xs text-fg-muted">Queue: {libraryQueueCount(library, jobs, downloadJobs)}</p>
-                        </button>
-                        <div className="flex shrink-0 items-center gap-2">
-                          <Toggle
-                            ariaLabel={`${library.enabled ? 'Disable' : 'Enable'} ${library.name}`}
-                            checked={library.enabled}
-                            onChange={(e) => handleLibraryToggle(library.id, e.target.checked)}
-                          />
-                          <Btn size="sm" variant="secondary" disabled={Boolean(library.scanning)} onClick={() => handleLibraryScan(library.id)}>
-                            {library.scanning ? 'Scanning…' : 'Scan'}
-                          </Btn>
-                          <Btn size="sm" variant="danger" disabled={deletingLibraryId === library.id} onClick={() => handleDeleteLibrary(library.id)}>
-                            {deletingLibraryId === library.id ? 'Deleting…' : 'Delete'}
-                          </Btn>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </SectionCard>
-            </div>
-
-            {/* Right: profile editor */}
-            <SectionCard>
-              {!selectedLibrary || !profileDraft ? (
-                <p className="text-sm text-fg-muted">Select a library to edit its encoding profile.</p>
-              ) : (
-                <div className="space-y-5">
-                  {hasUnsavedLibraryChanges && (
-                    <div role="status" className="sticky top-15 z-20 flex flex-col gap-3 rounded-control border border-warning-line bg-raised px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-                      <div>
-                        <p className="text-sm font-semibold text-warning">Unsaved library changes</p>
-                        <p className="text-xs text-warning">
-                          {libraryDetailsDirty && libraryProfileDirty
-                            ? 'Library details and profile settings have changed.'
-                            : libraryDetailsDirty
-                              ? 'Library details have changed.'
-                              : 'Profile settings have changed.'}
-                        </p>
-                      </div>
-                      <Btn variant="secondary" size="sm" onClick={discardSelectedLibraryChanges}>Discard</Btn>
-                    </div>
-                  )}
-                  <div className="rounded-xl border border-accent-line bg-accent-soft p-4">
-                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <p className="text-sm font-semibold text-accent">Profile behavior</p>
-                        <p className="text-xs text-fg-muted">A preview of how Optimizarr will handle this library.</p>
-                      </div>
-                      <span className={`rounded-full border px-2.5 py-1 text-xs font-medium ${
-                        selectedLibrary.enabled
-                          ? 'border-success-line bg-success-soft text-success'
-                          : 'border-line-strong bg-panel text-fg-muted'
-                      }`}
-                      >
-                        {selectedLibrary.enabled ? 'Active' : 'Library paused'}
-                      </span>
-                    </div>
-                    <dl className="grid gap-2 sm:grid-cols-2">
-                      {libraryProfileOverview.items.map((item) => (
-                        <div key={item.label} className="rounded-lg border border-line bg-sunken px-3 py-2">
-                          <dt className="text-label font-semibold uppercase tracking-wider text-fg-muted">{item.label}</dt>
-                          <dd className="mt-0.5 text-sm text-fg">{item.value}</dd>
-                        </div>
-                      ))}
-                    </dl>
-                    {libraryProfileOverview.warnings.length > 0 && (
-                      <div className="mt-3 space-y-2" role="alert">
-                        {libraryProfileOverview.warnings.map((warning) => (
-                          <p key={warning} className="rounded-lg border border-warning-line bg-warning-soft px-3 py-2 text-xs text-warning">
-                            {warning} Configure the integration in Settings.
-                          </p>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                  <CollapsibleSection
-                    title="Library Details"
-                    open={profileSectionsOpen.details}
-                    onToggle={() => setProfileSectionsOpen((prev) => ({ ...prev, details: !prev.details }))}
-                  >
-                    <div className="space-y-3">
-                      <FormField label="Name">
-                        <TextInput
-                          type="text"
-                          value={selectedLibrary.name}
-                          onChange={(e) => setLibraries((prev) => prev.map((lib) => lib.id === selectedLibrary.id ? { ...lib, name: e.target.value } : lib))}
-                        />
-                      </FormField>
-                      <FormField label="Path">
-                        <div className="flex gap-2">
-                          <TextInput
-                            type="text"
-                            value={selectedLibrary.path}
-                            onChange={(e) => setLibraries((prev) => prev.map((lib) => lib.id === selectedLibrary.id ? { ...lib, path: e.target.value } : lib))}
-                          />
-                          <button
-                            type="button"
-                            title="Browse directories"
-                            aria-label={`Browse for ${selectedLibrary.name} library path`}
-                            className="shrink-0 rounded-lg border border-line bg-raised px-3 py-2 text-fg-secondary hover:bg-raised-hover hover:text-accent transition-colors"
-                            onClick={() => openDirBrowser(selectedLibrary.id, selectedLibrary.path)}
-                          >
-                            <svg className="h-4 w-4" fill="currentColor" viewBox="0 0 20 20"><path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z"/></svg>
-                          </button>
-                        </div>
-                      </FormField>
-                      <p className="text-xs text-fg-muted">
-                        Status: <span className="text-fg">{libraryRuntimeStates.find((item) => item.library.id === selectedLibrary.id)?.state}</span>
-                      </p>
-                      <div className="flex flex-wrap gap-2">
-                        <Btn variant="primary" disabled={savingLibrary || !libraryDetailsDirty} onClick={handleSaveLibraryDetails}>
-                          {savingLibrary ? 'Saving…' : 'Save Details'}
-                        </Btn>
-                        <Btn variant="danger" disabled={deletingLibraryId === selectedLibrary.id} onClick={() => handleDeleteLibrary(selectedLibrary.id)}>
-                          {deletingLibraryId === selectedLibrary.id ? 'Deleting…' : 'Delete Library'}
-                        </Btn>
-                      </div>
-                    </div>
-                  </CollapsibleSection>
-
-                  <CollapsibleSection
-                    title="Encoding Profile"
-                    open={profileSectionsOpen.processing}
-                    onToggle={() => setProfileSectionsOpen((prev) => ({ ...prev, processing: !prev.processing }))}
-                    divider
-                  >
-                    <FormField label="Quality Preset" hint="Start with a preset, then fine-tune below.">
-                      <SelectInput
-                        value={selectedPreset}
-                        onChange={(e) => {
-                          const presetKey = e.target.value;
-                          setSelectedPreset(presetKey);
-                          const preset = QUALITY_PRESETS[presetKey];
-                          if (preset) setProfileDraft((prev) => ({ ...prev, ...preset.profile }));
-                        }}
-                      >
-                        {Object.entries(QUALITY_PRESETS).map(([key, value]) => (
-                          <option key={key} value={key}>{value.label}</option>
-                        ))}
-                      </SelectInput>
-                    </FormField>
-                  
-
-                  <div className="grid gap-4 md:grid-cols-2">
-                    {/* Library enabled */}
-                    <div className="rounded-lg border border-line bg-sunken p-3">
-                      <p className="mb-2 text-sm font-medium text-fg">Library Enabled</p>
-                      <p className="mb-3 text-xs text-fg-muted">Disable to pause optimization for this library.</p>
-                      <Toggle
-                        ariaLabel={`Enable ${selectedLibrary.name}`}
-                        checked={selectedLibrary.enabled}
-                        onChange={(e) => handleLibraryToggle(selectedLibrary.id, e.target.checked)}
-                        label={selectedLibrary.enabled ? 'Enabled' : 'Disabled'}
-                      />
-                    </div>
-
-                    {/* HDR only */}
-                    <div className="rounded-lg border border-line bg-sunken p-3">
-                      <p className="mb-2 text-sm font-medium text-fg">HDR Only</p>
-                      <p className="mb-3 text-xs text-fg-muted">Only process HDR media in this library.</p>
-                      <Toggle
-                        ariaLabel="Only process HDR media"
-                        checked={profileDraft.hdr_only}
-                        onChange={(e) => setProfileDraft((prev) => ({ ...prev, hdr_only: e.target.checked }))}
-                        label={profileDraft.hdr_only ? 'Enabled' : 'Disabled'}
-                      />
-                    </div>
-
-                    {/* Tone map HDR */}
-                    <div className="rounded-lg border border-line bg-sunken p-3 md:col-span-2">
-                      <p className="mb-2 text-sm font-medium text-fg">Tone Map HDR to SDR</p>
-                      <p className="mb-3 text-xs text-fg-muted">Strip HDR metadata and convert to SDR during encoding. Reduces playback stutters on SDR devices.</p>
-                      <Toggle
-                        ariaLabel="Tone-map HDR to SDR"
-                        checked={profileDraft.tone_map_hdr}
-                        onChange={(e) => setProfileDraft((prev) => ({ ...prev, tone_map_hdr: e.target.checked }))}
-                        label={profileDraft.tone_map_hdr ? 'Enabled' : 'Disabled'}
-                      />
-                    </div>
-
-                    {/* Target resolution */}
-                    <FormField label="Target Resolution" hint="Output height. 1080p is recommended for mixed libraries." error={profileErrors.target_resolution} span2>
-                      <SelectInput
-                        value={targetResolutionCustom ? 'custom' : String(profileDraft.target_resolution)}
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          if (v === 'custom') {
-                            setTargetResolutionCustom(true);
-                            return;
-                          }
-                          setTargetResolutionCustom(false);
-                          setProfileDraft((prev) => ({ ...prev, target_resolution: Number(v) }));
-                        }}
-                      >
-                        <option value="2160">2160p (4K)</option>
-                        <option value="1440">1440p</option>
-                        <option value="1080">1080p</option>
-                        <option value="720">720p</option>
-                        <option value="custom">Custom</option>
-                      </SelectInput>
-                      {targetResolutionCustom && (
-                        <TextInput type="number" min={1} value={profileDraft.target_resolution} onChange={(e) => setProfileDraft((prev) => ({ ...prev, target_resolution: parseNumberInput(e.target.value) }))} className="mt-2" />
-                      )}
-                    </FormField>
-
-                    {/* Minimum source resolution */}
-                    <FormField label="Minimum Source Resolution" hint="Only queue sources at or above this height." error={profileErrors.minimum_source_resolution} span2>
-                      <SelectInput
-                        value={minimumResolutionCustom ? 'custom' : String(profileDraft.minimum_source_resolution)}
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          if (v === 'custom') {
-                            setMinimumResolutionCustom(true);
-                            return;
-                          }
-                          setMinimumResolutionCustom(false);
-                          setProfileDraft((prev) => ({ ...prev, minimum_source_resolution: Number(v) }));
-                        }}
-                      >
-                        <option value="2160">2160p (4K)</option>
-                        <option value="1440">1440p</option>
-                        <option value="1080">1080p</option>
-                        <option value="custom">Custom</option>
-                      </SelectInput>
-                      {minimumResolutionCustom && (
-                        <TextInput type="number" min={1} value={profileDraft.minimum_source_resolution} onChange={(e) => setProfileDraft((prev) => ({ ...prev, minimum_source_resolution: parseNumberInput(e.target.value) }))} className="mt-2" />
-                      )}
-                    </FormField>
-
-                    {/* Codec */}
-                    <FormField label="Codec">
-                      <SelectInput
-                        value={profileDraft.codec}
-                        onChange={(e) => setProfileDraft((prev) => {
-                          const nextCodec = e.target.value;
-                          const available = availableEncodersByCodec[nextCodec] ?? [];
-                          const preferred = available.includes(prev.preferred_video_encoder) ? prev.preferred_video_encoder : 'auto';
-                          const availableFallbacks = getAvailableDownloadFallbackCodecs(prev.download_codec, nextCodec);
-                          const nextDownloadFallback = availableFallbacks.includes(prev.download_fallback_codec) ? prev.download_fallback_codec : null;
-                          return {
-                            ...prev,
-                            codec: nextCodec,
-                            preferred_video_encoder: preferred,
-                            download_fallback_codec: nextDownloadFallback,
-                          };
-                        })}
-                      >
-                        <option value="h264">H.264</option>
-                        <option value="hevc">HEVC</option>
-                        <option value="av1">AV1</option>
-                      </SelectInput>
-                    </FormField>
-
-                    {/* Preferred encoder */}
-                    <FormField label="Preferred Encoder" hint="Pick a detected encoder, or Auto for best available.">
-                      <SelectInput
-                        value={profileDraft.preferred_video_encoder ?? 'auto'}
-                        onChange={(e) => setProfileDraft((prev) => ({ ...prev, preferred_video_encoder: e.target.value }))}
-                      >
-                        <option value="auto">Auto</option>
-                        {(availableEncodersByCodec[profileDraft.codec] ?? []).map((encoderName) => (
-                          <option key={encoderName} value={encoderName}>{encoderName}</option>
-                        ))}
-                      </SelectInput>
-                    </FormField>
-
-                    {/* AV1 fallback */}
-                    <FormField label="AV1 Fallback Codec" hint="Used when AV1 is not available on your hardware." error={profileErrors.av1_fallback_codec}>
-                      <SelectInput
-                        value={profileDraft.av1_fallback_codec}
-                        onChange={(e) => setProfileDraft((prev) => ({ ...prev, av1_fallback_codec: e.target.value }))}
-                      >
-                        <option value="hevc">HEVC</option>
-                        <option value="h264">H.264</option>
-                      </SelectInput>
-                    </FormField>
-
-                    {/* Bitrate mode */}
-                    <div className="rounded-lg border border-line bg-sunken p-3 md:col-span-2">
-                      <p className="mb-1 text-sm font-medium text-fg">Bitrate Mode</p>
-                      <p className="mb-3 text-xs text-fg-muted">CRF targets visual quality. CBR targets a fixed bitrate.</p>
-                      <div className="flex gap-5 text-sm">
-                        <label className="flex cursor-pointer items-center gap-2">
-                          <input
-                            type="radio"
-                            name="bitrate-mode"
-                            checked={profileDraft.bitrate_mode === 'vbr_crf'}
-                            onChange={() => setProfileDraft((prev) => ({
-                              ...prev,
-                              bitrate_mode: 'vbr_crf',
-                              crf: Number.isInteger(prev.crf) ? prev.crf : 23,
-                            }))}
-                          />
-                          <span className="text-fg">CRF (quality target)</span>
-                        </label>
-                        <label className="flex cursor-pointer items-center gap-2">
-                          <input type="radio" name="bitrate-mode" checked={profileDraft.bitrate_mode === 'cbr'} onChange={() => setProfileDraft((prev) => ({ ...prev, bitrate_mode: 'cbr' }))} />
-                          <span className="text-fg">CBR (size target)</span>
-                        </label>
-                      </div>
-                    </div>
-
-                    {/* CRF */}
-                    {profileDraft.bitrate_mode === 'vbr_crf' && (
-                      <FormField label={`CRF (${profileDraft.crf ?? 23})`} hint="Range 18–30. Lower = better quality / larger files." error={profileErrors.crf} span2>
-                        <input type="range" min={18} max={30} value={profileDraft.crf ?? 23} onChange={(e) => setProfileDraft((prev) => ({ ...prev, crf: parseNumberInput(e.target.value) }))} className="w-full" />
-                        <TextInput type="number" min={18} max={30} value={profileDraft.crf ?? 23} onChange={(e) => setProfileDraft((prev) => ({ ...prev, crf: parseNumberInput(e.target.value) }))} className="mt-2" />
-                      </FormField>
-                    )}
-
-                    {/* CBR bitrate */}
-                    {profileDraft.bitrate_mode === 'cbr' && (
-                      <FormField label={`Bitrate (${profileDraft.bitrate_mbps ?? 1} Mbps)`} error={profileErrors.bitrate_mbps} span2>
-                        <input type="range" min={1} max={40} value={profileDraft.bitrate_mbps ?? 1} onChange={(e) => setProfileDraft((prev) => ({ ...prev, bitrate_mbps: parseNumberInput(e.target.value) }))} className="w-full" />
-                        <TextInput type="number" min={1} value={profileDraft.bitrate_mbps ?? ''} onChange={(e) => setProfileDraft((prev) => ({ ...prev, bitrate_mbps: parseNumberInput(e.target.value) }))} className="mt-2" />
-                      </FormField>
-                    )}
-
-                    {/* Speed preset */}
-                    <FormField label="Speed Preset" hint="Slow = best compression. Fast = quickest encode.">
-                      <SelectInput value={profileDraft.speed_preset} onChange={(e) => setProfileDraft((prev) => ({ ...prev, speed_preset: e.target.value }))}>
-                        <option value="slow">Slow</option>
-                        <option value="medium">Medium</option>
-                        <option value="fast">Fast</option>
-                      </SelectInput>
-                    </FormField>
-
-                    {/* Container */}
-                    <FormField label="Container">
-                      <SelectInput value={profileDraft.container} onChange={(e) => setProfileDraft((prev) => ({ ...prev, container: e.target.value }))}>
-                        <option value="mkv">MKV</option>
-                        <option value="mp4">MP4</option>
-                      </SelectInput>
-                    </FormField>
-
-                    {/* Audio */}
-                    <FormField label="Audio Mode">
-                      <SelectInput value={profileDraft.audio_mode} onChange={(e) => setProfileDraft((prev) => ({ ...prev, audio_mode: e.target.value }))}>
-                        <option value="copy">Copy (passthrough)</option>
-                        <option value="aac">AAC</option>
-                        <option value="ac3">AC3</option>
-                        <option value="eac3">EAC3</option>
-                      </SelectInput>
-                    </FormField>
-
-                    <FormField
-                      label="Audio Language"
-                      hint={profileDraft.audio_language
-                        ? 'Encodes keep the track in this language, and a file without one is not encoded. Downloads skip releases in another language only; multi-language releases are fine.'
-                        : 'Encodes keep whichever track the file marks as default, whatever its language.'}
-                    >
-                      <SelectInput value={profileDraft.audio_language ?? ''} onChange={(e) => setProfileDraft((prev) => ({ ...prev, audio_language: e.target.value }))}>
-                        {AUDIO_LANGUAGE_OPTIONS.map((option) => (
-                          <option key={option.value} value={option.value}>{option.label}</option>
-                        ))}
-                      </SelectInput>
-                    </FormField>
-
-                    {/* Max workers */}
-                    <FormField label={`Max Workers (${profileDraft.max_workers})`} hint="Per-library concurrent encoding worker cap." error={profileErrors.max_workers}>
-                      <input type="range" min={1} max={10} value={profileDraft.max_workers} onChange={(e) => setProfileDraft((prev) => ({ ...prev, max_workers: parseNumberInput(e.target.value) }))} className="w-full" />
-                    </FormField>
-
-                    {/* Schedule */}
-                    <div className="rounded-lg border border-line bg-sunken p-3 md:col-span-2">
-                      <p className="mb-1 text-sm font-medium text-fg">Scheduled Run Window</p>
-                      <p className="mb-3 text-xs text-fg-muted">Restrict this library to run only within a set time window. End hour is exclusive (runs up to, but not including, end hour). Disable to run all day.</p>
-                      <Toggle
-                        checked={profileDraft.schedule_enabled !== false}
-                        onChange={(e) => setProfileDraft((prev) => ({ ...prev, schedule_enabled: e.target.checked }))}
-                        label="Enable Schedule Window"
-                      />
-                    </div>
-
-                    {profileDraft.schedule_enabled !== false && (
-                      <>
-                        <FormField label="Schedule Start" error={profileErrors.schedule_start_hour}>
-                          <TextInput type="time" step={3600} value={formatHour(profileDraft.schedule_start_hour)} onChange={(e) => setProfileDraft((prev) => ({ ...prev, schedule_start_hour: parseHour(e.target.value) }))} />
-                        </FormField>
-                        <FormField label="Schedule End" error={profileErrors.schedule_end_hour}>
-                          <TextInput type="time" step={3600} value={formatHour(profileDraft.schedule_end_hour)} onChange={(e) => setProfileDraft((prev) => ({ ...prev, schedule_end_hour: parseHour(e.target.value) }))} />
-                        </FormField>
-                        <FormField label="When Schedule Closes" span2>
-                          <SelectInput
-                            value={profileDraft.schedule_policy ?? 'finish_current'}
-                            onChange={(e) => setProfileDraft((prev) => ({ ...prev, schedule_policy: e.target.value }))}
-                          >
-                            <option value="finish_current">Finish current job</option>
-                            <option value="pause_current">Pause current job</option>
-                          </SelectInput>
-                        </FormField>
-                      </>
-                    )}
-                  </div>
-                  </CollapsibleSection>
-
-                  <CollapsibleSection
-                    title="Output"
-                    open={profileSectionsOpen.output}
-                    onToggle={() => setProfileSectionsOpen((prev) => ({ ...prev, output: !prev.output }))}
-                    divider
-                  >
-                    <div className="grid gap-4 md:grid-cols-2">
-                      <FormField
-                        label="Output Naming"
-                        hint={(profileDraft.output_naming ?? 'source') === 'clean'
-                          ? `Drops the source's release tags. Example: Movie (2025) {tmdb-123}${resolutionSuffix(profileDraft.target_resolution)}.${profileDraft.container ?? 'mkv'}`
-                          : `Keeps the full source name. Example: Movie (2025) {tmdb-123} [WEBDL-2160p][DV HDR10]-GRP${resolutionSuffix(profileDraft.target_resolution)}.${profileDraft.container ?? 'mkv'}`}
-                        span2
-                      >
-                        <SelectInput
-                          aria-label="Output naming"
-                          value={profileDraft.output_naming ?? 'source'}
-                          onChange={(e) => setProfileDraft((prev) => ({ ...prev, output_naming: e.target.value }))}
-                        >
-                          <option value="clean">Clean: title + suffix</option>
-                          <option value="source">Keep source name + suffix</option>
-                        </SelectInput>
-                      </FormField>
-
-                      <FormField
-                        label="Output Suffix"
-                        hint="Set automatically from Target Resolution, so it always matches the output."
-                      >
-                        <p className="rounded-xl border border-line bg-sunken px-3 py-2 font-mono text-sm text-fg" aria-label="Output suffix">
-                          {resolutionSuffix(profileDraft.target_resolution)}
-                        </p>
-                      </FormField>
-
-                      <FormField label="If Output Already Exists" hint="Skip leaves the existing file alone. Rename adds -v2, -v3. Overwrite replaces it.">
-                        <SelectInput
-                          aria-label="If output already exists"
-                          value={profileDraft.output_conflict_policy ?? 'skip'}
-                          onChange={(e) => setProfileDraft((prev) => ({ ...prev, output_conflict_policy: e.target.value }))}
-                        >
-                          <option value="skip">Skip</option>
-                          <option value="rename">Rename</option>
-                          <option value="overwrite">Overwrite</option>
-                        </SelectInput>
-                      </FormField>
-                    </div>
-                  </CollapsibleSection>
-
-                  {plexSettings?.enabled && (
-                    <CollapsibleSection
-                      title="Plex Integration"
-                      open={profileSectionsOpen.plex}
-                      onToggle={() => setProfileSectionsOpen((prev) => ({ ...prev, plex: !prev.plex }))}
-                      divider
-                    >
-                      <FormField
-                        label="Plex Library Section"
-                        hint={plexLibraries.length === 0 ? 'Go to Settings → Plex Integration and click Load Sections to populate this list.' : 'Optimizarr will scan this Plex section each time a file from this library finishes encoding.'}
-                      >
-                        <SelectInput
-                          value={profileDraft.plex_library_id ?? ''}
-                          onChange={(e) => setProfileDraft((prev) => ({ ...prev, plex_library_id: e.target.value || null }))}
-                        >
-                          <option value="">— No Plex scan —</option>
-                          {plexLibraries.map((section) => (
-                            <option key={section.id} value={section.id}>
-                              {section.name} ({section.type})
-                            </option>
-                          ))}
-                        </SelectInput>
-                      </FormField>
-                    </CollapsibleSection>
-                  )}
-
-                  <CollapsibleSection
-                    title="Download Mode"
-                    open={profileSectionsOpen.download}
-                    onToggle={() => setProfileSectionsOpen((prev) => ({ ...prev, download: !prev.download }))}
-                    divider
-                  >
-                    <div className="mb-4 flex items-center justify-between rounded-lg border border-line bg-sunken px-4 py-3">
-                      <div>
-                        <p className="text-sm font-medium text-fg">Enable Download Mode</p>
-                        <p className="text-xs text-fg-muted">Search Prowlarr for a pre-encoded version before falling back to transcoding. Requires Prowlarr and a download client to be configured in Settings.</p>
-                      </div>
-                      <Toggle
-                        ariaLabel="Enable download mode"
-                        checked={profileDraft.download_enabled ?? false}
-                        onChange={(e) => setProfileDraft((prev) => ({ ...prev, download_enabled: e.target.checked }))}
-                      />
-                    </div>
-                    {profileDraft.download_enabled && (
-                      <>
-                        <FormField label="Download Codec Preference" hint="Choose the codec Optimizarr should prefer when selecting download releases. Leave it on 'Use Encode Codec' to follow the main codec setting.">
-                          <SelectInput
-                            value={profileDraft.download_codec ?? ''}
-                            onChange={(e) => {
-                              const nextDownloadCodec = e.target.value || null;
-                              setProfileDraft((prev) => {
-                                const availableFallbacks = getAvailableDownloadFallbackCodecs(nextDownloadCodec, prev.codec);
-                                const nextFallback = availableFallbacks.includes(prev.download_fallback_codec) ? prev.download_fallback_codec : null;
-                                return {
-                                  ...prev,
-                                  download_codec: nextDownloadCodec,
-                                  download_fallback_codec: nextFallback,
-                                };
-                              });
-                            }}
-                          >
-                            <option value="">{`Use Encode Codec (${CODEC_LABELS[profileDraft.codec] ?? profileDraft.codec?.toUpperCase() ?? 'Auto'})`}</option>
-                            <option value="hevc">HEVC</option>
-                            <option value="h264">H.264</option>
-                            <option value="av1">AV1</option>
-                          </SelectInput>
-                        </FormField>
-                        <FormField
-                          label="Download Fallback Codec"
-                          hint="Optional fallback when no release matches the preferred download codec. The first item is a disabled placeholder; choose 'Disabled' to turn fallback off."
-                          error={profileErrors.download_fallback_codec}
-                        >
-                          <SelectInput
-                            value={profileDraft.download_fallback_codec ?? 'none'}
-                            onChange={(e) => setProfileDraft((prev) => ({ ...prev, download_fallback_codec: e.target.value === 'none' ? null : e.target.value }))}
-                            disabled={getAvailableDownloadFallbackCodecs(profileDraft.download_codec, profileDraft.codec).length === 0}
-                          >
-                            <option value="" disabled>Select fallback codec</option>
-                            <option value="none">Disabled</option>
-                            {getAvailableDownloadFallbackCodecs(profileDraft.download_codec, profileDraft.codec).map((codecName) => (
-                              <option key={codecName} value={codecName}>
-                                {CODEC_LABELS[codecName] ?? codecName.toUpperCase()}
-                              </option>
-                            ))}
-                          </SelectInput>
-                        </FormField>
-                        <FormField label="Quality Profile" hint="Only accept releases matching this source type. 'Any' skips the quality filter and accepts whatever Prowlarr returns.">
-                          <SelectInput
-                            value={profileDraft.download_quality_profile ?? 'any'}
-                            onChange={(e) => setProfileDraft((prev) => ({ ...prev, download_quality_profile: e.target.value }))}
-                          >
-                            <option value="any">Any</option>
-                            <option value="remux">REMUX</option>
-                            <option value="web_dl">WEB-DL</option>
-                            <option value="webrip">WEBRip</option>
-                            <option value="bluray">Blu-Ray</option>
-                            <option value="hdtv">HDTV</option>
-                          </SelectInput>
-                        </FormField>
-                        <FormField label="Download Timeout (minutes)" error={profileErrors.download_timeout_minutes} hint="If no completed download is found after this many minutes, the job falls back to encoding.">
-                          <TextInput
-                            type="number"
-                            min={1}
-                            value={profileDraft.download_timeout_minutes ?? 60}
-                            onChange={(e) => setProfileDraft((prev) => ({ ...prev, download_timeout_minutes: parseNumberInput(e.target.value) }))}
-                          />
-                        </FormField>
-                      </>
-                    )}
-                  </CollapsibleSection>
-
-                  <Btn variant="primary" size="lg" disabled={savingProfile || !libraryProfileDirty} onClick={handleSaveLibraryProfile} className="w-full sm:w-auto">
-                    {savingProfile ? 'Saving…' : 'Save Profile'}
-                  </Btn>
-                </div>
-              )}
-            </SectionCard>
-          </section>
+          <LibrariesPage
+            libraries={libraries}
+            jobs={jobs}
+            downloadJobs={downloadJobs}
+            selectedLibraryId={selectedLibraryId}
+            libraryDraft={libraryDraft}
+            setLibraryDraft={setLibraryDraft}
+            libraryFormErrors={libraryFormErrors}
+            savingLibrary={savingLibrary}
+            deletingLibraryId={deletingLibraryId}
+            onCreateLibrary={handleCreateLibrary}
+            onSelectLibrary={selectLibrary}
+            onToggleLibrary={handleLibraryToggle}
+            onScanLibrary={handleLibraryScan}
+            onDeleteLibrary={handleDeleteLibrary}
+            onBrowse={openDirBrowser}
+          >
+            <LibraryProfileEditor
+              selectedLibrary={selectedLibrary}
+              setLibraries={setLibraries}
+              runtimeState={libraryRuntimeStates.find((item) => item.library.id === selectedLibraryId)?.state}
+              profileDraft={profileDraft}
+              setProfileDraft={setProfileDraft}
+              profileErrors={profileErrors}
+              profileOverview={libraryProfileOverview}
+              detailsDirty={libraryDetailsDirty}
+              profileDirty={libraryProfileDirty}
+              savingLibrary={savingLibrary}
+              savingProfile={savingProfile}
+              deletingLibraryId={deletingLibraryId}
+              selectedPreset={selectedPreset}
+              setSelectedPreset={setSelectedPreset}
+              targetResolutionCustom={targetResolutionCustom}
+              setTargetResolutionCustom={setTargetResolutionCustom}
+              minimumResolutionCustom={minimumResolutionCustom}
+              setMinimumResolutionCustom={setMinimumResolutionCustom}
+              sectionsOpen={profileSectionsOpen}
+              setSectionsOpen={setProfileSectionsOpen}
+              availableEncodersByCodec={availableEncodersByCodec}
+              plexSettings={plexSettings}
+              plexLibraries={plexLibraries}
+              onToggleLibrary={handleLibraryToggle}
+              onDeleteLibrary={handleDeleteLibrary}
+              onSaveDetails={handleSaveLibraryDetails}
+              onSaveProfile={handleSaveLibraryProfile}
+              onDiscardChanges={discardSelectedLibraryChanges}
+              onBrowse={openDirBrowser}
+            />
+          </LibrariesPage>
         )}
 
         {/* ── Jobs ───────────────────────────────────────────────────────────── */}
@@ -2806,7 +2011,7 @@ export default function App() {
           />
         )}
 
-        {/* ── Settings ───────────────────────────────────────────────────────── */}
+        {/* ── Logs ───────────────────────────────────────────────────────────── */}
         {activePage === 'logs' && (
           <LogsPage
             logs={logs}
@@ -2818,6 +2023,7 @@ export default function App() {
           />
         )}
 
+        {/* ── Settings: stays mounted so unsaved edits survive ──────────────── */}
         <div className={activePage === 'settings' ? 'max-w-5xl' : 'hidden'} aria-hidden={activePage === 'settings' ? undefined : 'true'}>
           <SettingsPage
             settings={settings}
@@ -2858,21 +2064,7 @@ export default function App() {
       />
       <PinnedOperation operation={pinnedOperation} />
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
-      <Modal open={qrModal.open} onClose={closeQrModal} title={qrModal.title}>
-        <div className="space-y-3">
-          {qrModal.subtitle && <p className="text-xs text-fg-secondary">{qrModal.subtitle}</p>}
-          <div className="rounded-xl border border-line bg-sunken p-3">
-            {qrImageBusy && <p className="text-xs text-fg-muted">Rendering QR code…</p>}
-            {!qrImageBusy && qrImageDataUrl && (
-              <img src={qrImageDataUrl} alt="Authenticator setup QR code" className="mx-auto h-64 w-64 rounded-md bg-white p-2" />
-            )}
-            {qrImageError && <p className="text-xs text-danger">{qrImageError}</p>}
-          </div>
-          <FormField label="Manual Secret (fallback)">
-            <TextInput readOnly value={qrModal.secret} />
-          </FormField>
-        </div>
-      </Modal>
+      {qrCodeModal}
     </>
   );
 }
