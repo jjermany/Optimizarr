@@ -148,7 +148,10 @@ def _prowlarr_qbt_categories(db: Session) -> set[str] | None:
 
 
 def prowlarr_qbt_categories(db: Session) -> set[str] | None:
-    """Non-blank categories Prowlarr's qBittorrent client(s) assign; None when unreadable."""
+    """Non-blank categories Prowlarr's qBittorrent client(s) assign; None when unreadable.
+
+    An empty set means Prowlarr was read and its client assigns no category.
+    """
     return _prowlarr_qbt_categories(db)
 
 

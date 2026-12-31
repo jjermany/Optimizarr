@@ -1288,10 +1288,10 @@ _NOT_OURS = {
 def _not_ours_cases():
     for name in _PROBE_NAMES:
         for reason in _NOT_OURS:
-            # An equal name (apart from the extension) is accepted on its own,
-            # like an identical name always was: the category does not matter
-            # there, and without an added time the short claim window applies.
-            if name.endswith('.mkv') and reason in ('category_radarr', 'no_category', 'missing_added_on'):
+            # An equal name (apart from the extension) is accepted without
+            # Prowlarr's category, and without an added time the short claim
+            # window applies. Another app's category still rules it out.
+            if name.endswith('.mkv') and reason in ('no_category', 'missing_added_on'):
                 continue
             yield pytest.param(name, reason, id=f'{reason}:{name}')
     for other in ('Probe.Movie.2.2025.1080p.WEB-DL.mkv', 'Probe Movie (2024) [1080p] [WEBRip]',
@@ -1633,3 +1633,94 @@ def test_snapshot_failure_after_a_search_waits_before_searching_again(monkeypatc
         db.refresh(dj)
         assert searches == [True, True] and grabs == [True]
         assert dj.status == DownloadJobStatus.downloading.value
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# An equal name does not make a torrent in another app's category ours
+# ─────────────────────────────────────────────────────────────────────────────
+
+_EQUAL_NAMES = ['Probe.Movie.2025.1080p.WEB-DL', 'Probe.Movie.2025.1080p.WEB-DL.mkv']
+# (what Prowlarr's qBittorrent client assigns; None = unreadable, torrent category, owned)
+_EQUAL_NAME_CASES = [
+    ('prowlarr', 'radarr', False),
+    ('prowlarr', 'prowlarr', True),
+    ('prowlarr', '', True),
+    ('', '', True),            # Prowlarr assigns no category; neither has our torrent
+    ('', 'radarr', False),
+    (None, 'radarr', True),    # unknown: the name rule works as before
+    (None, 'prowlarr', True),
+    (None, '', True),
+]
+
+
+def _equal_name_params():
+    for name in _EQUAL_NAMES:
+        for assigned, category, owned in _EQUAL_NAME_CASES:
+            yield pytest.param(name, assigned, category, owned,
+                               id=f'{name[-6:]}|prowlarr={assigned!r}|torrent={category!r}')
+
+
+def _prowlarr_for_case(monkeypatch, assigned):
+    if assigned is None:
+        _prowlarr_assigns(monkeypatch, readable=False)
+    else:
+        _prowlarr_assigns(monkeypatch, category=assigned)
+
+
+def _assert_equal_name_outcome(db, dj, marks, owned):
+    assert dj.download_hash == HASH_A   # linked and importable either way
+    if owned:
+        _assert_owned_and_marked(db, dj, marks)
+    else:
+        _assert_never_ours(db, marks)   # no tag, no category change, no strikes, no removal
+
+
+@pytest.mark.parametrize(('name', 'assigned', 'category', 'owned'), list(_equal_name_params()))
+def test_do_search_equal_name_claim_respects_another_apps_category(monkeypatch, name, assigned, category, owned):
+    _prowlarr_for_case(monkeypatch, assigned)
+    marks = _mark_recorder(monkeypatch)
+    _qbt_contents(monkeypatch, [], [_probe_torrent(name, category=category)])
+    monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_a: {'status_unavailable': True})
+
+    with SessionLocal() as db:
+        dj, _grabs = _search_setup(monkeypatch, db, _PROBE_RELEASE, {'id': 7})
+        qbt = _qbt(category='opt-movies')
+        _do_search(db, dj, _PROWLARR, qbt, _sab(enabled=False))
+        db.refresh(dj)
+        _assert_equal_name_outcome(db, dj, marks, owned)
+        # Later polls do not change the outcome.
+        _check_download_progress(db, dj, qbt, _sab(enabled=False))
+        db.refresh(dj)
+        _assert_equal_name_outcome(db, dj, marks, owned)
+
+
+@pytest.mark.parametrize('linked', [True, False])
+@pytest.mark.parametrize(('name', 'assigned', 'category', 'owned'), list(_equal_name_params()))
+def test_progress_check_equal_name_claim_respects_another_apps_category(
+    monkeypatch, name, assigned, category, owned, linked,
+):
+    _prowlarr_for_case(monkeypatch, assigned)
+    marks = _mark_recorder(monkeypatch)
+    _qbt_contents(monkeypatch, [], [_probe_torrent(name, category=category)])
+    monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_a: {'status_unavailable': True})
+
+    with SessionLocal() as db:
+        dj = _probe_job(db, download_hash=HASH_A if linked else None)
+        now = time.time()
+        _remember_grab(dj, 'qbittorrent', {HASH_B}, now - 5, now - 4)
+        qbt = _qbt(category='opt-movies')
+
+        for _poll in range(2):
+            _check_download_progress(db, dj, qbt, _sab(enabled=False))
+            db.refresh(dj)
+        _assert_equal_name_outcome(db, dj, marks, owned)
+
+
+def test_prowlarr_client_with_blank_category_reads_as_an_empty_set(monkeypatch):
+    with SessionLocal() as db:
+        _prowlarr_assigns(monkeypatch, category='')
+        assert ownership.prowlarr_qbt_categories(db) == set()
+        _prowlarr_assigns(monkeypatch, category='prowlarr')
+        assert ownership.prowlarr_qbt_categories(db) == {'prowlarr'}
+        _prowlarr_assigns(monkeypatch, readable=False)
+        assert ownership.prowlarr_qbt_categories(db) is None

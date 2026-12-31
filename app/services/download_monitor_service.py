@@ -658,19 +658,26 @@ def _matched_item_is_grabbed_release(
     """Whether an item found by matching is the release this job grabbed."""
     matched_name = torrent.get('name') if isinstance(torrent, dict) else item_name
     release_key = _claim_name_key(dj.release_name)
-    if release_key and _claim_name_key(matched_name) == release_key:
+    names_equal = bool(release_key) and _claim_name_key(matched_name) == release_key
+    if client_type != ownership.QBITTORRENT or not isinstance(torrent, dict):
+        return names_equal
+    # Prowlarr puts its grabs in the category of its qBittorrent client (which
+    # may be none at all). A torrent in some other category was put there by
+    # another app, whatever its name. None means the categories are unknown;
+    # an empty set means Prowlarr was read and assigns no category.
+    category = str(torrent.get('category') or '').strip().lower()
+    prowlarr_categories = ownership.prowlarr_qbt_categories(db)
+    if category and prowlarr_categories is not None and category not in prowlarr_categories:
+        return False
+    if names_equal:
         return True
-    if client_type != ownership.QBITTORRENT or not isinstance(torrent, dict) or not added_in_grab_window:
+    if not added_in_grab_window:
         return False
     # The client shows another name than the indexer did. Accept it only when
     # it was added during the grab, sits in the category Prowlarr assigns to
     # its own grabs, and is the same movie or episode. The category configured
     # in Optimizarr is never part of this.
-    category = str(torrent.get('category') or '').strip().lower()
-    if not category:
-        return False
-    prowlarr_categories = ownership.prowlarr_qbt_categories(db)
-    if not prowlarr_categories or category not in prowlarr_categories:
+    if not category or not prowlarr_categories or category not in prowlarr_categories:
         return False
     identity = _claim_title_identity(matched_name)
     if not identity:
