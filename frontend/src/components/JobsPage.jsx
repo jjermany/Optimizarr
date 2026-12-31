@@ -171,7 +171,7 @@ function RowGroup({ id, title, count, tone = 'text-fg', children, footer = null 
         {title}
         <span className="text-meta font-medium tabular-nums text-fg-muted">{count}</span>
       </h2>
-      <ul className="space-y-2 lg:space-y-0 lg:overflow-hidden lg:rounded-panel lg:border lg:border-line lg:bg-panel">
+      <ul className="space-y-2 lg:space-y-0 lg:rounded-panel lg:border lg:border-line lg:bg-panel">
         {children}
       </ul>
       {footer}

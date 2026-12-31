@@ -2,11 +2,13 @@ import { Fragment, memo } from 'react';
 
 import {
   extractTitleYear,
+  formatDownloadClient,
   formatHdrIndicator,
   formatHistoryCompletedAt,
   sourceResolution,
 } from '../../lib/appUtils';
 import { Btn } from '../ui';
+import ReleaseDetails from './ReleaseDetails';
 import { fileLifecycle } from './lifecycle';
 import { rowTitle } from './rowActions';
 
@@ -99,6 +101,10 @@ function StepProgress({ percent, tone, label }) {
   );
 }
 
+function releaseIndexer(download) {
+  return download.indexer_name || (download.indexer_id != null ? `Indexer #${download.indexer_id}` : null);
+}
+
 function shortDate(value) {
   const date = new Date(value);
   const sameYear = date.getFullYear() === new Date().getFullYear();
@@ -134,9 +140,20 @@ function FileRow({ row, libraryName, downloadEnabled, waitText = null, waitTone 
     downloadJob && `Download #${downloadJob.id}`,
   ].filter(Boolean).join(' · ');
   const release = life.route === 'download' ? downloadJob.release_name : null;
+  const detailLine = (
+    <>
+      {life.detail.join(' · ')}
+      {life.completedAt && ['history', 'attention'].includes(life.group) && (
+        <>
+          {life.detail.length > 0 && ' · '}
+          <time dateTime={life.completedAt} title={formatHistoryCompletedAt(life.completedAt)}>{shortDate(life.completedAt)}</time>
+        </>
+      )}
+    </>
+  );
 
   return (
-    <li className="rounded-panel border border-line bg-panel p-3 lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(0,22rem)_11rem] lg:items-start lg:gap-4 lg:rounded-none lg:border-0 lg:border-t lg:px-4 lg:py-2.5 lg:first:border-t-0 lg:hover:bg-raised/40 xl:grid-cols-[minmax(0,1fr)_minmax(0,28rem)_16.5rem] xl:gap-6">
+    <li className="rounded-panel border border-line bg-panel p-3 lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(0,22rem)_11rem] lg:items-start lg:gap-4 lg:rounded-none lg:border-0 lg:border-t lg:px-4 lg:py-2.5 lg:first:rounded-t-panel lg:first:border-t-0 lg:last:rounded-b-panel lg:hover:bg-raised/40 xl:grid-cols-[minmax(0,1fr)_minmax(0,28rem)_16.5rem] xl:gap-6">
       <div className="min-w-0">
         <h3 className="flex min-w-0 items-baseline gap-1.5 text-body font-medium text-fg" title={row.path}>
           <span className="min-w-0 truncate max-lg:line-clamp-2 max-lg:whitespace-normal">{title}</span>
@@ -152,16 +169,10 @@ function FileRow({ row, libraryName, downloadEnabled, waitText = null, waitTone 
       <div className="mt-2.5 min-w-0 space-y-1 lg:mt-0">
         <StepStrip steps={life.steps} />
         {life.progress && <StepProgress {...life.progress} label={life.route === 'download' ? 'Download progress' : 'Encode progress'} />}
-        {(life.detail.length > 0 || (life.completedAt && life.group !== 'waiting' && life.group !== 'working')) && (
-          <p className="text-meta text-fg-muted" title={release ? `Release: ${release}` : undefined}>
-            {life.detail.join(' · ')}
-            {life.completedAt && ['history', 'attention'].includes(life.group) && (
-              <>
-                {life.detail.length > 0 && ' · '}
-                <time dateTime={life.completedAt} title={formatHistoryCompletedAt(life.completedAt)}>{shortDate(life.completedAt)}</time>
-              </>
-            )}
-          </p>
+        {(release || life.detail.length > 0 || (life.completedAt && life.group !== 'waiting' && life.group !== 'working')) && (
+          release
+            ? <ReleaseDetails release={release} indexer={releaseIndexer(downloadJob)} client={formatDownloadClient(downloadJob.client_type)}>{detailLine}</ReleaseDetails>
+            : <p className="text-meta text-fg-muted">{detailLine}</p>
         )}
         {life.note && <p className={`text-meta wrap-anywhere ${NOTE_TONES[life.note.tone]}`}>{life.note.text}</p>}
       </div>
