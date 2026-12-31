@@ -114,7 +114,8 @@ import { DirBrowserModal } from './components/ui';
 const VALID_PAGES = new Set(Object.keys(PAGE_KEYS));
 
 function pageFromHash() {
-  const hash = window.location.hash.slice(1);
+  // Settings keeps its tab after a slash: "#settings/downloads".
+  const hash = window.location.hash.slice(1).split('/')[0];
   return VALID_PAGES.has(hash) ? hash : 'dashboard';
 }
 
@@ -241,6 +242,7 @@ export default function App() {
   const onOptimizedCleanupRun = useEventCallback(() => handleOptimizedCleanupRun());
   const onDuplicateOptimizedCleanupRun = useEventCallback(() => handleDuplicateOptimizedCleanupRun());
   const onSettingsDirtyChange = useEventCallback((dirty) => setHasUnsavedSettings(Boolean(dirty)));
+  const onSettingsSaved = useEventCallback(() => { settingsSaveCountRef.current += 1; });
 
   // Build a lookup map: library id → library name
   const libraryById = useMemo(
@@ -323,7 +325,9 @@ export default function App() {
   );
   const unsavedLibraryChangesRef = useRef(false);
   const unsavedSettingsRef = useRef(false);
-  const settingsBaselinesRef = useRef({});
+  // Counts settings saves, so a refresh that began before one cannot bring the
+  // old values back.
+  const settingsSaveCountRef = useRef(0);
   const activePageRef = useRef(activePage);
   activePageRef.current = activePage;
   const discardSelectedLibraryChangesRef = useRef(() => {});
@@ -524,6 +528,7 @@ export default function App() {
   async function refreshAll({ showToast = true, markRefreshing = true } = {}) {
     const requestId = refreshAllRequestIdRef.current + 1;
     refreshAllRequestIdRef.current = requestId;
+    const saveCountAtStart = settingsSaveCountRef.current;
     if (markRefreshing) {
       refreshAllInFlightCountRef.current += 1;
       setRefreshingData(true);
@@ -550,13 +555,15 @@ export default function App() {
         jobs: nextQueueSnapshot?.jobs,
         downloadJobs: nextQueueSnapshot?.download_jobs,
       }));
-      setSettings(nextSettings);
-      setAccountSettings(nextAccountSettings);
-      setNotificationSettings(nextNotificationSettings);
-      setPlexSettings(nextPlexSettings);
-      if (nextProwlarrSettings) setProwlarrSettings(nextProwlarrSettings);
-      if (nextQbtSettings) setQbtSettings(nextQbtSettings);
-      if (nextSabSettings) setSabSettings(nextSabSettings);
+      if (saveCountAtStart === settingsSaveCountRef.current) {
+        setSettings(nextSettings);
+        setAccountSettings(nextAccountSettings);
+        setNotificationSettings(nextNotificationSettings);
+        setPlexSettings(nextPlexSettings);
+        if (nextProwlarrSettings) setProwlarrSettings(nextProwlarrSettings);
+        if (nextQbtSettings) setQbtSettings(nextQbtSettings);
+        if (nextSabSettings) setSabSettings(nextSabSettings);
+      }
       setLogs(nextLogs ?? []);
       const encoderMap = Object.fromEntries((nextEncoders?.encoders ?? []).map((item) => [item.codec, item.available_encoders]));
       setAvailableEncodersByCodec(encoderMap);
@@ -703,11 +710,8 @@ export default function App() {
   async function persistQueueSort(nextSort) {
     try {
       const updated = await updateSettings({ queue_sort: nextSort });
+      onSettingsSaved();
       setSettings((prev) => (prev ? { ...prev, queue_sort: updated.queue_sort } : updated));
-      const baselines = settingsBaselinesRef.current;
-      if (baselines.general) {
-        settingsBaselinesRef.current = { ...baselines, general: { ...baselines.general, queue_sort: updated.queue_sort } };
-      }
     } catch (err) {
       pushToast(err.message || 'Failed to update queue sort order.', 'error');
     }
@@ -1021,7 +1025,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    function onHashChange() {
+    function onHashChange(event) {
       const nextPage = pageFromHash();
       const currentPage = activePageRef.current;
       if (nextPage === currentPage) return;
@@ -1030,7 +1034,8 @@ export default function App() {
         && unsavedSettingsRef.current
         && !window.confirm('Leave Settings with unsaved changes? Your edits will remain available until you reload Optimizarr.')
       ) {
-        window.history.replaceState(null, '', `#${currentPage}`);
+        // Back to the tab that was open, not just to the page.
+        window.history.replaceState(null, '', new URL(event.oldURL).hash);
         return;
       }
       if (unsavedLibraryChangesRef.current) {
@@ -2026,6 +2031,7 @@ export default function App() {
         {/* ── Settings: stays mounted so unsaved edits survive ──────────────── */}
         <div className={activePage === 'settings' ? 'max-w-5xl' : 'hidden'} aria-hidden={activePage === 'settings' ? undefined : 'true'}>
           <SettingsPage
+            active={activePage === 'settings'}
             settings={settings}
             setSettings={setSettings}
             accountSettings={accountSettings}
@@ -2051,7 +2057,7 @@ export default function App() {
             onOptimizedCleanupRun={onOptimizedCleanupRun}
             onDuplicateOptimizedCleanupRun={onDuplicateOptimizedCleanupRun}
             onDirtyChange={onSettingsDirtyChange}
-            baselinesRef={settingsBaselinesRef}
+            onSaved={onSettingsSaved}
           />
         </div>
       </AppShell>
