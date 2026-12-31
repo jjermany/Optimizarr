@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 import os
@@ -78,6 +78,7 @@ _FFPROBE_TIMEOUT_SECS = 60
 _FFMPEG_CONCAT_TIMEOUT_SECS = 3600
 _ACTIVE_FFMPEG_PROCESSES: dict[int, subprocess.Popen] = {}
 _ACTIVE_FFMPEG_POSITIONS: dict[int, float] = {}
+_ACTIVE_RUNS: dict[int, 'ActiveRun'] = {}
 # When QSV fails at runtime (MFX session error), try the VAAPI equivalent before
 # giving up.  VAAPI uses the iHD driver directly — no VPL runtime needed.
 _QSV_VAAPI_FALLBACK: dict[str, str] = {
@@ -113,6 +114,19 @@ class OptimizationMetrics:
     used_fallback: bool = False
     fallback_reason: str | None = None
     error_message: str | None = None
+    # stop_active_ffmpeg() ended this encode. Whoever called it owns the job's
+    # next status, which may not be committed yet.
+    stop_requested: bool = False
+
+
+@dataclass
+class ActiveRun:
+    """State of one optimize_video() call, reachable from other threads.
+
+    A fresh object per run, so a stop request can never carry over to a later
+    run of the same job.
+    """
+    stop_requested: Event = field(default_factory=Event)
 
 
 @dataclass
@@ -192,6 +206,11 @@ def delete_partial_output(settings: Any, job_id: int) -> None:
 
 def stop_active_ffmpeg(job_id: int, wait_seconds: float = 5.0) -> bool:
     with _ACTIVE_FFMPEG_LOCK:
+        # Mark the run before signalling the process: the encoder must be able to
+        # tell a requested stop from a failure as soon as FFmpeg exits.
+        run = _ACTIVE_RUNS.get(job_id)
+        if run is not None:
+            run.stop_requested.set()
         process = _ACTIVE_FFMPEG_PROCESSES.get(job_id)
     if process is None:
         return False
@@ -899,7 +918,7 @@ def _run_ffmpeg(
         )
     except OSError as exc:
         logger.error('[%s] Failed to launch FFmpeg: %s', job_tag, exc)
-        return None, 0.0, None, False, []
+        return None, 0.0, None, bool(should_cancel and should_cancel()), []
 
     _watchdog_stop: Event | None = None
     if job_id is not None:
@@ -990,6 +1009,10 @@ def _run_ffmpeg(
                 _ACTIVE_FFMPEG_POSITIONS.pop(job_id, None)
 
     rc = process.returncode
+    if rc != 0 and not was_cancelled and should_cancel and should_cancel():
+        # Killed from outside while no output line was being read.
+        was_cancelled = True
+        logger.info('[%s] FFmpeg stopped on request (return code %s)', job_tag, rc)
     if rc != 0 and not was_cancelled:
         logger.error('[%s] FFmpeg exited with return code %s', job_tag, rc)
         # Log all lines that look like errors first, then a tail of the full output
@@ -1897,6 +1920,48 @@ def optimize_video(
     encoder_selected_callback: Callable[[str, bool], None] | None = None,
     resume_position_seconds: float | None = None,
 ) -> OptimizationMetrics:
+    run = ActiveRun()
+
+    def stop_or_cancel_requested() -> bool:
+        return run.stop_requested.is_set() or bool(should_cancel and should_cancel())
+
+    if job_id is not None:
+        with _ACTIVE_FFMPEG_LOCK:
+            _ACTIVE_RUNS[job_id] = run
+    try:
+        metrics = _run_optimization(
+            input_path,
+            settings,
+            job_id,
+            progress_callback,
+            stop_or_cancel_requested,
+            encoder_selected_callback,
+            resume_position_seconds,
+        )
+    finally:
+        if job_id is not None:
+            with _ACTIVE_FFMPEG_LOCK:
+                if _ACTIVE_RUNS.get(job_id) is run:
+                    del _ACTIVE_RUNS[job_id]
+
+    if run.stop_requested.is_set():
+        metrics.stop_requested = True
+        if metrics.status == 'failed':
+            metrics.status = 'cancelled'
+            metrics.skipped_reason = None
+            metrics.error_message = None
+    return metrics
+
+
+def _run_optimization(
+    input_path: str,
+    settings,
+    job_id: int | None,
+    progress_callback: Callable[[dict[str, float | int | None]], None] | None,
+    should_cancel: Callable[[], bool],
+    encoder_selected_callback: Callable[[str, bool], None] | None,
+    resume_position_seconds: float | None,
+) -> OptimizationMetrics:
     job_tag = f'job {job_id}' if job_id is not None else 'adhoc'
     profile = _profile_from_settings(settings)
     workspace_path = _job_workspace_path(settings, job_id)
@@ -2322,7 +2387,7 @@ def optimize_video(
         metrics,
     )
 
-    if return_code is None:
+    if return_code is None and not was_cancelled:
         logger.error('[%s] FFmpeg could not be launched (binary missing or not executable)', job_tag)
         metrics.status = 'failed'
         metrics.skipped_reason = 'ffmpeg_unavailable'
