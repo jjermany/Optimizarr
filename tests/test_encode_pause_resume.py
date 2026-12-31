@@ -159,6 +159,77 @@ def _pause_at(ffmpeg, encode, second, **kwargs):
     assert metrics.status == 'cancelled'
 
 
+# --- pausing more than once ------------------------------------------------
+
+
+# The short second stretch loses too little for the final duration check to notice.
+@pytest.mark.parametrize('second_pause', [70.0, 41.5])
+def test_pausing_twice_keeps_every_part_of_the_film(ffmpeg, encode, second_pause):
+    # The position the job reports trails or leads what reached the disk.
+    _pause_at(ffmpeg, encode, 40.0)
+    _pause_at(ffmpeg, encode, second_pause, resume_position_seconds=38.5)
+    metrics = encode(resume_position_seconds=second_pause + 0.5)
+
+    assert metrics.status == 'complete'
+    assert [_seek(command) for command in ffmpeg.encodes[1:]] == [40.0, second_pause]
+    assert _spans(metrics.output_path) == [[0.0, 40.0], [40.0, second_pause], [second_pause, 100.0]]
+
+
+def test_resume_uses_the_real_length_of_an_encode_that_was_killed(ffmpeg, encode):
+    """A killed encode has no trailer and its header claims the source's length."""
+    ffmpeg.finalised = False
+    _pause_at(ffmpeg, encode, 40.0)
+    metrics = encode(resume_position_seconds=40.0)
+
+    assert metrics.status == 'complete'
+    assert _seek(ffmpeg.encodes[1]) == 40.0
+    assert _spans(metrics.output_path) == [[0.0, 40.0], [40.0, 100.0]]
+    # Without this the second segment is placed after the length in the header.
+    assert 'outpoint 40.0' in ffmpeg.concat_lists[-1]
+
+
+def test_failed_merge_goes_back_to_what_the_first_segment_holds(ffmpeg, encode):
+    _pause_at(ffmpeg, encode, 40.0)
+    _pause_at(ffmpeg, encode, 70.0, resume_position_seconds=40.0)
+    ffmpeg.concat_ok = False
+    assert svc.recover_resume_position(encode.workspace, 1) == 40.0
+    assert sorted(p.name for p in encode.workspace.iterdir()) == ['output.partial.mkv', 'output.resume.mkv']
+
+
+def test_unreadable_partial_restarts_from_the_beginning(ffmpeg, encode, monkeypatch):
+    _pause_at(ffmpeg, encode, 40.0)
+    monkeypatch.setattr(svc, '_probe_encoded_end', lambda _path: None)
+    metrics = encode(resume_position_seconds=40.0)
+
+    assert '-ss' not in ffmpeg.encodes[1]
+    assert _spans(metrics.output_path) == [[0.0, 100.0]]
+
+
+def test_pause_before_a_resumed_encode_reports_progress_keeps_the_position(ffmpeg, encode, monkeypatch):
+    _pause_at(ffmpeg, encode, 40.0)
+    seen = []
+    real_popen = ffmpeg.popen
+
+    def popen(command, **kwargs):
+        seen.append(svc.get_active_position(1))  # ffmpeg has not started yet
+        return real_popen(command, **kwargs)
+
+    monkeypatch.setattr(svc.subprocess, 'Popen', popen)
+    encode(resume_position_seconds=40.0)
+    assert seen == [40.0]
+    assert svc.get_active_position(1) is None
+
+
+def test_resume_job_finds_saved_progress_that_was_never_reported(monkeypatch):
+    monkeypatch.setattr(svc, 'recover_resume_position', lambda *_a: 33.0)
+    with SessionLocal() as db:
+        db.query(Job).delete()
+        db.add(Job(input_path='/media/a.mkv', status='paused'))
+        db.commit()
+        job = job_service.resume_job(db, db.query(Job).one().id)
+        assert (job.status, job.resume_position_seconds) == ('queued', 33.0)
+
+
 # --- joining segments ------------------------------------------------------
 
 
@@ -196,6 +267,14 @@ def test_disposition_args_number_streams_per_type(monkeypatch):
         '-disposition:v:0', '0', '-disposition:a:0', 'default',
         '-disposition:s:0', '0', '-disposition:s:1', 'default+forced',
     ]
+
+
+def test_resumed_segment_does_not_repeat_copied_audio(ffmpeg):
+    """Seeking lands on the keyframe before the cut; copied tracks must not restart there."""
+    selection = svc.EncoderSelection(codec='h264', encoder='libx264', use_qsv=False)
+    command = svc._build_resume_command('/in.mkv', 40.0, '/out.mkv', {'container': 'mkv'}, selection)
+    assert command[command.index('-copypriorss') + 1] == '0'
+    assert command.index('-copypriorss') > command.index('-i')
 
 
 # --- stopping --------------------------------------------------------------

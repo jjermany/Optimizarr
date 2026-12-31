@@ -652,6 +652,10 @@ def _restart_paused_schedule_jobs(db: Session, settings: Settings, now: datetime
 
         # Preserve the partial output so the job can resume from its saved
         # position rather than re-encoding from the start.
+        if not job.resume_position_seconds:
+            # FFmpeg can go without reporting a position; look at what it wrote.
+            workspace = Path(coerce_workspace_root(settings.workspace_root)) / str(job.id)
+            job.resume_position_seconds = _probe_partial_duration(workspace)
         job.status = 'queued'
         job.fps = None
         job.eta_seconds = None

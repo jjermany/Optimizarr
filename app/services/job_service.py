@@ -361,6 +361,10 @@ def resume_job(db: Session, job_id: int) -> Job | None:
 
     # Do NOT delete the partial output — it will be used to resume encoding from
     # the saved position rather than starting over from the beginning.
+    if not job.resume_position_seconds:
+        # FFmpeg can go without reporting a position; look at what it wrote.
+        workspace = Path(_get_settings(db).workspace_root) / str(job.id)
+        job.resume_position_seconds = _probe_partial_duration(workspace)
     job.status = 'queued'
     job.fps = None
     job.eta_seconds = None

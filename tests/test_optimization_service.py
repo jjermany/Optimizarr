@@ -213,7 +213,7 @@ def test_recover_resume_position_merges_partial_and_resume_segments(monkeypatch,
         return True
 
     monkeypatch.setattr(optimization_service, '_concat_partial_and_resume', fake_concat)
-    monkeypatch.setattr(optimization_service, '_probe_media_duration', lambda path: 155.5 if Path(path).name == 'output.partial.mkv' else None)
+    monkeypatch.setattr(optimization_service, '_probe_encoded_end', lambda path: 155.5 if Path(path).name == 'output.partial.mkv' else None)
 
     recovered = optimization_service.recover_resume_position(workspace, job_id=42)
 
@@ -1706,6 +1706,7 @@ def test_resume_success_without_vaapi_retry_still_concats(monkeypatch, tmp_path)
     workspace.mkdir(parents=True)
     existing_partial = workspace / 'output.partial.mkv'
     existing_partial.write_text('first half')
+    monkeypatch.setattr(optimization_service, '_probe_encoded_end', lambda _path: 40.0)
 
     monkeypatch.setattr(optimization_service, '_run_ffmpeg', lambda *_a, **_k: (0, 60.0, 20.0, False, []))
     concat_calls = []
