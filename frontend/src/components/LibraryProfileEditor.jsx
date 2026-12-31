@@ -516,7 +516,7 @@ export default function LibraryProfileEditor({
         {plexSettings?.enabled ? (
           <FormField
             label="Plex Library Section"
-            hint={plexLibraries.length === 0 ? 'Go to Settings → Plex Integration and click Load Sections to populate this list.' : 'Optimizarr will scan this Plex section each time a file from this library finishes encoding.'}
+            hint={plexLibraries.length === 0 ? 'Go to Settings → Integrations and click Load Sections to populate this list.' : 'Optimizarr will scan this Plex section each time a file from this library finishes encoding.'}
             span2
           >
             <SelectInput value={profileDraft.plex_library_id ?? ''} onChange={(e) => change({ plex_library_id: e.target.value || null })}>

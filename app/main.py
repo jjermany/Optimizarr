@@ -200,10 +200,26 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title='plex-optimizer', lifespan=lifespan)
 app.include_router(router)
+class FrontendFiles(StaticFiles):
+    """Serves the built frontend.
+
+    The page itself must be checked with the server on every load: it names the
+    current script and stylesheet, so a cached copy keeps showing the previous
+    version of the interface after an update. The files under assets/ carry a
+    hash of their content in their names and can be kept.
+    """
+
+    def file_response(self, full_path, stat_result, scope, status_code=200):
+        response = super().file_response(full_path, stat_result, scope, status_code)
+        if str(full_path).lower().endswith('.html'):
+            response.headers['Cache-Control'] = 'no-cache'
+        return response
+
+
 app.include_router(router, prefix='/api')
 
 # Serve the built React SPA for all non-API paths.
 # html=True makes StaticFiles return index.html for any path not found on disk,
 # which is the standard behaviour needed for client-side SPA routing.
 if FRONTEND_DIST.exists():
-    app.mount('/', StaticFiles(directory=str(FRONTEND_DIST), html=True), name='frontend')
+    app.mount('/', FrontendFiles(directory=str(FRONTEND_DIST), html=True), name='frontend')

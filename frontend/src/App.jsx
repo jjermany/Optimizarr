@@ -337,6 +337,12 @@ export default function App() {
   // old values back.
   const settingsSaveCountRef = useRef(0);
   const activePageRef = useRef(activePage);
+
+  // Each page starts at its top; without this the next page opens at whatever
+  // depth the previous one was scrolled to.
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [activePage]);
   activePageRef.current = activePage;
   const discardSelectedLibraryChangesRef = useRef(() => {});
   const selectedLibraryIdRef = useRef(null);

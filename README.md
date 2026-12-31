@@ -153,7 +153,7 @@ Recommended layout:
 - Keep completed downloads under `/data/complete/...`.
 - Keep final libraries somewhere under `/data/...`.
 
-Download clients (Settings → qBittorrent / SABnzbd):
+Download clients (Settings → Downloads):
 - Prowlarr is used for search only, so it only needs indexers. Optimizarr fetches the `.torrent`, magnet link or `.nzb` of the release it picked and adds it to qBittorrent or SABnzbd itself, like Sonarr and Radarr do. The download clients configured in Prowlarr are not used by Optimizarr and none has to be set up there.
 - A download is added directly in Optimizarr's **Category** (default `optimizarr`). Changing the setting only affects new downloads.
 - **Seeding limits**: a torrent is added with the seed ratio and seed time set on its indexer in Prowlarr (Indexers → edit → Seed Ratio / Seed Time; Season-Pack Seed Time for season packs, falling back to Seed Time when that is blank). A setting left blank is not sent, so qBittorrent's global limit applies. If Prowlarr's indexer settings cannot be read, Optimizarr waits and adds nothing until they can.
