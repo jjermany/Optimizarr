@@ -145,25 +145,39 @@ def test_discovery_skips_all_optimizarr_temp_files():
     assert not _is_commit_temp_file(Path('/m/Movie (2020).mkv'))
 
 
-def test_discovery_removes_only_stale_optimizarr_temp_files(tmp_path):
+def test_discovery_removes_only_stale_optimizarr_temp_files(tmp_path, monkeypatch):
     import os
     import time
+    from app.services import discovery_service
     from app.services.discovery_service import _iter_media_file_states
-    stale = tmp_path / '.optimizarr-import-3-1700000000000.mkv'
+    backdated = tmp_path / '.optimizarr-import-3-1700000000000.mkv'
     fresh = tmp_path / '.optimizarr-commit-abc.mkv'
+    other = tmp_path / '.optimizarr-other-abc.mkv'
     keep = tmp_path / 'Movie (2020).mkv'
-    for path in (stale, fresh, keep):
+    for path in (backdated, fresh, other, keep):
         path.write_text('x')
     old = time.time() - 3 * 24 * 3600
-    os.utime(stale, (old, old))
+    os.utime(backdated, (old, old))
 
     found = [state.path.name for state in _iter_media_file_states(tmp_path)]
 
     assert found == ['Movie (2020).mkv']
     assert fresh.exists()  # may still be in use by an import/commit
-    # Windows can't backdate ctime, so only assert removal where ctime follows mtime.
-    if os.name != 'nt':
-        assert not stale.exists()
+    # An old mtime alone is not enough: the file was created (ctime) just now,
+    # as a hard link of an old download would be.
+    assert backdated.exists()
+
+    # No OS lets a test backdate ctime, so move the clock forward instead.
+    real_time = time.time
+    monkeypatch.setattr(discovery_service.time, 'time', lambda: real_time() + 3 * 24 * 3600)
+
+    found = [state.path.name for state in _iter_media_file_states(tmp_path)]
+
+    assert found == ['Movie (2020).mkv']
+    assert not backdated.exists()
+    assert not fresh.exists()
+    assert other.exists()  # not a temp file this cleanup owns
+    assert keep.exists()
 
 
 def test_discovery_removes_temp_files_after_a_day(tmp_path, monkeypatch):
