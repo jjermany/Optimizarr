@@ -794,3 +794,107 @@ def test_encode_holds_its_workspace(ffmpeg, encode):
     encode()
     from_another_thread()
     assert free == [False, True]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Started by hand, despite the library schedule
+# ─────────────────────────────────────────────────────────────────────────────
+
+NOON = datetime(2024, 1, 1, 12)  # outside the 01:00-02:00 window of _add_library_job
+
+
+def _hold_worker(monkeypatch):
+    """Workers that are registered but only run when the test says so."""
+    worker = SimpleNamespace(start=lambda: None, ident=None, is_alive=lambda: False)
+    monkeypatch.setattr(queue, 'Thread', lambda **_k: worker)
+    monkeypatch.setattr(queue, 'stop_active_ffmpeg', lambda _job_id: None)
+    monkeypatch.setattr(queue, 'get_active_position', lambda _job_id: None)
+
+
+def _enforce(now=NOON):
+    with SessionLocal() as db:
+        queue._enforce_library_schedule_policies(db, db.query(Settings).one(), now)
+
+
+def _set_status(job_id, status):
+    with SessionLocal() as db:
+        db.get(Job, job_id).status = status
+        db.commit()
+
+
+def _state(job_id):
+    with SessionLocal() as db:
+        job = db.get(Job, job_id)
+        return job.status, job.resume_position_seconds
+
+
+@pytest.mark.parametrize('saved, expected', [(12.0, 12.0), (None, 33.0)])
+def test_resume_of_a_schedule_pause_starts_now_from_the_partial(monkeypatch, tmp_path, saved, expected):
+    from app.api.routes import start_job_endpoint
+
+    job_id = _add_library_job('paused_schedule', workspace_root=str(tmp_path))
+    with SessionLocal() as db:
+        db.get(Job, job_id).resume_position_seconds = saved
+        db.commit()
+    monkeypatch.setattr(svc, 'recover_resume_position', lambda workspace: 33.0 if workspace.name == str(job_id) else None)
+    _hold_worker(monkeypatch)
+
+    with SessionLocal() as db:
+        start_job_endpoint(job_id, None, db)
+
+    assert _state(job_id) == ('starting', expected)
+    _set_status(job_id, 'running')
+    _enforce()
+    assert _state(job_id)[0] == 'running'
+
+
+@pytest.mark.parametrize('manual, expected', [(True, 'running'), (False, 'paused_schedule')])
+def test_the_schedule_only_leaves_a_job_started_by_hand_alone(monkeypatch, manual, expected):
+    job_id = _add_library_job('queued')
+    _hold_worker(monkeypatch)
+    # A job the queue started ran inside the window before it closed.
+    monkeypatch.setattr(queue, '_library_job_can_start', lambda *_a: True)
+    assert queue.start_queued_job(job_id, manual=manual) == (True, None)
+    _set_status(job_id, 'running')
+
+    _enforce()
+
+    assert _state(job_id)[0] == expected
+
+
+@pytest.mark.parametrize('ending', ['complete', 'failed', 'paused', 'aborting', 'exception'])
+def test_a_job_that_stops_follows_the_schedule_again(monkeypatch, tmp_path, ending):
+    job_id = _add_library_job('queued', workspace_root=str(tmp_path))
+    _hold_worker(monkeypatch)
+    assert queue.start_queued_job(job_id, manual=True) == (True, None)
+    assert queue._manually_started == {job_id}
+
+    def encode(*_args, **_kwargs):
+        if ending == 'exception':
+            raise RuntimeError('boom')
+        if ending in {'paused', 'aborting'}:
+            _set_status(job_id, ending)
+        return OptimizationMetrics(
+            status='failed' if ending == 'failed' else 'complete' if ending == 'complete' else 'cancelled', output_path=None,
+        )
+
+    monkeypatch.setattr(queue, 'preflight_job', lambda *_a: True)
+    monkeypatch.setattr(queue, 'optimize_video', encode)
+    monkeypatch.setattr(queue, '_run_post_terminal_side_effects', lambda _job: None)
+    monkeypatch.setattr(queue, 'handle_job_terminal_state', lambda *_a: None)
+    queue._process_job(job_id)
+
+    assert queue._manually_started == set()
+    _set_status(job_id, 'running')
+    _enforce()
+    assert _state(job_id)[0] == 'paused_schedule'
+
+
+def test_a_worker_that_died_no_longer_shields_its_job():
+    dead = threading.Thread(target=lambda: None)
+    dead.start()
+    dead.join()
+    queue._active_workers[5] = dead
+    queue._manually_started.add(5)
+    queue._reap_dead_workers()
+    assert queue._manually_started == set()

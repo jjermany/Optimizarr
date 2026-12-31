@@ -272,7 +272,8 @@ function describeEncode(job, download, downloadEnabled, wait) {
       });
     case 'paused_schedule':
       return at('encode', 'paused', 'paused', {
-        group: 'waiting', progress, detail: [encoder], note: withFallback('warning', SCHEDULE_PAUSE_NOTE), actions: [action('stop')],
+        group: 'waiting', progress, detail: [encoder], note: withFallback('warning', SCHEDULE_PAUSE_NOTE),
+        actions: [action('resume', 'Continue this encode now from where it was paused, despite the schedule'), action('stop')],
       });
     case 'interrupted':
       return at('encode', 'attention', 'interrupted', {

@@ -46,6 +46,9 @@ from app.services.output_naming import (
 stop_event = Event()
 _pool_lock = Lock()
 _active_workers: dict[int, Thread] = {}
+# Running jobs the user started by hand, which the library schedule must not
+# pause. Guarded by _pool_lock; each id is dropped with its worker.
+_manually_started: set[int] = set()
 _manager_thread: Thread | None = None
 _workers_allowed = True
 _queue_paused = False
@@ -568,6 +571,7 @@ def _process_job(job_id: int) -> None:
         db.close()
         with _pool_lock:
             _active_workers.pop(job_id, None)
+            _manually_started.discard(job_id)
 
 
 def _run_post_terminal_side_effects(job: Job) -> None:
@@ -713,6 +717,9 @@ def _enforce_library_schedule_policies(db: Session, settings: Settings, now: dat
         db.refresh(job)
         if job.status != 'running':
             continue
+        with _pool_lock:
+            if job.id in _manually_started:
+                continue
         job.status = 'paused_schedule'
         job.cancel_requested = False
         job.eta_seconds = None
@@ -1328,6 +1335,8 @@ def start_queued_job(job_id: int, *, manual: bool = False) -> tuple[bool, str | 
             worker = Thread(target=_process_job, args=(job_id,), daemon=True, name=f'optimizer-job-{job_id}')
             _active_workers[job_id] = worker
             worker.start()
+            if manual:
+                _manually_started.add(job_id)
         return True, None
     finally:
         db.close()
@@ -1345,6 +1354,7 @@ def _reap_dead_workers() -> None:
         dead = [job_id for job_id, thread in _active_workers.items() if thread.ident is not None and not thread.is_alive()]
         for job_id in dead:
             _active_workers.pop(job_id, None)
+            _manually_started.discard(job_id)
     for job_id in dead:
         logger.warning('Queue manager: reaped dead worker entry for job %s', job_id)
 

@@ -38,6 +38,7 @@ def reset_service_runtime_state():
     queue.stop_event.clear()
     with queue._pool_lock:
         queue._active_workers.clear()
+        queue._manually_started.clear()
     queue._manager_thread = None
     queue._last_workers_allowed = None
     queue._queue_paused = False
@@ -68,6 +69,7 @@ def reset_service_runtime_state():
     queue.stop_event.clear()
     with queue._pool_lock:
         queue._active_workers.clear()
+        queue._manually_started.clear()
     queue._manager_thread = None
     queue._last_workers_allowed = None
     queue._queue_paused = False

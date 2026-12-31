@@ -86,7 +86,7 @@ describe('fileLifecycle for an encode', () => {
     ['running', 'working', 'Encode:current Done:upcoming', ['pause', 'stop']],
     ['aborting', 'working', 'Encode:current(stopping) Done:upcoming', ['retry']],
     ['paused', 'waiting', 'Encode:paused(paused) Done:upcoming', ['resume', 'stop']],
-    ['paused_schedule', 'waiting', 'Encode:paused(paused) Done:upcoming', ['stop']],
+    ['paused_schedule', 'waiting', 'Encode:paused(paused) Done:upcoming', ['resume', 'stop']],
     ['interrupted', 'attention', 'Encode:attention(interrupted) Done:upcoming', ['retry', 'remove']],
     ['failed', 'attention', 'Encode:failed(failed) Done:upcoming', ['retry', 'remove']],
     ['cancelled', 'history', 'Encode:stopped(stopped) Done:upcoming', ['retry', 'remove']],
@@ -99,8 +99,10 @@ describe('fileLifecycle for an encode', () => {
     expect(keys(life)).toEqual(actions);
   });
 
-  it('explains a pause made by the schedule', () => {
-    expect(fileLifecycle({ job: job('paused_schedule') }).note.text).toMatch(/resumes by itself/);
+  it('explains a pause made by the schedule, and that Resume runs it anyway', () => {
+    const life = fileLifecycle({ job: job('paused_schedule') });
+    expect(life.note.text).toMatch(/resumes by itself/);
+    expect(life.actions[0]).toMatchObject({ key: 'resume', label: 'Resume', title: expect.stringMatching(/now.*despite the schedule/) });
   });
 
   it('shows the search first for a queued file in a download library', () => {

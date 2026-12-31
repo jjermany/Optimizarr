@@ -11,6 +11,12 @@ const rowOf = (jobs, downloads = []) => [...buildFileRows(jobs, downloads).value
 const inClient = { download_hash: 'abc', client_type: 'sabnzbd', progress_percent: 40 };
 
 describe('resolveRowAction', () => {
+  it('starts a paused encode at once, whoever paused it', () => {
+    for (const status of ['paused', 'paused_schedule']) {
+      expect(resolveRowAction('resume', rowOf([job(status)])).command).toEqual({ type: 'job', action: 'start', id: 1 });
+    }
+  });
+
   it('confirms a stop and offers the search only in a download library', () => {
     const row = rowOf([job('running', { progress_percent: 42 })]);
     const { confirm } = resolveRowAction('stop', row, { downloadEnabled: true });

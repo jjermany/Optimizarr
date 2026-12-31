@@ -363,7 +363,7 @@ def resume_job(db: Session, job_id: int) -> Job | None:
     if not job:
         return None
 
-    if job.status != 'paused':
+    if job.status not in {'paused', 'paused_schedule'}:
         return job
 
     # Do NOT delete the partial output — it will be used to resume encoding from
