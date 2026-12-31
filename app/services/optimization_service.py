@@ -1605,6 +1605,35 @@ def _build_resume_command(
     return command
 
 
+def _disposition_args(path: Path) -> list[str]:
+    """Return -disposition options that repeat the track flags (default, forced...) of a file.
+
+    The concat demuxer does not carry them over.
+    """
+    command = [
+        'ffprobe', '-v', 'error',
+        '-show_entries', 'stream=codec_type:stream_disposition',
+        '-of', 'json',
+        str(path),
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=_FFPROBE_TIMEOUT_SECS)
+        streams = json.loads(result.stdout)['streams'] if result.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return []
+    args: list[str] = []
+    counts: dict[str, int] = {}
+    for stream in streams:
+        kind = {'video': 'v', 'audio': 'a', 'subtitle': 's'}.get(stream.get('codec_type'))
+        if kind is None:
+            continue
+        ordinal = counts.get(kind, 0)
+        counts[kind] = ordinal + 1
+        flags = [name for name, is_set in (stream.get('disposition') or {}).items() if is_set]
+        args.extend([f'-disposition:{kind}:{ordinal}', '+'.join(flags) or '0'])
+    return args
+
+
 def _concat_partial_and_resume(
     workspace_path: Path,
     partial_path: Path,
@@ -1627,7 +1656,16 @@ def _concat_partial_and_resume(
         '-f', 'concat',
         '-safe', '0',
         '-i', str(concat_list_path),
+        # The concat demuxer drops the title, chapters and track flags; take them
+        # from the first segment, which was written with the full chapter list.
+        '-i', str(partial_path),
+        # Without explicit maps FFmpeg keeps one stream per type. Data streams are
+        # left out: MP4 exposes its chapter track as one and refuses to mux it.
+        '-map', '0:v', '-map', '0:a?', '-map', '0:s?', '-map', '0:t?',
+        '-map_metadata', '1',
+        '-map_chapters', '1',
         '-c', 'copy',
+        *_disposition_args(partial_path),
         str(combined_path),
     ]
     job_tag = f'job {job_id}' if job_id is not None else 'adhoc'

@@ -159,6 +159,45 @@ def _pause_at(ffmpeg, encode, second, **kwargs):
     assert metrics.status == 'cancelled'
 
 
+# --- joining segments ------------------------------------------------------
+
+
+def test_joining_segments_keeps_all_tracks_chapters_and_flags(ffmpeg, tmp_path, monkeypatch):
+    partial, resume = tmp_path / 'output.partial.mkv', tmp_path / 'output.resume.mkv'
+    _write_media(partial, [[0.0, 40.0]])
+    _write_media(resume, [[40.0, 100.0]])
+    monkeypatch.setattr(svc, '_disposition_args', lambda _path: ['-disposition:s:1', 'forced'])
+
+    assert svc._concat_partial_and_resume(tmp_path, partial, resume, tmp_path / 'out.mkv', 1)
+
+    command = ffmpeg.concats[0]
+    maps = [command[i + 1] for i, arg in enumerate(command) if arg == '-map']
+    assert maps == ['0:v', '0:a?', '0:s?', '0:t?']
+    # The concat demuxer drops these; they come from the first segment instead.
+    assert [command[i + 1] for i, arg in enumerate(command) if arg == '-i'] == [
+        str(tmp_path / 'concat_list.txt'), str(partial),
+    ]
+    assert command[command.index('-map_metadata') + 1] == '1'
+    assert command[command.index('-map_chapters') + 1] == '1'
+    assert command[command.index('-disposition:s:1') + 1] == 'forced'
+
+
+def test_disposition_args_number_streams_per_type(monkeypatch):
+    streams = [
+        {'codec_type': 'video', 'disposition': {'default': 0}},
+        {'codec_type': 'audio', 'disposition': {'default': 1}},
+        {'codec_type': 'subtitle', 'disposition': {'default': 0, 'forced': 0}},
+        {'codec_type': 'subtitle', 'disposition': {'default': 1, 'forced': 1}},
+        {'codec_type': 'attachment', 'disposition': {'default': 0}},
+    ]
+    monkeypatch.setattr(svc.subprocess, 'run', lambda *_a, **_k: SimpleNamespace(
+        returncode=0, stdout=json.dumps({'streams': streams}), stderr=''))
+    assert svc._disposition_args(Path('x.mkv')) == [
+        '-disposition:v:0', '0', '-disposition:a:0', 'default',
+        '-disposition:s:0', '0', '-disposition:s:1', 'default+forced',
+    ]
+
+
 # --- stopping --------------------------------------------------------------
 
 
