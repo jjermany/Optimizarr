@@ -9,6 +9,7 @@ import re
 import shutil
 import threading
 import time
+import unicodedata
 from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -549,9 +550,33 @@ def _download_identity_keys(value: str | None) -> set[str]:
     }
 
 
+def _client_item_identity_key(name: str | None) -> str | None:
+    """Identity of a client item for duplicate removal.
+
+    The loose key (year plus first title word) is left out on purpose: it is
+    shared by different films of one year ("Star Trek Beyond" and "Star Wars
+    Rogue One", both 2016), and items grouped by this key are deleted.
+    """
+    return _tv_download_identity_key(name) or _release_identity_key(name) or media_identity_key(name)
+
+
 def _torrent_identity_key(torrent: dict) -> str | None:
-    name = str(torrent.get('name') or '')
-    return _tv_download_identity_key(name) or _loose_download_identity_key(name) or _release_identity_key(name) or media_identity_key(name)
+    return _client_item_identity_key(str(torrent.get('name') or ''))
+
+
+def _client_item_name_matches_download_job(name: str, dj: DownloadJob) -> bool:
+    """True when a client item's name identifies the media of this job.
+
+    A shared loose key alone is not enough; then the name must also pass the
+    release title check against the job's source file.
+    """
+    job_keys = _download_identity_keys(dj.source_file_path) | _download_identity_keys(dj.release_name)
+    shared = job_keys & _download_identity_keys(name)
+    if not shared:
+        return False
+    if any(not key.startswith('loose:') for key in shared):
+        return True
+    return _release_matches_source_title(name, dj.source_file_path)
 
 
 def _qbt_torrent_progress(torrent: dict) -> float:
@@ -878,26 +903,56 @@ def _cleanup_stale_qbt_torrents(db: Session, qbt, *, force: bool = False) -> int
     return removed
 
 
-def _active_download_identity_keys(db: Session) -> set[str]:
-    active_statuses = {
-        DownloadJobStatus.checking.value,
-        DownloadJobStatus.searching.value,
-        DownloadJobStatus.queued.value,
-        DownloadJobStatus.paused.value,
-        DownloadJobStatus.downloading.value,
-        DownloadJobStatus.repairing.value,
-        DownloadJobStatus.unpacking.value,
-        DownloadJobStatus.moving.value,
-        DownloadJobStatus.stalled.value,
-        DownloadJobStatus.importing.value,
-        DownloadJobStatus.needs_review.value,
-    }
-    keys: set[str] = set()
-    rows = db.query(DownloadJob).filter(DownloadJob.status.in_(active_statuses)).all()
-    for dj in rows:
-        for value in (dj.source_file_path, dj.release_name):
-            keys.update(_download_identity_keys(value))
-    return keys
+def _duplicate_download_groups(db: Session) -> dict[str, str]:
+    """Map each identity key of an active download job to its media group.
+
+    Two client items are duplicates only when both carry a key of the same
+    job: its source file or the release it grabbed, which may use another
+    title for the same film. Loose keys take no part, so different films
+    never share a group just because their names start alike.
+    """
+    groups: dict[str, str] = {}
+    for dj in _active_download_job_rows(db):
+        keys = sorted(
+            key
+            for key in _download_identity_keys(dj.source_file_path) | _download_identity_keys(dj.release_name)
+            if not key.startswith('loose:')
+        )
+        if not keys:
+            continue
+        known = {groups[key] for key in keys if key in groups}
+        group = min(known) if known else keys[0]
+        for key, existing in list(groups.items()):
+            if existing in known:
+                groups[key] = group
+        for key in keys:
+            groups[key] = group
+    return groups
+
+
+def _active_download_job_rows(db: Session) -> list[DownloadJob]:
+    return (
+        db.query(DownloadJob)
+        .filter(
+            DownloadJob.status.in_(
+                {
+                    DownloadJobStatus.checking.value,
+                    DownloadJobStatus.searching.value,
+                    DownloadJobStatus.queued.value,
+                    DownloadJobStatus.paused.value,
+                    DownloadJobStatus.downloading.value,
+                    DownloadJobStatus.repairing.value,
+                    DownloadJobStatus.unpacking.value,
+                    DownloadJobStatus.moving.value,
+                    DownloadJobStatus.stalled.value,
+                    DownloadJobStatus.importing.value,
+                    DownloadJobStatus.needs_review.value,
+                }
+            )
+        )
+        .order_by(DownloadJob.created_at.asc(), DownloadJob.id.asc())
+        .all()
+    )
 
 
 def _tracked_qbt_hashes_by_identity(db: Session) -> dict[str, set[str]]:
@@ -1013,26 +1068,28 @@ def _reconcile_duplicate_qbt_downloads(db: Session, qbt) -> int:
     if not getattr(qbt, 'enabled', False):
         return 0
 
-    active_keys = _active_download_identity_keys(db)
-    if not active_keys:
+    groups = _duplicate_download_groups(db)
+    if not groups:
         return 0
 
-    torrents_by_key: dict[str, list[dict]] = {}
+    torrents_by_group: dict[str, list[dict]] = {}
     for torrent in download_client_service.get_all_qbt_torrents(qbt):
         torrent_hash = str(torrent.get('hash') or '').strip().lower()
         if not torrent_hash or not _is_incomplete_qbt_torrent(torrent):
             continue
-        key = _torrent_identity_key(torrent)
-        if key not in active_keys:
+        group = groups.get(_torrent_identity_key(torrent) or '')
+        if group is None:
             continue
-        torrents_by_key.setdefault(key, []).append(torrent)
+        torrents_by_group.setdefault(group, []).append(torrent)
 
     tracked_hashes = _tracked_qbt_hashes_by_identity(db)
     removed = 0
-    for key, torrents in torrents_by_key.items():
+    for torrents in torrents_by_group.values():
         if len(torrents) <= 1:
             continue
-        tracked = tracked_hashes.get(key, set())
+        tracked: set[str] = set()
+        for torrent in torrents:
+            tracked |= tracked_hashes.get(_torrent_identity_key(torrent) or '', set())
 
         def keep_score(torrent: dict) -> tuple[int, float, int]:
             torrent_hash = str(torrent.get('hash') or '').strip().lower()
@@ -1044,6 +1101,7 @@ def _reconcile_duplicate_qbt_downloads(db: Session, qbt) -> int:
 
         keep = max(torrents, key=keep_score)
         keep_hash = str(keep.get('hash') or '').strip().lower()
+        key = _torrent_identity_key(keep) or ''
         _retarget_download_jobs_to_client_item(
             db,
             key,
@@ -1091,27 +1149,28 @@ def _reconcile_duplicate_sab_downloads(db: Session, sab) -> int:
     if not getattr(sab, 'enabled', False):
         return 0
 
-    active_keys = _active_download_identity_keys(db)
-    if not active_keys:
+    groups = _duplicate_download_groups(db)
+    if not groups:
         return 0
 
-    items_by_key: dict[str, list[dict]] = {}
+    items_by_group: dict[str, list[dict]] = {}
     for item in download_client_service.get_sab_queue_items(sab):
         nzo_id = str(item.get('nzo_id') or '').strip()
         if not nzo_id:
             continue
-        name = str(item.get('name') or '')
-        key = _tv_download_identity_key(name) or _loose_download_identity_key(name) or _release_identity_key(name) or media_identity_key(name)
-        if key not in active_keys:
+        group = groups.get(_client_item_identity_key(str(item.get('name') or '')) or '')
+        if group is None:
             continue
-        items_by_key.setdefault(key, []).append(item)
+        items_by_group.setdefault(group, []).append(item)
 
     tracked_nzos = _tracked_sab_nzos_by_identity(db)
     removed = 0
-    for key, items in items_by_key.items():
+    for items in items_by_group.values():
         if len(items) <= 1:
             continue
-        tracked = tracked_nzos.get(key, set())
+        tracked: set[str] = set()
+        for item in items:
+            tracked |= tracked_nzos.get(_client_item_identity_key(str(item.get('name') or '')) or '', set())
 
         def keep_score(item: dict) -> tuple[int, float, int]:
             nzo_id = str(item.get('nzo_id') or '').strip()
@@ -1131,6 +1190,7 @@ def _reconcile_duplicate_sab_downloads(db: Session, sab) -> int:
 
         keep = max(items, key=keep_score)
         keep_nzo = str(keep.get('nzo_id') or '').strip()
+        key = _client_item_identity_key(str(keep.get('name') or '')) or ''
         _retarget_download_jobs_to_client_item(
             db,
             key,
@@ -1187,8 +1247,7 @@ def _find_sab_queue_item_for_download_job(dj: DownloadJob, sab) -> dict | None:
         name = str(item.get('name') or '')
         if not _release_matches_edition(name, expected_edition):
             continue
-        item_keys = _download_identity_keys(name)
-        if target_keys.isdisjoint(item_keys):
+        if not _client_item_name_matches_download_job(name, dj):
             continue
         candidates.append(item)
 
@@ -2557,13 +2616,32 @@ def _search_passes_for_job(dj: DownloadJob, profile: LibraryProfile) -> list[dic
     return search_passes
 
 
+def _source_year_position(clean_stem: str) -> tuple[int | None, int | None]:
+    """Locate the release year in a file name; returns (position, year).
+
+    A title can itself be or contain a year ("1917 (2019)", "Blade Runner
+    2049 (2017)", "2001 A Space Odyssey 1968"). The year in parentheses wins;
+    otherwise the last one, and never a number that starts the name.
+    """
+    paren_match = re.search(r'\(((?:19|20)\d{2})\)', clean_stem)
+    if paren_match and clean_stem[:paren_match.start()].strip():
+        return paren_match.start(1), int(paren_match.group(1))
+    matches = [
+        match
+        for match in re.finditer(r'\b(?:19|20)\d{2}\b', clean_stem)
+        if clean_stem[:match.start()].strip(' ([{')
+    ]
+    if not matches:
+        return None, None
+    return matches[-1].start(), int(matches[-1].group(0))
+
+
 def _extract_source_title_and_year(source_path: str) -> tuple[str, int | None]:
     stem = Path(source_path or '').stem
     clean = re.sub(r'[._]', ' ', stem)
-    year_match = re.search(r'\b(19|20)\d{2}\b', clean)
-    year: int | None = int(year_match.group(0)) if year_match else None
-    if year_match:
-        title = re.sub(r'[\s()\[\]{}._-]+$', '', clean[:year_match.start()]).strip()
+    year_start, year = _source_year_position(clean)
+    if year_start is not None:
+        title = re.sub(r'[\s()\[\]{}._-]+$', '', clean[:year_start]).strip()
     else:
         title = clean.strip()
     if _infer_search_categories(source_path) != [5000]:
@@ -2573,8 +2651,22 @@ def _extract_source_title_and_year(source_path: str) -> tuple[str, int | None]:
     return title, year
 
 
+def _fold_title_for_matching(value: str) -> str:
+    """Normalize a title so spelling variants of one title compare equal.
+
+    Accents are folded ("Amélie" = "Amelie") and apostrophes dropped
+    ("Schindler's" = "Schindlers"), including a possessive whose apostrophe
+    was written as a separator ("Schindler.s.List").
+    """
+    text = unicodedata.normalize('NFKD', str(value or ''))
+    text = ''.join(char for char in text if not unicodedata.combining(char))
+    text = re.sub(r"['\u2018\u2019\u02bc`\u00b4]", '', text)
+    text = _normalize_release_title(text)
+    return re.sub(r'\b([a-z]{2,}) s\b', r'\1s', text)
+
+
 def _title_tokens_for_matching(value: str) -> list[str]:
-    normalized = _normalize_release_title(value)
+    normalized = _fold_title_for_matching(value)
     raw_tokens = re.findall(r'[a-z0-9]+', normalized)
     stopwords = {'the', 'a', 'an', 'and', 'movie'}
     tokens = [token for token in raw_tokens if len(token) > 2 and token not in stopwords]
@@ -2634,6 +2726,44 @@ def _release_has_multi_episode_marker(release_title: str) -> bool:
     return len(set(episode_codes)) > 1
 
 
+def _release_matches_short_source_title(
+    release_title: str,
+    source_title: str,
+    source_year: int | None,
+    source_season: int | None,
+    source_episode: int | None,
+) -> bool:
+    """Match a title that has no word longer than two letters ("Up", "It", "24").
+
+    Word overlap cannot identify such a title, so the release must start with
+    exactly the title, followed directly by its year (movie) or its episode
+    code (TV). A title with no readable words at all cannot be verified.
+    """
+    title_words = re.findall(r'[^\W_]+', _fold_title_for_matching(source_title))
+    if not title_words:
+        return False
+    release_words = re.findall(r'[^\W_]+', _fold_title_for_matching(release_title))
+    rest = release_words[len(title_words):]
+    if release_words[:len(title_words)] != title_words or not rest:
+        return False
+
+    year_pattern = r'(?:19|20)\d{2}'
+    if source_season is not None and source_episode is not None:
+        if _release_has_multi_episode_marker(release_title):
+            return False
+        if _extract_season_episode(release_title) != (source_season, source_episode):
+            return False
+        if re.fullmatch(year_pattern, rest[0]) and len(rest) > 1:
+            rest = rest[1:]
+        return bool(re.fullmatch(r's\d{1,2}e\d{1,3}|\d{1,2}x\d{1,3}', rest[0]))
+
+    if _is_probable_tv_episode_title(release_title):
+        return False
+    if not re.fullmatch(year_pattern, rest[0]):
+        return False
+    return source_year is None or int(rest[0]) == source_year
+
+
 def _release_matches_source_title(release_title: str, source_path: str) -> bool:
     source_season, source_episode = _extract_season_episode(source_path)
     source_title, source_year = _extract_source_title_and_year(source_path)
@@ -2647,9 +2777,15 @@ def _release_matches_source_title(release_title: str, source_path: str) -> bool:
             source_year = tv_year
     source_tokens = _title_tokens_for_matching(source_title)
     if not source_tokens:
-        return True
+        return _release_matches_short_source_title(
+            release_title,
+            source_title,
+            source_year,
+            source_season,
+            source_episode,
+        )
 
-    normalized_release = _normalize_release_title(release_title)
+    normalized_release = _fold_title_for_matching(release_title)
     release_tokens = _title_tokens_for_matching(release_title)
     if not release_tokens:
         return False
@@ -2730,8 +2866,8 @@ def _release_match_confidence_score(release_title: str, source_path: str) -> int
 
     coverage = len(source_tokens & release_tokens) / len(source_tokens)
     score = int(round(45 * coverage))
-    normalized_source = _normalize_release_title(source_title).strip()
-    normalized_release = _normalize_release_title(release_title).strip()
+    normalized_source = _fold_title_for_matching(source_title).strip()
+    normalized_release = _fold_title_for_matching(release_title).strip()
     if normalized_source and normalized_release.startswith(normalized_source):
         score += 20
 
