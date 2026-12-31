@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 import os
@@ -78,6 +78,7 @@ _FFPROBE_TIMEOUT_SECS = 60
 _FFMPEG_CONCAT_TIMEOUT_SECS = 3600
 _ACTIVE_FFMPEG_PROCESSES: dict[int, subprocess.Popen] = {}
 _ACTIVE_FFMPEG_POSITIONS: dict[int, float] = {}
+_ACTIVE_RUNS: dict[int, 'ActiveRun'] = {}
 # When QSV fails at runtime (MFX session error), try the VAAPI equivalent before
 # giving up.  VAAPI uses the iHD driver directly — no VPL runtime needed.
 _QSV_VAAPI_FALLBACK: dict[str, str] = {
@@ -113,6 +114,21 @@ class OptimizationMetrics:
     used_fallback: bool = False
     fallback_reason: str | None = None
     error_message: str | None = None
+    # stop_active_ffmpeg() ended this encode. Whoever called it owns the job's
+    # next status, which may not be committed yet.
+    stop_requested: bool = False
+
+
+@dataclass
+class ActiveRun:
+    """State of one optimize_video() call, reachable from other threads.
+
+    A fresh object per run, so a stop request can never carry over to a later
+    run of the same job.
+    """
+    stop_requested: Event = field(default_factory=Event)
+    # Source position already on disk when this run started.
+    resume_offset: float = 0.0
 
 
 @dataclass
@@ -192,6 +208,11 @@ def delete_partial_output(settings: Any, job_id: int) -> None:
 
 def stop_active_ffmpeg(job_id: int, wait_seconds: float = 5.0) -> bool:
     with _ACTIVE_FFMPEG_LOCK:
+        # Mark the run before signalling the process: the encoder must be able to
+        # tell a requested stop from a failure as soon as FFmpeg exits.
+        run = _ACTIVE_RUNS.get(job_id)
+        if run is not None:
+            run.stop_requested.set()
         process = _ACTIVE_FFMPEG_PROCESSES.get(job_id)
     if process is None:
         return False
@@ -213,9 +234,17 @@ def stop_active_ffmpeg(job_id: int, wait_seconds: float = 5.0) -> bool:
 
 
 def get_active_position(job_id: int) -> float | None:
-    """Return the most recently reported encode position (seconds) for an active job."""
+    """Return the most recently reported encode position (seconds) for an active job.
+
+    A resumed encode never reports less than what it resumed from, so pausing it
+    before FFmpeg prints its first progress line keeps the saved position.
+    """
     with _ACTIVE_FFMPEG_LOCK:
-        return _ACTIVE_FFMPEG_POSITIONS.get(job_id)
+        position = _ACTIVE_FFMPEG_POSITIONS.get(job_id)
+        run = _ACTIVE_RUNS.get(job_id)
+    if run is not None and run.resume_offset > (position or 0.0):
+        return run.resume_offset
+    return position
 
 
 def _is_same_filesystem(source_path: Path, destination_dir: Path) -> bool:
@@ -899,7 +928,7 @@ def _run_ffmpeg(
         )
     except OSError as exc:
         logger.error('[%s] Failed to launch FFmpeg: %s', job_tag, exc)
-        return None, 0.0, None, False, []
+        return None, 0.0, None, bool(should_cancel and should_cancel()), []
 
     _watchdog_stop: Event | None = None
     if job_id is not None:
@@ -990,6 +1019,10 @@ def _run_ffmpeg(
                 _ACTIVE_FFMPEG_POSITIONS.pop(job_id, None)
 
     rc = process.returncode
+    if rc != 0 and not was_cancelled and should_cancel and should_cancel():
+        # Killed from outside while no output line was being read.
+        was_cancelled = True
+        logger.info('[%s] FFmpeg stopped on request (return code %s)', job_tag, rc)
     if rc != 0 and not was_cancelled:
         logger.error('[%s] FFmpeg exited with return code %s', job_tag, rc)
         # Log all lines that look like errors first, then a tail of the full output
@@ -1134,12 +1167,75 @@ def _probe_duration_seconds(input_path: str) -> float | None:
 
 def _probe_partial_duration(workspace: Path) -> float | None:
     """Return the encoded duration of the partial output file in the workspace, or None."""
-    if not workspace.exists():
+    partial = _find_partial(workspace)
+    return _probe_encoded_end(partial) if partial is not None else None
+
+
+def _find_partial(workspace: Path) -> Path | None:
+    """Return the saved partial output, ignoring a half-finished merge next to it."""
+    return next(
+        (path for path in workspace.glob('output.partial.*') if not path.name.startswith('output.partial.recovered')),
+        None,
+    )
+
+
+def _probe_encoded_end(path: Path) -> float | None:
+    """Return where the video in an interrupted encode really ends, in seconds.
+
+    The container duration cannot be used here. The Matroska header is written
+    with the length of the source and only corrected when FFmpeg exits cleanly,
+    so a killed encode claims to be complete. Even after a clean exit it covers a
+    subtitle that outlasts the last video frame.
+    """
+    command = [
+        'ffprobe', '-v', 'error',
+        '-select_streams', 'v:0',
+        '-show_entries', 'stream=duration:stream_tags=DURATION',
+        '-of', 'json',
+        str(path),
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=_FFPROBE_TIMEOUT_SECS)
+        stream = json.loads(result.stdout)['streams'][0] if result.returncode == 0 else {}
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, IndexError, TypeError):
         return None
-    partials = list(workspace.glob('output.partial.*'))
-    if not partials:
+    # MP4 keeps a duration per stream; Matroska writes it as a tag on a clean exit.
+    end = _parse_seconds(stream.get('duration')) or _parse_seconds((stream.get('tags') or {}).get('DURATION'))
+    if end:
+        return end
+
+    # Killed before the file was finalised: read the packets themselves.
+    command = [
+        'ffprobe', '-v', 'error',
+        '-select_streams', 'v:0',
+        '-show_entries', 'packet=pts_time,duration_time',
+        '-of', 'csv=p=0',
+        str(path),
+    ]
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False, timeout=_FFMPEG_CONCAT_TIMEOUT_SECS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
         return None
-    return _probe_media_duration(partials[0])
+    end = 0.0
+    for line in result.stdout.splitlines():
+        pts, _, packet_duration = line.partition(',')
+        start = _parse_seconds(pts)
+        if start is not None:
+            end = max(end, start + (_parse_seconds(packet_duration.strip(',')) or 0.0))
+    return end or None
+
+
+def _parse_seconds(value: str | None) -> float | None:
+    """Parse '12.5' or '00:00:12.500000000'."""
+    try:
+        seconds = 0.0
+        for part in str(value).split(':'):
+            seconds = seconds * 60 + float(part)
+        return seconds
+    except ValueError:
+        return None
 
 
 def _probe_media_duration(path: str | Path) -> float | None:
@@ -1176,7 +1272,7 @@ def recover_resume_position(workspace: Path, job_id: int | None = None) -> float
     if not workspace.exists():
         return None
 
-    partial_path = next(workspace.glob('output.partial.*'), None)
+    partial_path = _find_partial(workspace)
     resume_path = next(workspace.glob('output.resume.*'), None)
 
     if partial_path is not None and partial_path.exists() and resume_path is not None and resume_path.exists():
@@ -1192,18 +1288,19 @@ def recover_resume_position(workspace: Path, job_id: int | None = None) -> float
                 merged_partial_path.unlink(missing_ok=True)
                 (workspace / 'concat_list.txt').unlink(missing_ok=True)
         else:
+            merged_partial_path.unlink(missing_ok=True)
             (workspace / 'concat_list.txt').unlink(missing_ok=True)
 
     if partial_path is not None and partial_path.exists():
-        return _probe_media_duration(partial_path)
+        return _probe_encoded_end(partial_path)
 
     if resume_path is not None and resume_path.exists():
         promoted_partial_path = workspace / f'output.partial{resume_path.suffix}'
         try:
             os.replace(resume_path, promoted_partial_path)
-            return _probe_media_duration(promoted_partial_path)
+            return _probe_encoded_end(promoted_partial_path)
         except OSError:
-            return _probe_media_duration(resume_path)
+            return _probe_encoded_end(resume_path)
 
     return None
 
@@ -1575,11 +1672,43 @@ def _build_resume_command(
     command.extend(video_preset_args)
     command.extend(_video_rate_args(selection.encoder, bitrate_mode, bitrate_mbps, crf, target_height))
     command.extend(_audio_args(audio_mode))
+    # Seeking starts at the keyframe before the cut. Encoded tracks are trimmed to
+    # the exact position, but copied ones would repeat everything since then.
+    command.extend(['-copypriorss', '0'])
     command.extend(['-progress', 'pipe:1', '-nostats', output_path])
     # Never prompt: fallbacks can re-run into an existing workspace file, and
     # FFmpeg would otherwise wait on stdin or refuse ("Not overwriting").
     command[1:1] = ['-nostdin', '-y']
     return command
+
+
+def _disposition_args(path: Path) -> list[str]:
+    """Return -disposition options that repeat the track flags (default, forced...) of a file.
+
+    The concat demuxer does not carry them over.
+    """
+    command = [
+        'ffprobe', '-v', 'error',
+        '-show_entries', 'stream=codec_type:stream_disposition',
+        '-of', 'json',
+        str(path),
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=_FFPROBE_TIMEOUT_SECS)
+        streams = json.loads(result.stdout)['streams'] if result.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return []
+    args: list[str] = []
+    counts: dict[str, int] = {}
+    for stream in streams:
+        kind = {'video': 'v', 'audio': 'a', 'subtitle': 's'}.get(stream.get('codec_type'))
+        if kind is None:
+            continue
+        ordinal = counts.get(kind, 0)
+        counts[kind] = ordinal + 1
+        flags = [name for name, is_set in (stream.get('disposition') or {}).items() if is_set]
+        args.extend([f'-disposition:{kind}:{ordinal}', '+'.join(flags) or '0'])
+    return args
 
 
 def _concat_partial_and_resume(
@@ -1591,9 +1720,14 @@ def _concat_partial_and_resume(
 ) -> bool:
     """Concatenate partial and resume segments into a single output file using stream copy."""
     concat_list_path = workspace_path / 'concat_list.txt'
+    # The second segment was encoded from exactly this position. Unless told, the
+    # demuxer would place it after the duration in the first one's header, which
+    # can be the length of the whole source (see _probe_encoded_end).
+    partial_end = _probe_encoded_end(partial_path)
+    outpoint = f'outpoint {partial_end}\n' if partial_end else ''
     try:
         concat_list_path.write_text(
-            f"file '{partial_path}'\nfile '{resume_path}'\n"
+            f"file '{partial_path}'\n{outpoint}file '{resume_path}'\n"
         )
     except OSError as exc:
         logger.error('[job %s] Failed to write concat list: %s', job_id, exc)
@@ -1604,7 +1738,16 @@ def _concat_partial_and_resume(
         '-f', 'concat',
         '-safe', '0',
         '-i', str(concat_list_path),
+        # The concat demuxer drops the title, chapters and track flags; take them
+        # from the first segment, which was written with the full chapter list.
+        '-i', str(partial_path),
+        # Without explicit maps FFmpeg keeps one stream per type. Data streams are
+        # left out: MP4 exposes its chapter track as one and refuses to mux it.
+        '-map', '0:v', '-map', '0:a?', '-map', '0:s?', '-map', '0:t?',
+        '-map_metadata', '1',
+        '-map_chapters', '1',
         '-c', 'copy',
+        *_disposition_args(partial_path),
         str(combined_path),
     ]
     job_tag = f'job {job_id}' if job_id is not None else 'adhoc'
@@ -1897,6 +2040,48 @@ def optimize_video(
     encoder_selected_callback: Callable[[str, bool], None] | None = None,
     resume_position_seconds: float | None = None,
 ) -> OptimizationMetrics:
+    run = ActiveRun(resume_offset=float(resume_position_seconds or 0.0))
+
+    def stop_or_cancel_requested() -> bool:
+        return run.stop_requested.is_set() or bool(should_cancel and should_cancel())
+
+    if job_id is not None:
+        with _ACTIVE_FFMPEG_LOCK:
+            _ACTIVE_RUNS[job_id] = run
+    try:
+        metrics = _run_optimization(
+            input_path,
+            settings,
+            job_id,
+            progress_callback,
+            stop_or_cancel_requested,
+            encoder_selected_callback,
+            resume_position_seconds,
+        )
+    finally:
+        if job_id is not None:
+            with _ACTIVE_FFMPEG_LOCK:
+                if _ACTIVE_RUNS.get(job_id) is run:
+                    del _ACTIVE_RUNS[job_id]
+
+    if run.stop_requested.is_set():
+        metrics.stop_requested = True
+        if metrics.status == 'failed':
+            metrics.status = 'cancelled'
+            metrics.skipped_reason = None
+            metrics.error_message = None
+    return metrics
+
+
+def _run_optimization(
+    input_path: str,
+    settings,
+    job_id: int | None,
+    progress_callback: Callable[[dict[str, float | int | None]], None] | None,
+    should_cancel: Callable[[], bool],
+    encoder_selected_callback: Callable[[str, bool], None] | None,
+    resume_position_seconds: float | None,
+) -> OptimizationMetrics:
     job_tag = f'job {job_id}' if job_id is not None else 'adhoc'
     profile = _profile_from_settings(settings)
     workspace_path = _job_workspace_path(settings, job_id)
@@ -1961,7 +2146,12 @@ def optimize_video(
 
     # Check whether we can resume from a previously saved partial output.
     # A resume is valid when a resume position is given AND the partial file still exists.
-    existing_partial = next(workspace_path.glob('output.partial.*'), None) if workspace_path.exists() else None
+    # The given position is only what the job last reported. Continue from what is
+    # on disk instead, which also folds in the segment of an earlier interrupted
+    # resume; seeking anywhere else leaves a hole in the joined output.
+    if resume_position_seconds is not None and resume_position_seconds > 0:
+        resume_position_seconds = recover_resume_position(workspace_path, job_id) or 0.0
+    existing_partial = _find_partial(workspace_path)
     can_resume = (
         resume_position_seconds is not None
         and resume_position_seconds > 0
@@ -2074,6 +2264,10 @@ def optimize_video(
         encoder_selected_callback(selection.encoder, selection.use_qsv or selection.use_vaapi)
 
     resume_offset_seconds = float(resume_position_seconds or 0.0) if can_resume else 0.0
+    if job_id is not None:
+        with _ACTIVE_FFMPEG_LOCK:
+            if job_id in _ACTIVE_RUNS:
+                _ACTIVE_RUNS[job_id].resume_offset = resume_offset_seconds
     resume_progress_callback = None
     remaining_duration = None
     resume_segment_path = None
@@ -2082,7 +2276,8 @@ def optimize_video(
         # Encode only the remaining portion into a separate segment file.
         container = _container_from_profile(profile)
         resume_segment_path = workspace_path / f'output.resume.{container}'
-        # Remove any stale resume segment left by a prior interrupted attempt
+        # recover_resume_position() has already merged a usable one into the partial.
+        # One that is still here could not be merged; its stretch is encoded again
         # (the command also passes -y, but don't rely on overwriting stale data).
         for _stale in workspace_path.glob('output.resume.*'):
             _stale.unlink(missing_ok=True)
@@ -2322,7 +2517,7 @@ def optimize_video(
         metrics,
     )
 
-    if return_code is None:
+    if return_code is None and not was_cancelled:
         logger.error('[%s] FFmpeg could not be launched (binary missing or not executable)', job_tag)
         metrics.status = 'failed'
         metrics.skipped_reason = 'ffmpeg_unavailable'

@@ -58,6 +58,10 @@ _last_error: str | None = None
 _last_error_at: datetime | None = None
 _hold_reasons: dict[int, str] = {}
 _hold_reasons_lock = Lock()
+# Longest a worker waits for the caller that stopped its encode to commit the
+# job's next status. Stopping FFmpeg takes up to 7s per job, and some callers
+# stop several jobs before they commit.
+_STOP_STATUS_WAIT_SECS = 30.0
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +94,21 @@ def _should_cancel(db: Session, job_id: int) -> bool:
     # status and stop ffmpeg. Treat that as a stop so the encoder fallback chain
     # doesn't launch another ffmpeg for a job that is no longer running.
     return job.status not in {'starting', 'preflight', 'running'}
+
+
+def _wait_for_stop_status(db: Session, job_id: int) -> None:
+    """Give whoever stopped the encode time to commit the job's next status.
+
+    Several callers stop FFmpeg first and commit 'paused', 'queued' or
+    'aborting' (or delete the row) afterwards. Finishing the job before that
+    would record it as cancelled and close the work linked to it.
+    """
+    deadline = time.monotonic() + _STOP_STATUS_WAIT_SECS
+    while time.monotonic() < deadline:
+        db.expire_all()
+        if _should_cancel(db, job_id):
+            return
+        stop_event.wait(0.05)
 
 
 def _mark_finished(job: Job) -> None:
@@ -413,6 +432,8 @@ def _process_job(job_id: int) -> None:
             resume_position_seconds=resume_position,
         )
 
+        if metrics.stop_requested:
+            _wait_for_stop_status(db, job_id)
         db.expire_all()
         job = db.query(Job).filter(Job.id == job_id).first()
         if job is None:
@@ -631,6 +652,10 @@ def _restart_paused_schedule_jobs(db: Session, settings: Settings, now: datetime
 
         # Preserve the partial output so the job can resume from its saved
         # position rather than re-encoding from the start.
+        if not job.resume_position_seconds:
+            # FFmpeg can go without reporting a position; look at what it wrote.
+            workspace = Path(coerce_workspace_root(settings.workspace_root)) / str(job.id)
+            job.resume_position_seconds = _probe_partial_duration(workspace)
         job.status = 'queued'
         job.fps = None
         job.eta_seconds = None
@@ -675,8 +700,9 @@ def _enforce_library_schedule_policies(db: Session, settings: Settings, now: dat
             continue
 
         current_position = get_active_position(job.id)
-        stop_active_ffmpeg(job.id)
         db.refresh(job)
+        if job.status != 'running':
+            continue
         job.status = 'paused_schedule'
         job.cancel_requested = False
         job.eta_seconds = None
@@ -684,6 +710,7 @@ def _enforce_library_schedule_policies(db: Session, settings: Settings, now: dat
             job.resume_position_seconds = current_position
         stop_encode_timing(job)
         db.commit()
+        stop_active_ffmpeg(job.id)
         _publish_job(job, throttle_progress=False)
         broker.publish_system_event(
             'schedule_policy_state_changed',
@@ -1273,7 +1300,6 @@ def start_queued_job(job_id: int, *, manual: bool = False) -> tuple[bool, str | 
                     return False, 'Maximum workers already running'
 
                 current_position = get_active_position(running_job.id)
-                stop_active_ffmpeg(running_job.id)
                 db.refresh(running_job)
                 running_job.status = 'paused'
                 running_job.cancel_requested = False
@@ -1282,6 +1308,7 @@ def start_queued_job(job_id: int, *, manual: bool = False) -> tuple[bool, str | 
                     running_job.resume_position_seconds = current_position
                 stop_encode_timing(running_job)
                 db.commit()
+                stop_active_ffmpeg(running_job.id)
                 _publish_job(running_job, throttle_progress=False)
                 broker.publish_system_event('job_paused', job_id=running_job.id)
 

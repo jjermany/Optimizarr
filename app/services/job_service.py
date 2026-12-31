@@ -336,7 +336,6 @@ def pause_job(db: Session, job_id: int) -> Job | None:
     # Capture the current encode position before terminating FFmpeg so we can
     # resume from that offset instead of re-encoding from the beginning.
     current_position = optimization_service.get_active_position(job_id)
-    optimization_service.stop_active_ffmpeg(job_id)
 
     job.status = 'paused'
     job.cancel_requested = False
@@ -344,7 +343,10 @@ def pause_job(db: Session, job_id: int) -> Job | None:
     if current_position is not None and current_position > 0:
         job.resume_position_seconds = current_position
     stop_encode_timing(job)
+    # Commit before stopping FFmpeg so the worker finds the new status as soon as
+    # the process exits.
     db.commit()
+    optimization_service.stop_active_ffmpeg(job_id)
     db.refresh(job)
     return job
 
@@ -359,6 +361,10 @@ def resume_job(db: Session, job_id: int) -> Job | None:
 
     # Do NOT delete the partial output — it will be used to resume encoding from
     # the saved position rather than starting over from the beginning.
+    if not job.resume_position_seconds:
+        # FFmpeg can go without reporting a position; look at what it wrote.
+        workspace = Path(_get_settings(db).workspace_root) / str(job.id)
+        job.resume_position_seconds = _probe_partial_duration(workspace)
     job.status = 'queued'
     job.fps = None
     job.eta_seconds = None
@@ -381,14 +387,13 @@ def abort_job(db: Session, job_id: int) -> Job | None:
         return job
 
     settings = _get_settings(db)
-    optimization_service.stop_active_ffmpeg(job_id)
     was_running = job.status == 'running'
+    worker_active = job.status in {'starting', 'preflight', 'running'}
     # Keep the workspace while a running worker is winding down so an in-flight
     # ffmpeg process does not continue writing into a deleted directory.
     # The worker cooperatively observes cancel_requested and finalizes state.
     job.cancel_requested = True
     if job.status == 'queued':
-        optimization_service.delete_workspace(settings, job_id)
         job.status = 'cancelled'
         job.progress_percent = 0
         job.fps = None
@@ -398,7 +403,7 @@ def abort_job(db: Session, job_id: int) -> Job | None:
         job.cancel_requested = False
         job.completed_at = datetime.now(UTC)
         stop_encode_timing(job)
-    elif job.status in {'starting', 'preflight', 'running'}:
+    elif worker_active:
         job.status = 'aborting'
         job.error_message = 'Aborting by user request'
         job.eta_seconds = None
@@ -406,7 +411,6 @@ def abort_job(db: Session, job_id: int) -> Job | None:
         if was_running:
             stop_encode_timing(job)
     else:
-        optimization_service.delete_workspace(settings, job_id)
         job.status = 'cancelled'
         job.error_message = 'Aborted by user'
         job.progress_percent = 0
@@ -416,7 +420,12 @@ def abort_job(db: Session, job_id: int) -> Job | None:
         job.completed_at = datetime.now(UTC)
         job.cancel_requested = False
         stop_encode_timing(job)
+    # Commit before stopping FFmpeg so the worker finds the new status as soon as
+    # the process exits.
     db.commit()
+    optimization_service.stop_active_ffmpeg(job_id)
+    if not worker_active:
+        optimization_service.delete_workspace(settings, job_id)
     db.refresh(job)
     return job
 
@@ -1083,8 +1092,6 @@ def abort_all_jobs(db: Session) -> list[Job]:
     settings = _get_settings(db)
     now = datetime.now(UTC)
     for job in targets:
-        optimization_service.stop_active_ffmpeg(job.id)
-        optimization_service.delete_workspace(settings, job.id)
         job.status = 'cancelled'
         job.progress_percent = 0
         job.fps = None
@@ -1095,7 +1102,12 @@ def abort_all_jobs(db: Session) -> list[Job]:
         job.completed_at = now
         stop_encode_timing(job)
 
+    # Commit before stopping FFmpeg so each worker finds its job cancelled as
+    # soon as the process exits.
     db.commit()
+    for job in targets:
+        optimization_service.stop_active_ffmpeg(job.id)
+        optimization_service.delete_workspace(settings, job.id)
     for job in targets:
         db.refresh(job)
     return targets
