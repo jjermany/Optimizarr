@@ -1074,7 +1074,7 @@ function SettingsPage({
           <div className="mb-4 flex items-center justify-between rounded-lg border border-slate-800/60 bg-slate-950/30 px-4 py-3">
             <div>
               <p className="text-sm font-medium text-slate-200">Enable qBittorrent</p>
-              <p className="text-xs text-slate-500">Used for torrent releases from Prowlarr. Downloads Optimizarr adds are tagged "optimizarr" and moved to the category below. They seed under qBittorrent's own rules after import.</p>
+              <p className="text-xs text-slate-500">Used for torrent releases from Prowlarr. Downloads Optimizarr adds are tagged "optimizarr" and put in the category below. They seed under qBittorrent's own rules after import.</p>
             </div>
             <Toggle
               ariaLabel="Enable qBittorrent"
@@ -1230,6 +1230,7 @@ function SettingsPage({
                 onChange={(e) => setSabSettings((prev) => ({ ...prev, category: e.target.value }))}
                 placeholder="optimizarr"
               />
+              <p className="break-words text-xs text-slate-400">Finished downloads are removed from SABnzbd automatically after import.</p>
             </FormField>
           </div>
           <div className="mt-5 flex flex-wrap gap-3">

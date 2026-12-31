@@ -1302,6 +1302,10 @@ def test_sab_connection_test_warns_when_category_missing_and_never_creates_it(mo
     assert result['success'] is True
     assert result['version'] == '4.4.1'
     assert ('warning' in result) is expect_warning
+    if expect_warning:
+        # Optimizarr uploads the NZB itself, so Prowlarr's category plays no part.
+        assert 'Prowlarr' not in result['warning']
+        assert 'files new downloads under its Default category' in result['warning']
     assert [call['mode'] for call in calls] == ['version', 'get_cats']
 
 

@@ -57,6 +57,10 @@ class DownloadJob(Base):
     imported_file_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     review_data: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # JSON. What was handed to the download client and has not been confirmed
+    # yet: the one-time tag, the release and the client. Written before the
+    # request is made so a timeout or restart never submits a release twice.
+    pending_submission: Mapped[str | None] = mapped_column(Text, nullable=True)
     encode_job_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
     download_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

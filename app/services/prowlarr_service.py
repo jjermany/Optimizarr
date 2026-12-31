@@ -137,8 +137,8 @@ def get_download_clients(settings: ProwlarrSettings) -> list[dict]:
         return []
 
 
-def get_indexers(settings: ProwlarrSettings) -> list[dict]:
-    """Return configured Prowlarr indexers (includes priority metadata)."""
+def list_indexers(settings: ProwlarrSettings) -> list[dict] | None:
+    """Return configured Prowlarr indexers (priority and seed settings), or None when unreadable."""
     try:
         api_key = secrets_store.decrypt_secret(settings.api_key)
         url = f"{settings.host.rstrip('/')}/api/v1/indexer"
@@ -149,39 +149,59 @@ def get_indexers(settings: ProwlarrSettings) -> list[dict]:
         )
         resp.raise_for_status()
         payload = resp.json()
-        return payload if isinstance(payload, list) else []
+        if not isinstance(payload, list):
+            raise ValueError('unexpected indexer payload')
+        return [item for item in payload if isinstance(item, dict)]
     except Exception as exc:
-        logger.warning('Prowlarr indexer query failed: %s', exc)
-        return []
+        logger.warning('Prowlarr indexer query failed: %s', type(exc).__name__)
+        return None
 
 
-def grab(
-    settings: ProwlarrSettings,
-    guid: str,
-    indexer_id: int,
-    download_client_id: int | None = None,
-) -> dict | None:
-    """
-    Send a release to the configured download client via Prowlarr's grab endpoint.
-    Returns the response dict (may contain downloadId/hash) or None on failure.
-    """
+def _seed_number(value: object) -> float | None:
+    """A seed setting as a number; None when blank or unusable."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
     try:
-        api_key = secrets_store.decrypt_secret(settings.api_key)
-        url = f"{settings.host.rstrip('/')}/api/v1/search"
-        payload: dict[str, int | str] = {'guid': guid, 'indexerId': indexer_id}
-        if isinstance(download_client_id, int):
-            payload['downloadClientId'] = download_client_id
-        resp = httpx.post(
-            url,
-            json=payload,
-            headers={'X-Api-Key': api_key},
-            timeout=_DEFAULT_TIMEOUT,
-        )
-        resp.raise_for_status()
-        return resp.json()
-    except httpx.HTTPStatusError as exc:
-        logger.warning('Prowlarr grab failed HTTP %s: %s', exc.response.status_code, exc.response.text[:200])
+        number = float(value)
+    except (TypeError, ValueError):
         return None
-    except Exception as exc:
-        logger.warning('Prowlarr grab error: %s', exc)
+    if number != number or number < 0 or number in (float('inf'),):
         return None
+    return number
+
+
+def indexer_seed_settings(indexer: object, *, season_pack: bool = False) -> dict[str, float | int]:
+    """Seed limits configured on a Prowlarr torrent indexer.
+
+    Returns ``ratio_limit`` and/or ``seeding_time_limit`` (minutes), leaving out
+    whatever is blank so the download client's global limit applies. A season
+    pack uses ``packSeedTime``, falling back to ``seedTime`` when that is blank.
+    """
+    values: dict[str, object] = {}
+    if isinstance(indexer, dict):
+        for item in indexer.get('fields') or []:
+            if isinstance(item, dict):
+                name = str(item.get('name') or '')
+                if name.startswith('torrentBaseSettings.'):
+                    values[name.split('.', 1)[1]] = item.get('value')
+        nested = indexer.get('torrentBaseSettings')
+        if isinstance(nested, dict):
+            for key, value in nested.items():
+                values.setdefault(str(key), value)
+
+    limits: dict[str, float | int] = {}
+    ratio = _seed_number(values.get('seedRatio'))
+    if ratio is not None:
+        limits['ratio_limit'] = ratio
+    seed_time = _seed_number(values.get('seedTime'))
+    if season_pack:
+        pack_time = _seed_number(values.get('packSeedTime'))
+        if pack_time is not None:
+            seed_time = pack_time
+    if seed_time is not None:
+        limits['seeding_time_limit'] = int(seed_time)
+    return limits

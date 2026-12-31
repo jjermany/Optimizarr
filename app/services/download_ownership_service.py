@@ -6,7 +6,9 @@ setting the category to ``radarr`` must not turn Radarr's downloads into ours.
 
 An item is ours when either
 
-* this app's grab created it, which is recorded in ``download_client_items``, or
+* Optimizarr added it to the client itself, which is recorded in
+  ``download_client_items`` (a torrent is recognized by the one-time tag its
+  add carried, an NZB by the id SABnzbd returned for the upload), or
 * it predates that table and matches the narrow legacy rule:
   - qBittorrent: tagged ``optimizarr`` AND its category is ``optimizarr`` or
     the category Prowlarr's qBittorrent client uses (only ``optimizarr`` when
@@ -34,10 +36,10 @@ QBITTORRENT = 'qbittorrent'
 SABNZBD = 'sabnzbd'
 LEGACY_CATEGORY = 'optimizarr'
 
-# A recorded torrent must have been added by the time its grab returned. A
+# A recorded torrent must have been added by the time it was recorded. A
 # torrent with the same hash that shows up later was added by something else
-# (for example the grab never reached qBittorrent and another app added the
-# release afterwards), so the record does not cover it.
+# (for example ours was removed and another app added the release
+# afterwards), so the record does not cover it.
 _ADDED_AFTER_RECORD_TOLERANCE_SECONDS = 300
 
 _PROWLARR_CATEGORY_TTL_SECONDS = 300
@@ -73,7 +75,7 @@ def get_owned_item(db: Session, client_type: str, client_id: object) -> Download
 
 
 def record_owned_item(db: Session, client_type: str, client_id: object, *, category: str | None = None) -> bool:
-    """Record that an Optimizarr grab created this client item."""
+    """Record that Optimizarr added this client item."""
     normalized_type = str(client_type or '').strip().lower()
     normalized_id = normalize_client_id(normalized_type, client_id)
     if normalized_type not in {QBITTORRENT, SABNZBD} or not normalized_id:
@@ -145,14 +147,6 @@ def _prowlarr_qbt_categories(db: Session) -> set[str] | None:
         _PROWLARR_CATEGORY_TTL_SECONDS if categories is not None else _PROWLARR_CATEGORY_FAILURE_TTL_SECONDS
     )
     return categories
-
-
-def prowlarr_qbt_categories(db: Session) -> set[str] | None:
-    """Non-blank categories Prowlarr's qBittorrent client(s) assign; None when unreadable.
-
-    An empty set means Prowlarr was read and its client assigns no category.
-    """
-    return _prowlarr_qbt_categories(db)
 
 
 def _row_covers_torrent(row: DownloadClientItem, torrent: dict) -> bool:

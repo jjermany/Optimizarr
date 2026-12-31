@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from pathlib import Path
 import re
 
@@ -42,6 +43,19 @@ _QBT_PAUSED_STATES = {'pausedDL', 'stoppedDL'}
 MEDIA_SUFFIXES = {'.mkv', '.mp4'}
 
 _QBT_TAG = 'optimizarr'
+# Every torrent Optimizarr adds carries one extra tag that nothing else uses,
+# "optimizarr-<uuid>". The torrent found under that tag afterwards is the one
+# this add created, whatever name or hash qBittorrent gave it. The tag is
+# removed again once ownership is recorded.
+QBT_ONE_TIME_TAG_RE = re.compile(r'^optimizarr-[0-9a-f]{32}$')
+_SUBMIT_TIMEOUT = 60
+
+# What is known about an add request after it was made.
+ADD_NOT_SENT = 'not_sent'    # the client was never asked: nothing was added
+ADD_ANSWERED = 'answered'    # the client answered; what it did is looked up, not read from the answer
+ADD_UNKNOWN = 'unknown'      # no usable answer: the item may or may not exist
+ADD_ACCEPTED = 'accepted'    # SABnzbd returned the id of the new job
+ADD_REJECTED = 'rejected'    # SABnzbd answered without an id
 DEFAULT_DOWNLOAD_CATEGORY = 'optimizarr'
 # States a finished torrent sits in once qBittorrent has stopped seeding it:
 # 'stoppedUP' on qBittorrent 5, 'pausedUP' on qBittorrent 4.
@@ -333,8 +347,7 @@ def list_qbt_torrents(s: QBittorrentSettings) -> list[dict] | None:
 def get_all_qbt_torrents(s: QBittorrentSettings) -> list[dict]:
     """Return ALL torrents from qBittorrent (no tag filter).
 
-    Used to recover a torrent hash when Prowlarr's grab response didn't
-    include one.  Each dict includes at minimum: hash, name, added_on,
+    Each dict includes at minimum: hash, name, added_on,
     state, content_path, save_path, progress. Returns [] on failure.
     """
     torrents = list_qbt_torrents(s)
@@ -381,6 +394,215 @@ def _as_number(value: object) -> float | None:
 _QBT_INACTIVE_STOP_SLACK_SECONDS = 360
 _LIMIT_NONE = 'none'
 _LIMIT_UNKNOWN = 'unknown'
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# qBittorrent — adding torrents
+# ─────────────────────────────────────────────────────────────────────────────
+
+def new_qbt_one_time_tag() -> str:
+    return f'{_QBT_TAG}-{uuid.uuid4().hex}'
+
+
+def is_qbt_one_time_tag(tag: object) -> bool:
+    return bool(QBT_ONE_TIME_TAG_RE.fullmatch(str(tag or '').strip().lower()))
+
+
+def qbt_torrent_tags(torrent: dict | None) -> set[str]:
+    if not isinstance(torrent, dict):
+        return set()
+    return {part.strip().lower() for part in str(torrent.get('tags') or '').split(',') if part.strip()}
+
+
+def _format_limit(value: float | int) -> str:
+    number = float(value)
+    return str(int(number)) if number == int(number) else repr(number)
+
+
+def add_qbt_torrent(
+    s: QBittorrentSettings,
+    *,
+    category: str,
+    one_time_tag: str,
+    torrent_file: bytes | None = None,
+    magnet: str | None = None,
+    ratio_limit: float | None = None,
+    seeding_time_limit: int | None = None,
+) -> str:
+    """Add a torrent file or magnet link to qBittorrent in Optimizarr's category.
+
+    The torrent gets the ``optimizarr`` tag and ``one_time_tag``. No save
+    path, Automatic Torrent Management mode or stopped state is sent, so
+    qBittorrent's own settings and the category decide those. Share limits are
+    sent only when given, so qBittorrent's global limits apply otherwise.
+
+    The answer is not interpreted ("Ok.", "Fails.", HTTP 409 and JSON all occur
+    depending on the version): callers look the torrent up by ``one_time_tag``.
+    Returns ADD_NOT_SENT, ADD_ANSWERED or ADD_UNKNOWN.
+    """
+    if not is_qbt_one_time_tag(one_time_tag) or bool(torrent_file) == bool(magnet):
+        return ADD_NOT_SENT
+    try:
+        client = _qbt_session(s)
+        _ensure_qbt_tag(client)
+        if not _ensure_qbt_category(client, category):
+            return ADD_NOT_SENT
+    except Exception as exc:
+        logger.warning('qBittorrent could not be prepared for an add: %s', type(exc).__name__)
+        return ADD_NOT_SENT
+
+    data: dict[str, str] = {'category': category, 'tags': f'{_QBT_TAG},{one_time_tag}'}
+    if ratio_limit is not None:
+        data['ratioLimit'] = _format_limit(ratio_limit)
+    if seeding_time_limit is not None:
+        data['seedingTimeLimit'] = str(int(seeding_time_limit))
+    try:
+        if torrent_file:
+            resp = client.post(
+                '/api/v2/torrents/add',
+                data=data,
+                files={'torrents': ('release.torrent', torrent_file, 'application/x-bittorrent')},
+                timeout=_SUBMIT_TIMEOUT,
+            )
+        else:
+            resp = client.post('/api/v2/torrents/add', data={**data, 'urls': magnet}, timeout=_SUBMIT_TIMEOUT)
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        logger.warning('qBittorrent add was not sent: %s', type(exc).__name__)
+        return ADD_NOT_SENT
+    except Exception as exc:
+        # The magnet link is part of the request: never log the exception text.
+        logger.warning('qBittorrent add got no answer: %s', type(exc).__name__)
+        return ADD_UNKNOWN
+    logger.info('qBittorrent add answered HTTP %d %r', resp.status_code, resp.text[:40])
+    if resp.status_code >= 500:
+        # A server error says nothing about whether the torrent was added.
+        return ADD_UNKNOWN
+    return ADD_ANSWERED
+
+
+def find_qbt_torrents_by_tag(s: QBittorrentSettings, tag: str) -> list[dict] | None:
+    """Return the torrents carrying ``tag``, or None when qBittorrent cannot be read."""
+    wanted = str(tag or '').strip().lower()
+    if not wanted:
+        return []
+    try:
+        client = _qbt_session(s)
+        resp = client.get('/api/v2/torrents/info', params={'tag': wanted})
+        resp.raise_for_status()
+        payload = resp.json()
+        if not isinstance(payload, list):
+            raise ValueError('unexpected torrents/info payload')
+    except Exception as exc:
+        logger.warning('Failed to look up qBittorrent torrents by tag: %s', exc)
+        return None
+    # A qBittorrent that does not know the tag filter returns every torrent,
+    # so the tag is always checked here as well.
+    return [item for item in payload if isinstance(item, dict) and wanted in qbt_torrent_tags(item)]
+
+
+def list_qbt_tags(s: QBittorrentSettings) -> list[str] | None:
+    """Return every tag qBittorrent knows, or None when unreadable."""
+    try:
+        client = _qbt_session(s)
+        resp = client.get('/api/v2/torrents/tags')
+        resp.raise_for_status()
+        payload = resp.json()
+        if not isinstance(payload, list):
+            raise ValueError('unexpected torrents/tags payload')
+        return [str(item) for item in payload]
+    except Exception as exc:
+        logger.warning('Failed to list qBittorrent tags: %s', exc)
+        return None
+
+
+def clear_qbt_one_time_tag(s: QBittorrentSettings, tag: str, torrent_hash: str | None = None) -> bool:
+    """Take a one-time tag off its torrent and delete it from qBittorrent's tag list.
+
+    Refuses anything that is not a one-time tag, so the ``optimizarr`` tag and
+    other apps' tags can never be removed through here.
+    """
+    wanted = str(tag or '').strip().lower()
+    if not is_qbt_one_time_tag(wanted):
+        return False
+    try:
+        client = _qbt_session(s)
+        if torrent_hash:
+            client.post(
+                '/api/v2/torrents/removeTags',
+                data={'hashes': str(torrent_hash).lower(), 'tags': wanted},
+            ).raise_for_status()
+        client.post('/api/v2/torrents/deleteTags', data={'tags': wanted}).raise_for_status()
+        return True
+    except Exception as exc:
+        logger.warning('Failed to remove qBittorrent one-time tag: %s', exc)
+        return False
+
+
+def _limits_equal(current: object, wanted: float) -> bool:
+    number = _as_number(current)
+    return number is not None and abs(number - float(wanted)) < 0.005
+
+
+def ensure_qbt_share_limits(
+    s: QBittorrentSettings,
+    torrent_hash: str,
+    *,
+    ratio_limit: float | None = None,
+    seeding_time_limit: int | None = None,
+) -> bool:
+    """Make sure an owned torrent has the share limits it was added with.
+
+    Older qBittorrent versions ignore the limits sent with an add. A limit
+    that is not given is left exactly as qBittorrent has it. Returns True once
+    the given limits are confirmed on the torrent.
+    """
+    if ratio_limit is None and seeding_time_limit is None:
+        return True
+    try:
+        client = _qbt_session(s)
+        hash_lower = str(torrent_hash or '').lower()
+        info = _qbt_torrent_info(client, hash_lower)
+        if info is None:
+            return False
+
+        def confirmed(current: dict) -> bool:
+            return (
+                (ratio_limit is None or _limits_equal(current.get('ratio_limit'), ratio_limit))
+                and (seeding_time_limit is None or _limits_equal(current.get('seeding_time_limit'), seeding_time_limit))
+            )
+
+        if confirmed(info):
+            return True
+
+        def keep(field: str) -> str:
+            number = _as_number(info.get(field))
+            return _format_limit(number) if number is not None else '-2'
+
+        data = {
+            'hashes': hash_lower,
+            'ratioLimit': _format_limit(ratio_limit) if ratio_limit is not None else keep('ratio_limit'),
+            'seedingTimeLimit': (
+                str(int(seeding_time_limit)) if seeding_time_limit is not None else keep('seeding_time_limit')
+            ),
+            'inactiveSeedingTimeLimit': keep('inactive_seeding_time_limit'),
+        }
+        # Newer qBittorrent versions require these with setShareLimits. The
+        # torrent's own values are sent back, so nothing else about it changes.
+        for info_field, form_field in (
+            ('share_limit_action', 'shareLimitAction'),
+            ('share_limits_mode', 'shareLimitsMode'),
+        ):
+            value = info.get(info_field)
+            if value is not None and str(value).strip() != '':
+                data[form_field] = str(value)
+        resp = client.post('/api/v2/torrents/setShareLimits', data=data)
+        if resp.status_code != 200:
+            logger.warning('setShareLimits returned HTTP %d for torrent %s', resp.status_code, hash_lower)
+        info = _qbt_torrent_info(client, hash_lower)
+        return info is not None and confirmed(info)
+    except Exception as exc:
+        logger.warning('Failed to set share limits on qBittorrent torrent %s: %s', torrent_hash, exc)
+        return False
 
 
 def _resolve_qbt_share_limit(
@@ -827,12 +1049,26 @@ def _sab_base_url(s: SabnzbdSettings) -> str:
     return f"{host}:{s.port}"
 
 
+class SabApiError(RuntimeError):
+    """A SABnzbd API call failed. The message never contains the request URL."""
+
+
 def _sab_api(s: SabnzbdSettings, **params) -> dict:
     url = f"{_sab_base_url(s)}/api"
     merged = {'output': 'json', 'apikey': secrets_store.decrypt_secret(s.api_key), **params}
-    resp = httpx.get(url, params=merged, timeout=_DEFAULT_TIMEOUT)
-    resp.raise_for_status()
-    return resp.json()
+    # The API key is part of the request URL, and httpx puts the URL in its
+    # error messages. Errors are replaced so the key cannot reach a log or the
+    # Test Connection result.
+    try:
+        resp = httpx.get(url, params=merged, timeout=_DEFAULT_TIMEOUT)
+    except httpx.HTTPError as exc:
+        raise SabApiError(f'SABnzbd request failed ({type(exc).__name__})') from None
+    if resp.status_code >= 400:
+        raise SabApiError(f'SABnzbd answered HTTP {resp.status_code}') from None
+    try:
+        return resp.json()
+    except ValueError:
+        raise SabApiError('SABnzbd returned an unreadable answer') from None
 
 
 def _parse_sab_eta_seconds(value: object) -> int | None:
@@ -1164,18 +1400,20 @@ def get_sab_queue_items(s: SabnzbdSettings) -> list[dict]:
 
 def list_sab_nzo_ids(s: SabnzbdSettings) -> set[str] | None:
     """Return every NZO id in SABnzbd's queue and history, or None when unreadable."""
+    # An answer without a queue or history section (an error payload such as
+    # {"status": false}) is unreadable, not an empty SABnzbd.
     try:
         queue_data = _sab_api(s, mode='queue')
         history_data = _sab_api(s, mode='history', limit=500)
+        queue_slots = queue_data['queue'].get('slots') or []
+        history_slots = history_data['history'].get('slots') or []
     except Exception as exc:
-        logger.warning('SABnzbd id listing failed: %s', exc)
+        logger.warning('SABnzbd id listing failed: %s', type(exc).__name__)
         return None
     ids: set[str] = set()
-    for slot in (queue_data.get('queue', {}).get('slots', []) or []):
-        nzo_id = str(slot.get('nzo_id') or '').strip()
-        if nzo_id:
-            ids.add(nzo_id)
-    for slot in (history_data.get('history', {}).get('slots', []) or []):
+    for slot in [*queue_slots, *history_slots]:
+        if not isinstance(slot, dict):
+            continue
         nzo_id = str(slot.get('nzo_id') or '').strip()
         if nzo_id:
             ids.add(nzo_id)
@@ -1313,6 +1551,106 @@ def find_sab_nzo_for_release(s: SabnzbdSettings, release_name: str) -> str:
     except Exception as exc:
         logger.warning('SABnzbd release lookup failed for %r: %s', release_name, exc)
     return ''
+
+
+def list_sab_items(s: SabnzbdSettings) -> list[dict] | None:
+    """Return every SABnzbd queue and history job with its names, or None when unreadable.
+
+    Each entry has ``nzo_id``, ``names`` (every name SABnzbd reports for the
+    job) and ``category``.
+    """
+    try:
+        queue_data = _sab_api(s, mode='queue')
+        history_data = _sab_api(s, mode='history', limit=500)
+        queue_slots = queue_data['queue'].get('slots') or []
+        history_slots = history_data['history'].get('slots') or []
+    except Exception as exc:
+        logger.warning('SABnzbd job listing failed: %s', type(exc).__name__)
+        return None
+    items: list[dict] = []
+    for slot in [*queue_slots, *history_slots]:
+        if not isinstance(slot, dict):
+            continue
+        nzo_id = str(slot.get('nzo_id') or '').strip()
+        if not nzo_id:
+            continue
+        names = [
+            str(slot.get(key) or '').strip()
+            for key in ('filename', 'name', 'nzb_name')
+            if str(slot.get(key) or '').strip()
+        ]
+        items.append({
+            'nzo_id': nzo_id,
+            'names': names,
+            'category': str(slot.get('cat') or slot.get('category') or '').strip(),
+        })
+    return items
+
+
+def _sab_upload_filename(name: str) -> str:
+    safe = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]+', ' ', str(name or '')).strip(' .')
+    return f"{safe[:200] or 'release'}.nzb"
+
+
+def add_sab_nzb(s: SabnzbdSettings, *, nzb: bytes, name: str, category: str) -> tuple[str, str]:
+    """Upload an NZB to SABnzbd with Optimizarr's category at normal priority.
+
+    Post-processing (``pp``) is not sent, so the category's own setting
+    applies. Returns ``(outcome, nzo_id)`` where outcome is ADD_ACCEPTED (with
+    the new job's id), ADD_REJECTED, ADD_NOT_SENT or ADD_UNKNOWN.
+    """
+    if not nzb:
+        return ADD_NOT_SENT, ''
+    try:
+        url = f'{_sab_base_url(s)}/api'
+        # The API key travels in the form body so it cannot end up in a URL.
+        data = {
+            'mode': 'addfile',
+            'output': 'json',
+            'apikey': secrets_store.decrypt_secret(s.api_key),
+            'nzbname': str(name or '').strip(),
+            'cat': category,
+            'priority': str(_SAB_NORMAL_PRIORITY),
+        }
+    except Exception as exc:
+        logger.warning('SABnzbd upload could not be prepared: %s', type(exc).__name__)
+        return ADD_NOT_SENT, ''
+    try:
+        resp = httpx.post(
+            url,
+            data=data,
+            files={'name': (_sab_upload_filename(name), nzb, 'application/x-nzb')},
+            timeout=_SUBMIT_TIMEOUT,
+        )
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        logger.warning('SABnzbd upload was not sent: %s', type(exc).__name__)
+        return ADD_NOT_SENT, ''
+    except Exception as exc:
+        logger.warning('SABnzbd upload got no answer: %s', type(exc).__name__)
+        return ADD_UNKNOWN, ''
+
+    if resp.status_code >= 500:
+        logger.warning('SABnzbd upload answered HTTP %d', resp.status_code)
+        return ADD_UNKNOWN, ''
+    try:
+        payload = resp.json()
+    except Exception:
+        payload = None
+    if not isinstance(payload, dict):
+        if 200 <= resp.status_code < 300:
+            logger.warning('SABnzbd upload answer could not be read')
+            return ADD_UNKNOWN, ''
+        logger.warning('SABnzbd rejected the upload: HTTP %d', resp.status_code)
+        return ADD_REJECTED, ''
+    nzo_ids = payload.get('nzo_ids')
+    nzo_id = ''
+    if isinstance(nzo_ids, list):
+        nzo_id = next((str(item).strip() for item in nzo_ids if str(item or '').strip()), '')
+    if nzo_id and payload.get('status') is not False:
+        logger.info('SABnzbd accepted upload as %s', nzo_id)
+        return ADD_ACCEPTED, nzo_id
+    logger.warning('SABnzbd rejected the upload: %s', str(payload.get('error') or 'no job id returned')[:200])
+    return ADD_REJECTED, ''
 
 
 def get_sab_completed_history_items(s: SabnzbdSettings, limit: int = 500) -> list[dict]:
@@ -1491,7 +1829,7 @@ def test_sab_connection(s: SabnzbdSettings) -> dict:
     if categories is not None and category.lower() not in {name.lower() for name in categories}:
         result['warning'] = (
             f'SABnzbd has no category named "{category}". Create it in SABnzbd '
-            '(Config > Categories), otherwise downloads keep the category Prowlarr gave them.'
+            '(Config > Categories), otherwise SABnzbd files new downloads under its Default category.'
         )
     return result
 

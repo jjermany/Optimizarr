@@ -457,3 +457,9 @@ def init_db() -> None:
             'progress_observed',
             'progress_observed BOOLEAN NOT NULL DEFAULT 0',
         )
+        _add_column_if_missing(
+            connection,
+            'download_jobs',
+            'pending_submission',
+            'pending_submission TEXT',
+        )

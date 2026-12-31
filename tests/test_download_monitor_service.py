@@ -14,6 +14,7 @@ from app.models.job import Job
 from app.models.library import DownloadQualityProfileEnum, Library, LibraryProfile
 from app.models.settings import QueueSortEnum, Settings
 from app.services import download_client_service, notification_service
+from tests.submit_fakes import patch_submit
 from app.services.download_monitor_service import (
     _assess_download_for_import,
     _build_generic_movie_search_query,
@@ -1186,7 +1187,7 @@ def test_do_search_completes_existing_output_without_querying_prowlarr(monkeypat
 
     search_calls = []
     monkeypatch.setattr(
-        'app.services.prowlarr_service.get_indexers',
+        'app.services.prowlarr_service.list_indexers',
         lambda _prowlarr: [{'id': 1, 'name': 'Indexer'}],
     )
     monkeypatch.setattr(
@@ -2850,7 +2851,7 @@ def test_check_search_job_stays_searching_on_prowlarr_error(monkeypatch):
 
         # Simulate a connection failure — search returns None
         monkeypatch.setattr(prowlarr_service, 'search', lambda *_args, **_kw: None)
-        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args, **_kw: [])
+        monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args, **_kw: [])
 
         _do_search(db, dj, prowlarr_stub, qbt, sab)
         db.refresh(dj)
@@ -3689,7 +3690,7 @@ def test_process_searching_jobs_prowlarr_outage_sets_error_and_rotates(monkeypat
         monkeypatch.setattr('app.services.download_monitor_service.download_client_service.get_or_create_sab_settings', lambda _db: SimpleNamespace(enabled=False))
         monkeypatch.setattr('app.services.download_monitor_service._startup_grace_until', None)
         monkeypatch.setattr('app.workers.queue.is_queue_paused', lambda: False)
-        monkeypatch.setattr('app.services.download_monitor_service.prowlarr_service.get_indexers', lambda _s: [])
+        monkeypatch.setattr('app.services.download_monitor_service.prowlarr_service.list_indexers', lambda _s: [])
         monkeypatch.setattr('app.services.download_monitor_service.prowlarr_service.search', lambda *_a, **_k: None)
 
         real_do_search = dms._do_search
@@ -5218,7 +5219,7 @@ def test_check_download_progress_sab_not_found_retries_after_tracking_grace(monk
         assert retry_calls == [True]
 
 
-def test_do_search_defers_download_client_routing_to_prowlarr(monkeypatch):
+def test_do_search_uploads_usenet_release_to_sabnzbd_with_category(monkeypatch):
     from app.services import prowlarr_service
     from app.services.download_monitor_service import _do_search
 
@@ -5250,19 +5251,12 @@ def test_do_search_defers_download_client_routing_to_prowlarr(monkeypatch):
             'guid': 'guid-1',
             'indexerId': 1,
         }])
-        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
-        grab_calls = []
-        sab_category_calls = []
-
-        def _fake_grab(_settings, guid, indexer_id, download_client_id=None):
-            grab_calls.append({'guid': guid, 'indexer_id': indexer_id, 'download_client_id': download_client_id})
-            return {'downloadId': 'SABnzbd_nzo_12345'}
-
-        monkeypatch.setattr(prowlarr_service, 'grab', _fake_grab)
+        monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
+        fakes = patch_submit(monkeypatch, lambda *_a, **_k: {'downloadId': 'SABnzbd_nzo_12345'})
         monkeypatch.setattr(
             download_client_service,
             'set_sab_category_and_priority',
-            lambda _sab, nzo_id, category='optimizarr': sab_category_calls.append({'nzo_id': nzo_id, 'category': category}) or True,
+            lambda *_a, **_k: pytest.fail('the category goes in with the upload and is not changed afterwards'),
         )
         monkeypatch.setattr(download_client_service, 'get_sab_status', lambda _sab, nzo_id: {
             'progress_percent': 12,
@@ -5282,13 +5276,15 @@ def test_do_search_defers_download_client_routing_to_prowlarr(monkeypatch):
         _do_search(db, dj, prowlarr_stub, qbt, sab)
         db.refresh(dj)
 
-        assert grab_calls and grab_calls[0]['download_client_id'] is None
+        assert [call['category'] for call in fakes.sab_adds] == ['optimizarr']
+        assert fakes.sab_adds[0]['name'] == 'Route.Client.By.Protocol.2025.1080p.WEB-DL'
+        assert fakes.qbt_adds == []
+        assert dj.download_hash == 'SABnzbd_nzo_12345'
         assert dj.client_type == 'sabnzbd'
         assert dj.status == DownloadJobStatus.queued.value
         assert dj.progress_percent == 12
         assert dj.indexer_id == 1
         assert dj.indexer_name == 'TestIndexer'
-        assert sab_category_calls and sab_category_calls[0]['category'] == 'optimizarr'
 
 
 def test_do_search_uses_movie_category_when_source_looks_like_movie(monkeypatch):
@@ -5329,8 +5325,8 @@ def test_do_search_uses_movie_category_when_source_looks_like_movie(monkeypatch)
             }]
 
         monkeypatch.setattr(prowlarr_service, 'search', _fake_search)
-        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
-        monkeypatch.setattr(prowlarr_service, 'grab', lambda *_args, **_kwargs: {'downloadId': 'NZO12345'})
+        monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
+        patch_submit(monkeypatch, lambda *_args, **_kwargs: {'downloadId': 'NZO12345'})
         monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
 
         _do_search(db, dj, prowlarr_stub, qbt, sab)
@@ -5383,8 +5379,8 @@ def test_do_search_requires_the_source_movie_edition(
         grabs = []
         fallbacks = []
         monkeypatch.setattr(prowlarr_service, 'search', search)
-        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args: [{'id': 1, 'name': 'Indexer'}])
-        monkeypatch.setattr(prowlarr_service, 'grab', lambda _settings, guid, *args, **kwargs: grabs.append(guid) or {'downloadId': 'NZO'})
+        monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args: [{'id': 1, 'name': 'Indexer'}])
+        patch_submit(monkeypatch, lambda _settings, guid, *args, **kwargs: grabs.append(guid) or {'downloadId': 'NZO'})
         monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda *_args: '')
         monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
         monkeypatch.setattr(download_monitor_service, '_fallback_to_encode', lambda _db, job, *_args: fallbacks.append(job.id))
@@ -5422,8 +5418,8 @@ def test_do_search_usenet_requires_source_year_or_min_confidence(monkeypatch, re
         grabs = []
         fallbacks = []
         monkeypatch.setattr(prowlarr_service, 'search', lambda *_a, **_k: [release])
-        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args: [{'id': 1, 'name': 'Indexer'}])
-        monkeypatch.setattr(prowlarr_service, 'grab', lambda _settings, guid, *args, **kwargs: grabs.append(guid) or {'downloadId': 'NZO'})
+        monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args: [{'id': 1, 'name': 'Indexer'}])
+        patch_submit(monkeypatch, lambda _settings, guid, *args, **kwargs: grabs.append(guid) or {'downloadId': 'NZO'})
         monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda *_args: '')
         monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
         monkeypatch.setattr(download_monitor_service, '_fallback_to_encode', lambda _db, job, *_args: fallbacks.append(job.id))
@@ -5465,7 +5461,7 @@ def test_do_search_uses_tv_category_when_source_looks_like_episode(monkeypatch):
             return []
 
         monkeypatch.setattr(prowlarr_service, 'search', _fake_search)
-        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args, **_kw: [])
+        monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args, **_kw: [])
 
         _do_search(db, dj, prowlarr_stub, qbt, sab)
 
@@ -5514,8 +5510,8 @@ def test_do_search_stops_after_first_pass_when_candidate_matches(monkeypatch):
             }]
 
         monkeypatch.setattr(prowlarr_service, 'search', _fake_search)
-        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
-        monkeypatch.setattr(prowlarr_service, 'grab', lambda *_args, **_kwargs: {'downloadId': 'NZO12345'})
+        monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
+        patch_submit(monkeypatch, lambda *_args, **_kwargs: {'downloadId': 'NZO12345'})
         monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
 
         _do_search(db, dj, prowlarr_stub, qbt, sab)
@@ -5576,10 +5572,9 @@ def test_do_search_uses_second_pass_with_profile_hints_when_first_pass_has_no_ma
             }]
 
         monkeypatch.setattr(prowlarr_service, 'search', _fake_search)
-        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
-        monkeypatch.setattr(
-            prowlarr_service,
-            'grab',
+        monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
+        patch_submit(
+            monkeypatch,
             lambda *_args, **_kwargs: (grabbed.append(_args[1]) or {'downloadId': 'NZO12345'}),
         )
         monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
@@ -5639,8 +5634,8 @@ def test_do_search_uses_simple_movie_title_fallback_when_structured_movie_passes
             }]
 
         monkeypatch.setattr(prowlarr_service, 'search', _fake_search)
-        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
-        monkeypatch.setattr(prowlarr_service, 'grab', lambda *_args, **_kwargs: {'downloadId': 'NZO12345'})
+        monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
+        patch_submit(monkeypatch, lambda *_args, **_kwargs: {'downloadId': 'NZO12345'})
         monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
 
         _do_search(db, dj, prowlarr_stub, qbt, sab)
@@ -5717,10 +5712,9 @@ def test_do_search_filters_imdb_movie_results_by_resolution_and_tone_map_before_
             }]
 
         monkeypatch.setattr(prowlarr_service, 'search', _fake_search)
-        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
-        monkeypatch.setattr(
-            prowlarr_service,
-            'grab',
+        monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
+        patch_submit(
+            monkeypatch,
             lambda *_args, **_kwargs: (grabbed.append(_args[1]) or {'downloadId': 'NZO12345'}),
         )
         monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
@@ -5779,12 +5773,11 @@ def test_do_search_skips_previously_failed_release_keys(monkeypatch):
                 'indexerId': 1,
             },
         ])
-        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
+        monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
 
         grabbed = []
-        monkeypatch.setattr(
-            prowlarr_service,
-            'grab',
+        patch_submit(
+            monkeypatch,
             lambda *_args, **_kwargs: (grabbed.append(_args[1]) or {'downloadId': 'NZO_OK'}),
         )
         monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
@@ -5841,7 +5834,7 @@ def test_do_search_excludes_usenet_when_protocol_marker_present(monkeypatch):
         ])
         monkeypatch.setattr(
             prowlarr_service,
-            'get_indexers',
+            'list_indexers',
             lambda *_args, **_kw: [
                 {'id': 1, 'name': 'UsenetIndexer', 'priority': 1},
                 {'id': 2, 'name': 'TorrentIndexer', 'priority': 20},
@@ -5849,9 +5842,8 @@ def test_do_search_excludes_usenet_when_protocol_marker_present(monkeypatch):
         )
 
         grabbed = []
-        monkeypatch.setattr(
-            prowlarr_service,
-            'grab',
+        patch_submit(
+            monkeypatch,
             lambda *_args, **_kwargs: (grabbed.append(_args[1]) or {'downloadId': 'TORRENT_HASH_123'}),
         )
         monkeypatch.setattr(download_client_service, 'tag_qbt_torrent', lambda *_args, **_kwargs: True)
@@ -5898,12 +5890,11 @@ def test_do_search_reuses_existing_qbit_torrent_by_hash_instead_of_grabbing(monk
             'infoHash': '0123456789abcdef0123456789abcdef01234567',
         }
         monkeypatch.setattr(prowlarr_service, 'search', lambda *_args, **_kw: [release])
-        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
+        monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
 
         grab_calls = []
-        monkeypatch.setattr(
-            prowlarr_service,
-            'grab',
+        patch_submit(
+            monkeypatch,
             lambda *_args, **_kwargs: (grab_calls.append(True) or {'downloadId': 'should-not-happen'}),
         )
         monkeypatch.setattr(download_client_service, 'get_all_qbt_torrents', lambda _q: [{
@@ -5964,12 +5955,11 @@ def test_do_search_reuses_existing_sab_job_instead_of_grabbing_duplicate(monkeyp
             'indexerId': 1,
         }
         monkeypatch.setattr(prowlarr_service, 'search', lambda *_args, **_kw: [release])
-        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
+        monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
 
         grab_calls = []
-        monkeypatch.setattr(
-            prowlarr_service,
-            'grab',
+        patch_submit(
+            monkeypatch,
             lambda *_args, **_kwargs: (grab_calls.append(True) or {'downloadId': 'should-not-happen'}),
         )
         monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _sab, release_name: 'SABNZBD_NZO_existing')
@@ -6035,12 +6025,11 @@ def test_do_search_rejects_unrelated_episode_title_for_single_word_movie(monkeyp
                 'indexerId': 1,
             },
         ])
-        monkeypatch.setattr(prowlarr_service, 'get_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
+        monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args, **_kw: [{'id': 1, 'name': 'TestIndexer', 'priority': 1}])
 
         grabbed = []
-        monkeypatch.setattr(
-            prowlarr_service,
-            'grab',
+        patch_submit(
+            monkeypatch,
             lambda *_args, **_kwargs: (grabbed.append(_args[1]) or {'downloadId': 'NZO_WICKED_OK'}),
         )
         monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
