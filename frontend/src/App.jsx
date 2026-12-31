@@ -85,7 +85,6 @@ import {
   MIN_SOURCE_RESOLUTION_PRESETS,
   TERMINAL_STATUSES,
   ACTIVE_DL_STATUSES,
-  TERMINAL_DL_STATUSES,
   QUEUE_DEDUPE_DL_STATUSES,
   LOG_REFRESH_SYSTEM_EVENTS,
   isActiveEncodeStatus,
@@ -118,6 +117,8 @@ function pageFromHash() {
   const hash = window.location.hash.slice(1).split('/')[0];
   return VALID_PAGES.has(hash) ? hash : 'dashboard';
 }
+
+const countOf = (count, noun, pluralNoun = `${noun}s`) => `${count} ${count === 1 ? noun : pluralNoun}`;
 
 export default function App() {
   const [activePage, setActivePage] = useState(pageFromHash);
@@ -228,7 +229,7 @@ export default function App() {
   const onRetryDownloadJob = useEventCallback((jobId) => handleRetryDownloadJob(jobId));
   const onEncodeDownloadJob = useEventCallback((jobId) => handleEncodeDownloadJob(jobId));
   const onReviewDownloadJob = useEventCallback((action, jobId, selectedFilePath) => handleReviewDownloadJob(action, jobId, selectedFilePath));
-  const onDeleteDownloadJob = useEventCallback((jobId) => handleDeleteDownloadJob(jobId));
+  const onRemoveFile = useEventCallback((target) => handleRemoveFile(target));
   const onDeleteDownloadedFile = useEventCallback((jobId, retry) => handleDeleteDownloadedFile(jobId, retry));
   const onCancelAllQueued = useEventCallback(() => handleCancelAllQueued());
   const onClearQueue = useEventCallback(() => handleClearQueue());
@@ -1248,10 +1249,11 @@ export default function App() {
               return;
             }
             if (LOG_REFRESH_SYSTEM_EVENTS.has(systemEvent)) scheduleLogsRefresh();
-            if (systemEvent === 'job_aborted') { pushToast('Encode stopped.', 'warn'); return; }
+            // Whoever stopped it is told by the action itself; one per job would flood a bulk stop.
+            if (systemEvent === 'job_aborted') return;
             if (systemEvent === 'download_search_stopped') {
               const name = payload.data?.name ? ` for ${payload.data.name}` : '';
-              pushToast(`No download found${name}. The encode was not restarted; see History to encode or search again.`, 'warn');
+              pushToast(`No download found${name}. The file is not being encoded: under Needs attention in Jobs, choose Retry or Encode instead.`, 'warn');
               scheduleQueueSnapshotRefresh();
               return;
             }
@@ -1278,7 +1280,8 @@ export default function App() {
             if (systemEvent === 'queue_paused') {
               setQueuePaused(true);
               if (payload.data?.reason === 'low_disk') { pushToast('Queue paused due to low disk.', 'warn'); return; }
-              if (payload.data?.reason !== 'manual_scan') { pushToast('Queue paused.', 'warn'); }
+              // A manual pause is announced by the button, a scan's pause is momentary.
+              if (!['manual', 'manual_scan'].includes(payload.data?.reason)) { pushToast('New jobs paused.', 'warn'); }
               return;
             }
             if (systemEvent === 'queue_resumed') {
@@ -1370,12 +1373,20 @@ export default function App() {
     setPendingJobActions((prev) => ({ ...prev, [jobId]: action }));
     try {
       if (action === 'cancel') mergeJobUpdate(await cancelJob(jobId));
-      else if (action === 'requeue') mergeJobUpdate(await requeueJob(jobId));
-      else if (action === 'retry') mergeJobUpdate(await retryJob(jobId));
+      else if (action === 'requeue' || action === 'retry') {
+        const retried = await (action === 'retry' ? retryJob : requeueJob)(jobId);
+        mergeJobUpdate(retried);
+        // A job that stays as it was means the file went to the download search.
+        if (retried?.status !== 'queued') await refreshQueueSnapshot();
+        pushToast(retried?.status === 'queued' ? 'Encode queued again.' : 'Searching for a download again.', 'success');
+      }
       else if (action === 'pause') mergeJobUpdate(await pauseJob(jobId));
       else if (action === 'resume') mergeJobUpdate(await resumeJob(jobId));
       else if (action === 'start') mergeJobUpdate(await startJob(jobId));
-      else if (action === 'abort') mergeJobUpdate(await abortJob(jobId));
+      else if (action === 'abort') {
+        mergeJobUpdate(await abortJob(jobId));
+        pushToast('Encode stopped.', 'success');
+      }
       else if (action === 'discard') {
         const discarded = await discardJobProgress(jobId);
         mergeJobUpdate(discarded);
@@ -1384,7 +1395,7 @@ export default function App() {
           await refreshQueueSnapshot();
           pushToast('Encode stopped. Searching for a download…', 'info');
         } else {
-          pushToast('Encode restarted from the beginning.', 'info');
+          pushToast('Encode stopped and queued to start over.', 'info');
         }
       }
       else if (action === 'remove') {
@@ -1404,53 +1415,39 @@ export default function App() {
   }
 
   async function handleAbortAllJobs() {
-    const encodeCount = activeJobs.length;
-    if (encodeCount === 0) return;
-    if (!window.confirm(`Cancel all ${encodeCount} non-terminal encode job${encodeCount === 1 ? '' : 's'}? This includes queued, paused, and running encodes, and partial progress will be removed.`)) return;
     try {
       const result = await abortAllJobs();
-      pushToast(`Aborted ${result.aborted_job_ids.length} encode job(s).`, 'success');
+      pushToast(`Stopped ${countOf(result.aborted_job_ids.length, 'encode')}.`, 'success');
       await refreshAll();
       await refreshLogs();
     } catch (actionError) {
-      pushToast(actionError.message || 'Abort all failed.', 'error');
+      pushToast(actionError.message || 'Could not stop all encodes.', 'error');
     }
   }
 
   async function handleCancelAllQueued() {
-    const queuedCount = activeJobs.filter((job) => job.status === 'queued').length;
-    if (queuedCount === 0) return;
-    if (!window.confirm(`Cancel ${queuedCount} queued encode job${queuedCount === 1 ? '' : 's'}? Running and paused encodes will not be changed.`)) return;
     try {
       const result = await cancelAllQueued();
-      pushToast(`Cancelled ${result.cancelled_job_ids.length} queued encode job(s).`, 'success');
+      pushToast(`Stopped ${countOf(result.cancelled_job_ids.length, 'queued encode')}.`, 'success');
       await refreshAll();
       await refreshLogs();
     } catch (actionError) {
-      pushToast(actionError.message || 'Cancel all queued failed.', 'error');
+      pushToast(actionError.message || 'Could not stop the queued encodes.', 'error');
     }
   }
 
   async function handlePurgeHistory() {
-    const terminalEncodeCount = jobs.filter((job) => TERMINAL_STATUSES.has(String(job.status ?? '').toLowerCase())).length;
-    const terminalDownloadCount = downloadJobs.filter((job) => {
-      const status = String(job.status ?? '').toLowerCase();
-      return TERMINAL_DL_STATUSES.has(status) && status !== 'fallback_queued';
-    }).length;
-    const historyCount = terminalEncodeCount + terminalDownloadCount;
-    if (historyCount === 0) return;
-    if (!window.confirm(`Clear ${historyCount} history item${historyCount === 1 ? '' : 's'}? This removes encode and download records but does not delete media files.`)) return;
     try {
       const result = await purgeHistory();
       // Remove terminal download jobs from local state immediately — the server
       // endpoint now clears both encode history and terminal download jobs.
       const removedEncodeCount = result?.removed_job_ids?.length ?? 0;
       const removedDownloadCount = result?.removed_download_job_ids?.length ?? 0;
-      pushToast(`Purged ${removedEncodeCount + removedDownloadCount} history item(s).`, 'success');
+      pushToast(`Removed ${countOf(removedEncodeCount + removedDownloadCount, 'finished entry', 'finished entries')}.`, 'success');
       await refreshAll();
       await refreshLogs();
     } catch (actionError) {
-      pushToast(actionError.message || 'Purge history failed.', 'error');
+      pushToast(actionError.message || 'Could not remove the finished entries.', 'error');
     }
   }
 
@@ -1458,23 +1455,23 @@ export default function App() {
     try {
       if (action === 'pause') { await pauseQueue(); setQueuePaused(true); }
       else { await resumeQueue(); setQueuePaused(false); }
+      pushToast(action === 'pause' ? 'New jobs paused.' : 'New jobs resumed.', 'success');
       await refreshAll();
       await refreshLogs();
     } catch (actionError) {
-      pushToast(actionError.message || 'Queue action failed.', 'error');
+      pushToast(actionError.message || 'Could not change whether new jobs start.', 'error');
     }
   }
 
   async function handleClearQueue() {
-    if (!window.confirm('Clear queue now? This removes queued and active encode items plus active download items. Your current "Pause New Jobs" setting will be preserved.')) return;
     try {
       const result = await clearQueue();
       const totalReset = (result?.removed_job_ids?.length ?? 0) + (result?.removed_download_job_ids?.length ?? 0);
-      pushToast(`Queue cleared: ${totalReset} item(s) removed.`, 'success');
+      pushToast(`Removed ${countOf(totalReset, 'entry', 'entries')} from the queue.`, 'success');
       await refreshAll();
       await refreshLogs();
     } catch (actionError) {
-      pushToast(actionError.message || 'Clear queue failed.', 'error');
+      pushToast(actionError.message || 'Could not remove everything from the queue.', 'error');
     }
   }
 
@@ -1648,9 +1645,9 @@ export default function App() {
       await removeAndResetDownloadJob(jobId);
       await refreshQueueSnapshot();
       await refreshLogs();
-      pushToast('Download removed from client and reset for a fresh search attempt.', 'success');
+      pushToast('Searching for a download again.', 'success');
     } catch (err) {
-      pushToast(err.message || 'Could not remove/reset download job.', 'error');
+      pushToast(err.message || 'Could not retry the download.', 'error');
     } finally {
       setPendingDownloadActions((prev) => {
         const next = { ...prev };
@@ -1667,9 +1664,9 @@ export default function App() {
       await retryDownloadJob(jobId);
       await refreshQueueSnapshot();
       await refreshLogs();
-      pushToast('Download job re-queued for another search attempt.', 'success');
+      pushToast('Searching for a download again.', 'success');
     } catch (err) {
-      pushToast(err.message || 'Could not retry download job.', 'error');
+      pushToast(err.message || 'Could not retry the download.', 'error');
     } finally {
       setPendingDownloadActions((prev) => {
         const next = { ...prev };
@@ -1699,7 +1696,7 @@ export default function App() {
   }
 
   async function handleReviewDownloadJob(action, jobId, selectedFilePath) {
-    if (pendingDownloadActions[jobId]) return;
+    if (pendingDownloadActions[jobId]) return { ok: false, message: 'Another action on this download is still running.' };
     setPendingDownloadActions((prev) => ({ ...prev, [jobId]: `review_${action}` }));
     try {
       if (action === 'import') await importReviewedDownload(jobId, selectedFilePath);
@@ -1709,13 +1706,18 @@ export default function App() {
       await refreshQueueSnapshot();
       await refreshLogs();
       pushToast(
-        action === 'import' ? 'Reviewed file imported.' :
-          action === 'retry' ? 'Release rejected and a new search was queued.' :
-            'Download rejected and source encode queued.',
+        action === 'import' ? 'File imported.' :
+          action === 'retry' ? 'Download rejected. Searching for a different release.' :
+            'Download rejected. The original file is queued to encode.',
         'success',
       );
+      return { ok: true };
     } catch (err) {
-      pushToast(err.message || 'Could not complete the review action.', 'error');
+      const message = err.message || 'Could not complete the review action.';
+      // The review dialog stays open and shows why the import failed.
+      if (action === 'import') await refreshQueueSnapshot();
+      else pushToast(message, 'error');
+      return { ok: false, message };
     } finally {
       setPendingDownloadActions((prev) => {
         const next = { ...prev };
@@ -1725,41 +1727,57 @@ export default function App() {
     }
   }
 
-  async function handleDeleteDownloadJob(jobId) {
-    if (pendingDownloadActions[jobId]) return;
-    setPendingDownloadActions((prev) => ({ ...prev, [jobId]: 'delete' }));
+  // Takes every given record of one file off the list. With stopInClient the
+  // download is first taken out of its client along with its files.
+  async function handleRemoveFile({ jobIds = [], downloadIds = [], stopInClient = false }) {
+    if (jobIds.some((id) => pendingJobActions[id]) || downloadIds.some((id) => pendingDownloadActions[id])) return;
+    const mark = (ids) => (prev) => ({ ...prev, ...Object.fromEntries(ids.map((id) => [id, 'remove'])) });
+    const unmark = (ids) => (prev) => Object.fromEntries(Object.entries(prev).filter(([id]) => !ids.includes(Number(id))));
+    // Already gone counts as removed.
+    const unlessGone = (err) => { if (err.status !== 404) throw err; };
+    setPendingJobActions(mark(jobIds));
+    setPendingDownloadActions(mark(downloadIds));
     try {
-      await deleteDownloadJob(jobId);
+      if (stopInClient) for (const id of downloadIds) await cancelIfOpen(id);
+      // The encode goes first: a queued one would start a new download search.
+      for (const id of jobIds) {
+        await deleteJob(id).catch(unlessGone);
+        setQueueState((previous) => reconcileQueueState(previous, { type: 'job_remove', id }));
+      }
+      for (const id of downloadIds) {
+        await deleteDownloadJob(id).catch(unlessGone);
+        setQueueState((previous) => reconcileQueueState(previous, { type: 'download_remove', id }));
+      }
+      pushToast(stopInClient ? 'Download stopped and removed.' : 'Removed from the list.', 'success');
+    } catch (err) {
+      pushToast(err.message || 'Could not remove the file from the list.', 'error');
+    } finally {
       await refreshQueueSnapshot();
       await refreshLogs();
-      pushToast('Download job removed.', 'success');
-    } catch (err) {
-      pushToast(err.message || 'Could not remove download job.', 'error');
-    } finally {
-      setPendingDownloadActions((prev) => {
-        const next = { ...prev };
-        delete next[jobId];
-        return next;
-      });
+      setPendingJobActions(unmark(jobIds));
+      setPendingDownloadActions(unmark(downloadIds));
     }
+  }
+
+  async function cancelIfOpen(downloadId) {
+    const download = downloadJobs.find((item) => item.id === downloadId);
+    if (!download || !ACTIVE_DL_STATUSES.has(String(download.status ?? '').toLowerCase())) return;
+    await removeAndResetDownloadJob(downloadId);
   }
 
   async function handleDeleteDownloadedFile(jobId, retry) {
     if (pendingDownloadActions[jobId]) return;
     const isQbit = downloadJobs.some((job) => job.id === jobId && job.client_type === 'qbittorrent');
-    const seedNotice = isQbit ? ' The qBittorrent payload will remain available for seeding.' : '';
-    const prompt = retry
-      ? `Delete the imported library file and search for a different release?${seedNotice}`
-      : `Delete the imported library file?${seedNotice}`;
-    if (!window.confirm(prompt)) return;
+    const alreadyDeleted = downloadJobs.some((job) => job.id === jobId && job.status === 'file_deleted');
     setPendingDownloadActions((prev) => ({ ...prev, [jobId]: retry ? 'delete_retry' : 'delete_file' }));
     try {
       await deleteDownloadedFile(jobId, retry);
       await refreshQueueSnapshot();
       await refreshLogs();
       pushToast(
-        retry ? 'Library file deleted and a new search was queued.' :
-          isQbit ? 'Library file deleted; seed payload retained.' : 'Library file deleted.',
+        alreadyDeleted ? 'Searching for a download again.' :
+          retry ? 'Imported file deleted. Searching for a different release.' :
+            isQbit ? 'Imported file deleted. The torrent keeps seeding.' : 'Imported file deleted.',
         'success',
       );
     } catch (err) {
@@ -2005,7 +2023,7 @@ export default function App() {
             onRetryDownloadJob={onRetryDownloadJob}
             onEncodeDownloadJob={onEncodeDownloadJob}
             onReviewDownloadJob={onReviewDownloadJob}
-            onDeleteDownloadJob={onDeleteDownloadJob}
+            onRemoveFile={onRemoveFile}
             onDeleteDownloadedFile={onDeleteDownloadedFile}
             onCancelAllQueued={onCancelAllQueued}
             onClearQueue={onClearQueue}

@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 import { fetchDirs } from '../api';
 import { ChevronIcon, LibrariesIcon } from './icons';
@@ -173,7 +174,7 @@ export function BrowseButton({ label, onClick }) {
   );
 }
 
-export function Modal({ open, title, onClose, children }) {
+export function Modal({ open, title, onClose, children, wide = false }) {
   const titleId = useId();
   const dialogRef = useRef(null);
   const closeRef = useRef(onClose);
@@ -220,7 +221,7 @@ export function Modal({ open, title, onClose, children }) {
 
   if (!open) return null;
 
-  return (
+  const modal = (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
       <button type="button" tabIndex={-1} aria-hidden="true" className="absolute inset-0 bg-black/70 backdrop-blur-xs" onClick={onClose} />
       <div
@@ -229,7 +230,7 @@ export function Modal({ open, title, onClose, children }) {
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
-        className="relative z-10 max-h-[calc(100dvh-2rem)] w-full max-w-md overflow-y-auto rounded-panel border border-line-strong bg-panel p-4 shadow-overlay"
+        className={`relative z-10 max-h-[calc(100dvh-2rem)] w-full ${wide ? 'max-w-2xl' : 'max-w-md'} overflow-y-auto rounded-panel border border-line-strong bg-panel p-4 shadow-overlay`}
       >
         <div className="mb-4 flex items-center justify-between gap-3">
           <h3 id={titleId} className="text-title font-semibold text-fg">{title}</h3>
@@ -239,6 +240,8 @@ export function Modal({ open, title, onClose, children }) {
       </div>
     </div>
   );
+  // On the body, so no ancestor can clip it. There is no body on the server.
+  return typeof document === 'undefined' ? modal : createPortal(modal, document.body);
 }
 
 export function MobileActionMenu({ children, label = 'Actions' }) {

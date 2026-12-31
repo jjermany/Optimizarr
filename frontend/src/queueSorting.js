@@ -6,46 +6,8 @@ function queueItemPath(item) {
   return item._itemType === 'download' ? item.source_file_path : item.source_path;
 }
 
-function normalizedPath(pathValue) {
+export function normalizedPath(pathValue) {
   return String(pathValue || '').trim().replace(/\\/g, '/').replace(/\/+$/g, '').toLowerCase();
-}
-
-function normalizedTitle(titleValue) {
-  const baseName = String(titleValue || '').split('/').pop() || '';
-  return baseName
-    .replace(/[^a-zA-Z0-9]+/g, ' ')
-    .trim()
-    .replace(/\s+/g, ' ')
-    .toLowerCase();
-}
-
-function parseTitleYearFromPath(pathValue) {
-  const fileName = String(pathValue || '').split('/').pop() || '';
-  const stem = fileName.replace(/\.[^.]+$/, '');
-  const spaced = stem.replace(/[._]/g, ' ').trim();
-  const parenMatch = spaced.match(/\(((19|20)\d{2})\)/);
-  if (parenMatch) {
-    const title = spaced.slice(0, spaced.indexOf(parenMatch[0])).replace(/\s+$/, '').trim();
-    return { title: title || spaced, year: parenMatch[1] };
-  }
-  const yearMatch = spaced.match(/\b((19|20)\d{2})\b/);
-  if (yearMatch) {
-    const yearIdx = spaced.indexOf(yearMatch[0]);
-    const title = spaced.slice(0, yearIdx).replace(/[\s\-]+$/, '').trim();
-    return { title: title || spaced, year: yearMatch[1] };
-  }
-  return { title: spaced, year: null };
-}
-
-function titleYearKeyForPath(pathValue, extractTitleYear) {
-  const parsed = parseTitleYearFromPath(pathValue);
-  const fallback = extractTitleYear(pathValue);
-  const title = parsed.title || fallback.title;
-  const year = parsed.year || fallback.year;
-  const normalizedTitleValue = normalizedTitle(title);
-  const normalizedYear = String(year || '').trim();
-  if (!normalizedTitleValue) return '';
-  return `${normalizedTitleValue}::${normalizedYear}`;
 }
 
 function queueItemYear(item, extractTitleYear) {
@@ -74,7 +36,7 @@ function clientQueuePosition(item) {
   return Number.isFinite(position) && position >= 0 ? position : null;
 }
 
-function encodeStatusRank(statusValue) {
+export function encodeStatusRank(statusValue) {
   const status = String(statusValue || '').toLowerCase();
   if (ENCODE_WORKING_STATUSES.has(status)) return 0;
   if (status === 'paused' || status === 'paused_schedule') return 1;
@@ -82,7 +44,7 @@ function encodeStatusRank(statusValue) {
   return 3;
 }
 
-function downloadPreferenceScore(item) {
+export function downloadPreferenceScore(item) {
   const status = String(item.status || '').toLowerCase();
   const phaseScore = ['importing', 'moving', 'repairing', 'unpacking'].includes(status)
     ? 50
@@ -144,6 +106,17 @@ export function compareQueueItemsBySortOption(left, right, sortOption, extractTi
   return compareByCreatedAt(left, right, 'asc');
 }
 
+export function compareQueueItems(left, right, { sortOption, extractTitleYear, pinActiveFirst = true }) {
+  if (pinActiveFirst) {
+    const leftPinRank = queuePinRank(left);
+    const rightPinRank = queuePinRank(right);
+    if (leftPinRank !== rightPinRank) return leftPinRank - rightPinRank;
+    if (leftPinRank === 0 || leftPinRank === 2) return comparePinnedDownloadItems(left, right);
+    if (leftPinRank === 1 || leftPinRank === 3) return compareByCreatedAt(left, right, 'asc');
+  }
+  return compareQueueItemsBySortOption(left, right, sortOption, extractTitleYear);
+}
+
 export function buildUnifiedQueueItems({
   encodeItems,
   downloadItems,
@@ -187,13 +160,11 @@ export function buildUnifiedQueueItems({
   }
 
   const activeEncodePaths = new Set();
-  const activeEncodeTitleYearKeys = new Set();
+  const encodePathById = new Map(encodeItems.map((item) => [item.id, normalizedPath(item.source_path)]));
   for (const item of encodeItems) {
     if (!ENCODE_WORKING_STATUSES.has(String(item.status || '').toLowerCase())) continue;
     const sourcePath = String(item.source_path || '').trim();
     if (sourcePath) activeEncodePaths.add(normalizedPath(sourcePath));
-    const titleYearKey = titleYearKeyForPath(sourcePath, extractTitleYear);
-    if (titleYearKey) activeEncodeTitleYearKeys.add(titleYearKey);
   }
 
   const preferredEncodeByPath = new Map();
@@ -239,9 +210,10 @@ export function buildUnifiedQueueItems({
     const sourcePath = String(item.source_file_path || '').trim();
     if (sourcePath && activeEncodePaths.has(normalizedPath(sourcePath))) return false;
     if (!DOWNLOAD_WAITING_ENCODE_STATUSES.has(String(item.status || '').toLowerCase())) return true;
-    const titleYearKey = titleYearKeyForPath(sourcePath, extractTitleYear);
-    if (titleYearKey && activeEncodeTitleYearKeys.has(titleYearKey)) return false;
-    return true;
+    // The encode that stands in for this download can belong to another copy of
+    // the title, so follow the link. Title and year match whole TV shows.
+    const linkedPath = encodePathById.get(item.encode_job_id);
+    return linkedPath === undefined || linkedPath === normalizedPath(sourcePath);
   });
 
   const merged = [
@@ -260,16 +232,5 @@ export function buildUnifiedQueueItems({
     })),
   ];
 
-  return merged.sort((left, right) => {
-    if (pinActiveFirst) {
-      const leftPinRank = queuePinRank(left);
-      const rightPinRank = queuePinRank(right);
-      const pinRankDelta = leftPinRank - rightPinRank;
-      if (pinRankDelta !== 0) return pinRankDelta;
-      if (leftPinRank === 0 || leftPinRank === 2) return comparePinnedDownloadItems(left, right);
-      if (leftPinRank === 1 || leftPinRank === 3) return compareByCreatedAt(left, right, 'asc');
-    }
-
-    return compareQueueItemsBySortOption(left, right, sortOption, extractTitleYear);
-  });
+  return merged.sort((left, right) => compareQueueItems(left, right, { sortOption, extractTitleYear, pinActiveFirst }));
 }

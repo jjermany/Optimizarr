@@ -152,7 +152,8 @@ export const TERMINAL_STATUSES = new Set(['complete', 'failed', 'skipped', 'canc
 // Download-job status buckets
 export const ACTIVE_DL_STATUSES = new Set(['pending', 'checking', 'searching', 'queued', 'paused', 'downloading', 'repairing', 'unpacking', 'moving', 'stalled', 'importing', 'needs_review', 'waiting_encode']);
 export const TERMINAL_DL_STATUSES = new Set(['complete', 'file_deleted', 'failed', 'timed_out', 'fallback_queued']);
-export const QUEUE_DEDUPE_DL_STATUSES = new Set([...ACTIVE_DL_STATUSES, 'complete', 'fallback_queued']);
+// 'fallback_queued' is not here: that file is being encoded, so its encode counts.
+export const QUEUE_DEDUPE_DL_STATUSES = new Set([...ACTIVE_DL_STATUSES, 'complete']);
 export const LOG_REFRESH_SYSTEM_EVENTS = new Set([
   'all_jobs_aborted',
   'cleanup_summary',
@@ -197,6 +198,18 @@ function stampedQueueItem(item, revision) {
     : item;
 }
 
+// Memoized rows re-render when their record object changes, so a record that
+// arrives again with the same data keeps its object. Only the revision, which
+// nothing renders, moves on (never back).
+function keepIfUnchanged(previous, next) {
+  if (!previous) return next;
+  for (const key of new Set([...Object.keys(previous), ...Object.keys(next)])) {
+    if (key !== QUEUE_REVISION_FIELD && !settingsValuesEqual(previous[key], next[key])) return next;
+  }
+  if (queueRevision(next) > queueRevision(previous)) previous[QUEUE_REVISION_FIELD] = queueRevision(next);
+  return previous;
+}
+
 export function mergeJobsWithUpdate(previousJobs, nextJob, revision) {
   const existingIndex = previousJobs.findIndex((job) => job.id === nextJob.id);
   const incoming = stampedQueueItem(nextJob, revision);
@@ -211,7 +224,8 @@ export function mergeJobsWithUpdate(previousJobs, nextJob, revision) {
   if (Number.isFinite(Number(revision)) && queueRevision(previousJob) > Number(revision)) {
     return { jobs: previousJobs, resetToFirstPage: false };
   }
-  const updatedJob = { ...previousJob, ...incoming };
+  const updatedJob = keepIfUnchanged(previousJob, { ...previousJob, ...incoming });
+  if (updatedJob === previousJob) return { jobs: previousJobs, resetToFirstPage: false };
   const jobs = [...previousJobs];
   jobs[existingIndex] = updatedJob;
 
@@ -248,8 +262,10 @@ export function mergeDownloadJobsWithUpdate(previousJobs, nextDownloadJob, revis
     mergedJob.client_queue_position = previousJob.client_queue_position;
   }
 
+  const updatedJob = keepIfUnchanged(previousJob, normalizeDownloadJob(mergedJob));
+  if (updatedJob === previousJob) return previousJobs;
   const updated = [...previousJobs];
-  updated[existingIndex] = normalizeDownloadJob(mergedJob);
+  updated[existingIndex] = updatedJob;
   return updated;
 }
 
@@ -259,12 +275,15 @@ function reconcileCollectionSnapshot(previousItems, snapshotItems, revision, nor
   const resolvedSnapshot = snapshotItems.map((item) => {
     const previous = previousById.get(item.id);
     if (previous && queueRevision(previous) > revision) return previous;
-    return stampedQueueItem(normalizeItem(item), revision);
+    return keepIfUnchanged(previous, stampedQueueItem(normalizeItem(item), revision));
   });
   const newerItemsMissingFromSnapshot = previousItems.filter(
     (item) => !snapshotIds.has(item.id) && queueRevision(item) > revision,
   );
-  return [...resolvedSnapshot, ...newerItemsMissingFromSnapshot];
+  const reconciled = [...resolvedSnapshot, ...newerItemsMissingFromSnapshot];
+  const unchanged = reconciled.length === previousItems.length
+    && reconciled.every((item, index) => item === previousItems[index]);
+  return unchanged ? previousItems : reconciled;
 }
 
 export function reconcileQueueState(previousState, action) {
