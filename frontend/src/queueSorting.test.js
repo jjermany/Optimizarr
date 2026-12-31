@@ -312,13 +312,13 @@ describe('buildUnifiedQueueItems', () => {
     ]);
   });
 
-  it('hides waiting_encode download rows when an active encode matches by title/year', () => {
+  it('hides waiting_encode download rows when the encode it is linked to covers another copy', () => {
     const items = buildUnifiedQueueItems({
       encodeItems: [
         { id: 202, status: 'running', source_path: '/movies/Shadow of God (2025).mkv' },
       ],
       downloadItems: [
-        { id: 209, status: 'waiting_encode', source_file_path: '/downloads/Shadow.of.God.2025.1080p.WEB-DL.x264.mkv' },
+        { id: 209, status: 'waiting_encode', encode_job_id: 202, source_file_path: '/downloads/Shadow.of.God.2025.1080p.WEB-DL.x264.mkv' },
       ],
       sortOption: 'default',
       extractTitleYear,
@@ -328,6 +328,22 @@ describe('buildUnifiedQueueItems', () => {
     expect(items.map((item) => `${item._itemType}-${item.id}`)).toEqual([
       'encode-202',
     ]);
+  });
+
+  it('keeps every episode visible while another episode of the show is encoding', () => {
+    const episode = (code) => `/tv/Severance (2022)/Season 01/Severance (2022) - ${code}.mkv`;
+    const items = buildUnifiedQueueItems({
+      encodeItems: [{ id: 1, status: 'running', source_path: episode('S01E01') }],
+      downloadItems: [
+        { id: 2, status: 'waiting_encode', source_file_path: episode('S01E02') },
+        { id: 3, status: 'waiting_encode', source_file_path: episode('S01E03') },
+      ],
+      sortOption: 'default',
+      extractTitleYear,
+      pinActiveFirst: true,
+    });
+
+    expect(items.map((item) => item.id)).toEqual([1, 2, 3]);
   });
 
   it('treats path case and separators as one routed queue item', () => {

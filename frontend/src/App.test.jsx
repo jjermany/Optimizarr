@@ -518,13 +518,13 @@ describe('libraryQueueCount', () => {
     expect(libraryQueueCount(library, jobs, downloadJobs)).toBe(1);
   });
 
-  it('does not double-count waiting_encode when active encode matches title/year', () => {
+  it('does not double-count waiting_encode when its linked encode covers another copy', () => {
     const library = { id: 7, path: '/data/media/movies' };
     const jobs = [
       { id: 202, status: 'running', library_id: 7, source_path: '/data/media/movies/Shadow of God (2025).mkv' },
     ];
     const downloadJobs = [
-      { id: 209, status: 'waiting_encode', library_id: 7, source_file_path: '/downloads/Shadow.of.God.2025.1080p.WEB-DL.x264.mkv' },
+      { id: 209, status: 'waiting_encode', encode_job_id: 202, library_id: 7, source_file_path: '/downloads/Shadow.of.God.2025.1080p.WEB-DL.x264.mkv' },
     ];
 
     expect(libraryQueueCount(library, jobs, downloadJobs)).toBe(1);
