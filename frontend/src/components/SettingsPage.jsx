@@ -587,7 +587,7 @@ function SettingsPage({
   return (
     <section className="animate-fade-in space-y-5">
       {hasUnsavedSettings && (
-        <div role="status" className="sticky top-3 z-20 rounded-control border border-warning-line bg-raised px-4 py-3">
+        <div role="status" className="sticky top-15 z-20 rounded-control border border-warning-line bg-raised px-4 py-3">
           <p className="text-sm font-semibold text-warning">Unsaved settings</p>
           <p className="text-xs text-warning">Sections with pending changes are marked below. General settings and torrent cleanup rules share one save operation.</p>
         </div>

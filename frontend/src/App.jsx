@@ -54,6 +54,8 @@ import {
   updateLibraryProfile,
   updateSettings,
 } from './api';
+import AppShell from './components/AppShell';
+import { PinnedOperation, ToastStack } from './components/Notifications';
 import StatCard from './components/StatCard';
 import JobsPage from './components/JobsPage';
 import LogsPage from './components/LogsPage';
@@ -120,7 +122,6 @@ import {
   Btn,
   Modal,
   Toggle,
-  StatusDot,
   DirBrowserModal,
 } from './components/ui';
 
@@ -2066,134 +2067,17 @@ export default function App() {
   }
 
   return (
-    <main className="min-h-screen p-4 text-fg md:p-6">
-      <div className="mx-auto max-w-7xl space-y-5">
-
-        {/* Header */}
-        <header className="relative overflow-hidden rounded-panel border border-line bg-panel px-5 py-4">
-          <div className="relative flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-            <div className="min-w-0">
-              <div className="flex items-center gap-3">
-                <img src="/api/branding/logo" alt="Optimizarr" className="h-12 w-auto" />
-                <div className="hidden sm:block">
-                  <p className="text-lg font-semibold tracking-wide text-fg">Optimizarr Control Center</p>
-                  <p className="text-xs text-fg-muted">Media optimization orchestration and monitoring</p>
-                </div>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <StatusDot status={connectionStatus} />
-              {refreshingData && (
-                <span role="status" className="rounded-full border border-accent-line bg-accent-soft px-2.5 py-1 text-xs text-accent">
-                  Syncing
-                </span>
-              )}
-              <span className="rounded-full border border-line bg-panel px-2.5 py-1 text-xs text-fg-secondary">
-                {authStatus.username}
-              </span>
-              <span aria-label={`Queue items: ${queueCount}`} className="rounded-full border border-line bg-panel px-2.5 py-1 text-xs text-fg-secondary">
-                Queue {queueCount}
-              </span>
-              <span aria-label={`Active jobs: ${metrics?.active_jobs ?? 0}`} className="rounded-full border border-line bg-panel px-2.5 py-1 text-xs text-fg-secondary">
-                Active {metrics?.active_jobs ?? 0}
-              </span>
-              <Btn variant="secondary" size="sm" onClick={handleLogout}>
-                Logout
-              </Btn>
-            </div>
-          </div>
-          <nav aria-label="Primary navigation" className="relative mt-3 flex gap-1 overflow-x-auto rounded-xl border border-line bg-sunken p-1">
-            {Object.entries(PAGE_KEYS).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                aria-current={activePage === key ? 'page' : undefined}
-                className={`shrink-0 rounded-lg px-2 py-2 text-xs font-medium transition-colors sm:px-4 sm:text-sm ${
-                  activePage === key
-                    ? 'bg-accent text-accent-fg'
-                    : 'text-fg-muted hover:bg-raised hover:text-fg'
-                }`}
-                onClick={() => navigate(key)}
-              >
-                {label}
-              </button>
-            ))}
-          </nav>
-        </header>
-
-        {/* Directory browser modal */}
-        <DirBrowserModal
-          open={dirBrowser.open}
-          initialPath={dirBrowser.initialPath}
-          onSelect={handleDirSelect}
-          onClose={() => setDirBrowser((prev) => ({ ...prev, open: false }))}
-        />
-
-        {/* Toast stack */}
-        <div aria-label="Notifications" aria-live="polite" className="pointer-events-none fixed right-4 bottom-4 z-50 flex flex-col gap-2">
-          {toasts.map((toast) => (
-            <div
-              key={toast.id}
-              role={toast.tone === 'error' ? 'alert' : 'status'}
-              className={`animate-slide-in-right pointer-events-auto flex items-start gap-3 rounded-xl border px-4 py-2.5 text-sm shadow-overlay ${
-                toast.tone === 'error'
-                  ? 'border-danger-line bg-danger-soft text-danger'
-                  : toast.tone === 'warn'
-                    ? 'border-warning-line bg-warning-soft text-warning'
-                    : toast.tone === 'success'
-                      ? 'border-success-line bg-success-soft text-success'
-                      : 'border-accent-line bg-panel text-accent'
-              }`}
-            >
-              <span className="min-w-0 flex-1 wrap-break-word">{toast.message}</span>
-              <button
-                type="button"
-                aria-label="Dismiss notification"
-                className="shrink-0 rounded-sm px-1 leading-5 opacity-70 hover:opacity-100"
-                onClick={() => dismissToast(toast.id)}
-              >
-                ✕
-              </button>
-            </div>
-          ))}
-        </div>
-
-        {pinnedOperation && (
-          <div
-            role="status"
-            aria-live="polite"
-            className={`fixed left-4 right-4 bottom-4 z-40 rounded-xl border p-4 shadow-overlay sm:right-auto sm:w-[24rem] ${
-              pinnedOperation.tone === 'error'
-                ? 'border-danger-line bg-danger-soft text-danger'
-                : pinnedOperation.tone === 'success'
-                  ? 'border-success-line bg-success-soft text-success'
-                  : 'border-accent-line bg-sunken text-fg'
-            }`}
-          >
-            <div className="mb-2 flex items-start justify-between gap-3">
-              <div className="min-w-0">
-                <p className="truncate text-sm font-semibold">{pinnedOperation.title}</p>
-                <p className="mt-0.5 text-xs text-fg-secondary">{pinnedOperation.detail}</p>
-              </div>
-              <span className="shrink-0 font-mono text-sm font-semibold">
-                {Math.round(pinnedOperation.progress)}%
-              </span>
-            </div>
-            <div className="h-2 overflow-hidden rounded-full bg-raised">
-              <div
-                className={`h-full rounded-full transition-all duration-500 ${
-                  pinnedOperation.tone === 'error'
-                    ? 'bg-danger'
-                    : pinnedOperation.tone === 'success'
-                      ? 'bg-success'
-                      : 'bg-accent'
-                }`}
-                style={{ width: `${Math.max(0, Math.min(100, pinnedOperation.progress))}%` }}
-              />
-            </div>
-          </div>
-        )}
-
+    <>
+      <AppShell
+        activePage={activePage}
+        onNavigate={navigate}
+        username={authStatus.username}
+        onLogout={handleLogout}
+        connectionStatus={connectionStatus}
+        refreshing={refreshingData}
+        activeCount={metrics?.active_jobs ?? 0}
+        queueCount={queueCount}
+      >
         {/* ── Dashboard ──────────────────────────────────────────────────────── */}
         {activePage === 'dashboard' && (
           <section className="animate-fade-in space-y-5">
@@ -2358,7 +2242,7 @@ export default function App() {
               ) : (
                 <div className="space-y-5">
                   {hasUnsavedLibraryChanges && (
-                    <div role="status" className="sticky top-3 z-20 flex flex-col gap-3 rounded-control border border-warning-line bg-raised px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div role="status" className="sticky top-15 z-20 flex flex-col gap-3 rounded-control border border-warning-line bg-raised px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
                       <div>
                         <p className="text-sm font-semibold text-warning">Unsaved library changes</p>
                         <p className="text-xs text-warning">
@@ -2934,7 +2818,7 @@ export default function App() {
           />
         )}
 
-        <div className={activePage === 'settings' ? '' : 'hidden'} aria-hidden={activePage === 'settings' ? undefined : 'true'}>
+        <div className={activePage === 'settings' ? 'max-w-5xl' : 'hidden'} aria-hidden={activePage === 'settings' ? undefined : 'true'}>
           <SettingsPage
             settings={settings}
             setSettings={setSettings}
@@ -2964,8 +2848,16 @@ export default function App() {
             baselinesRef={settingsBaselinesRef}
           />
         </div>
+      </AppShell>
 
-      </div>
+      <DirBrowserModal
+        open={dirBrowser.open}
+        initialPath={dirBrowser.initialPath}
+        onSelect={handleDirSelect}
+        onClose={() => setDirBrowser((prev) => ({ ...prev, open: false }))}
+      />
+      <PinnedOperation operation={pinnedOperation} />
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
       <Modal open={qrModal.open} onClose={closeQrModal} title={qrModal.title}>
         <div className="space-y-3">
           {qrModal.subtitle && <p className="text-xs text-fg-secondary">{qrModal.subtitle}</p>}
@@ -2981,6 +2873,6 @@ export default function App() {
           </FormField>
         </div>
       </Modal>
-    </main>
+    </>
   );
 }
