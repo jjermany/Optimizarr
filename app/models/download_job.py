@@ -62,6 +62,9 @@ class DownloadJob(Base):
     # request is made so a timeout or restart never submits a release twice.
     pending_submission: Mapped[str | None] = mapped_column(Text, nullable=True)
     encode_job_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # The user stopped this file's encode to search again. A search that finds
+    # nothing then leaves the job stopped; it never starts the encode again.
+    manual_search: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
     download_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

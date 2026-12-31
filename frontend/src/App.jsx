@@ -11,6 +11,7 @@ import {
   deleteDownloadJob,
   deleteDownloadedFile,
   discardJobProgress,
+  encodeStoppedDownloadJob,
   createLibrary,
   deleteJob,
   deleteLibrary,
@@ -238,6 +239,7 @@ export default function App() {
   const onJobAction = useEventCallback((action, jobId) => handleJobAction(action, jobId));
   const onCancelDownloadJob = useEventCallback((jobId) => handleCancelDownloadJob(jobId));
   const onRetryDownloadJob = useEventCallback((jobId) => handleRetryDownloadJob(jobId));
+  const onEncodeDownloadJob = useEventCallback((jobId) => handleEncodeDownloadJob(jobId));
   const onReviewDownloadJob = useEventCallback((action, jobId, selectedFilePath) => handleReviewDownloadJob(action, jobId, selectedFilePath));
   const onDeleteDownloadJob = useEventCallback((jobId) => handleDeleteDownloadJob(jobId));
   const onDeleteDownloadedFile = useEventCallback((jobId, retry) => handleDeleteDownloadedFile(jobId, retry));
@@ -1255,7 +1257,13 @@ export default function App() {
               return;
             }
             if (LOG_REFRESH_SYSTEM_EVENTS.has(systemEvent)) scheduleLogsRefresh();
-            if (systemEvent === 'job_aborted') { pushToast('Aborted job.', 'error'); return; }
+            if (systemEvent === 'job_aborted') { pushToast('Encode stopped.', 'warn'); return; }
+            if (systemEvent === 'download_search_stopped') {
+              const name = payload.data?.name ? ` for ${payload.data.name}` : '';
+              pushToast(`No download found${name}. The encode was not restarted; see History to encode or search again.`, 'warn');
+              scheduleQueueSnapshotRefresh();
+              return;
+            }
             if (systemEvent === 'job_removed') {
               pendingJobUpdatesRef.current = pendingJobUpdatesRef.current.filter((update) => update.data?.id !== payload.data?.job_id);
               setQueueState((previous) => reconcileQueueState(previous, {
@@ -1377,7 +1385,17 @@ export default function App() {
       else if (action === 'resume') mergeJobUpdate(await resumeJob(jobId));
       else if (action === 'start') mergeJobUpdate(await startJob(jobId));
       else if (action === 'abort') mergeJobUpdate(await abortJob(jobId));
-      else if (action === 'discard') mergeJobUpdate(await discardJobProgress(jobId));
+      else if (action === 'discard') {
+        const discarded = await discardJobProgress(jobId);
+        mergeJobUpdate(discarded);
+        // A cancelled job means the file went back to the download search.
+        if (discarded?.status === 'cancelled') {
+          await refreshQueueSnapshot();
+          pushToast('Encode stopped. Searching for a download…', 'info');
+        } else {
+          pushToast('Encode restarted from the beginning.', 'info');
+        }
+      }
       else if (action === 'remove') {
         await deleteJob(jobId);
         setQueueState((previous) => reconcileQueueState(previous, { type: 'job_remove', id: jobId }));
@@ -1679,6 +1697,25 @@ export default function App() {
       pushToast('Download job re-queued for another search attempt.', 'success');
     } catch (err) {
       pushToast(err.message || 'Could not retry download job.', 'error');
+    } finally {
+      setPendingDownloadActions((prev) => {
+        const next = { ...prev };
+        delete next[jobId];
+        return next;
+      });
+    }
+  }
+
+  async function handleEncodeDownloadJob(jobId) {
+    if (pendingDownloadActions[jobId]) return;
+    setPendingDownloadActions((prev) => ({ ...prev, [jobId]: 'encode' }));
+    try {
+      await encodeStoppedDownloadJob(jobId);
+      await refreshQueueSnapshot();
+      await refreshLogs();
+      pushToast('Encode queued.', 'success');
+    } catch (err) {
+      pushToast(err.message || 'Could not queue the encode.', 'error');
     } finally {
       setPendingDownloadActions((prev) => {
         const next = { ...prev };
@@ -2859,6 +2896,7 @@ export default function App() {
             onJobAction={onJobAction}
             onCancelDownloadJob={onCancelDownloadJob}
             onRetryDownloadJob={onRetryDownloadJob}
+            onEncodeDownloadJob={onEncodeDownloadJob}
             onReviewDownloadJob={onReviewDownloadJob}
             onDeleteDownloadJob={onDeleteDownloadJob}
             onDeleteDownloadedFile={onDeleteDownloadedFile}

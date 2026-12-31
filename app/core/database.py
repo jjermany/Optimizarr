@@ -493,4 +493,10 @@ def init_db() -> None:
             'pending_submission',
             'pending_submission TEXT',
         )
+        _add_column_if_missing(
+            connection,
+            'download_jobs',
+            'manual_search',
+            'manual_search BOOLEAN NOT NULL DEFAULT 0',
+        )
         _hash_stored_release_guids(connection)

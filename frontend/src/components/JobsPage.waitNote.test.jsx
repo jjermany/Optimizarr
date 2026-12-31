@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { describeWaitingEncode } from './JobsPage';
+import { EncodeStoppedButton, describeWaitingEncode, isEncodingAfterNoDownload } from './JobsPage';
 
 const dj = { id: 5, status: 'waiting_encode', encode_job_id: 11, source_file_path: '/m/Sonic.2020.mkv' };
 
@@ -40,5 +40,33 @@ describe('describeWaitingEncode', () => {
     const bySource = new Map([[dj.source_file_path, { id: 12, status: 'queued' }]]);
     const worker = { hold_reasons: {}, active_job_ids: [99], workers_allowed: true };
     expect(describeWaitingEncode(dj, new Map(), bySource, worker).text).toMatch(/Encode #12 queued; waiting for a free worker \(1 busy\)/);
+  });
+});
+
+describe('isEncodingAfterNoDownload', () => {
+  const waiting = { id: 5, status: 'waiting_encode' };
+
+  it('is true for an encode that runs because the search found nothing', () => {
+    expect(isEncodingAfterNoDownload({ status: 'running' }, waiting)).toBe(true);
+    expect(isEncodingAfterNoDownload({ status: 'starting' }, waiting)).toBe(true);
+  });
+
+  it('is false for an encode with no download job, or one still being searched', () => {
+    expect(isEncodingAfterNoDownload({ status: 'running' }, undefined)).toBe(false);
+    expect(isEncodingAfterNoDownload({ status: 'queued' }, { id: 5, status: 'searching' })).toBe(false);
+  });
+
+  it('is false once the encode has ended', () => {
+    expect(isEncodingAfterNoDownload({ status: 'cancelled' }, waiting)).toBe(false);
+  });
+});
+
+describe('EncodeStoppedButton', () => {
+  const stopped = { id: 7, status: 'failed', manual_search: true };
+
+  it('is offered only for a search the user asked for that found nothing', () => {
+    expect(EncodeStoppedButton({ dj: stopped, onEncode: () => {} })).not.toBeNull();
+    expect(EncodeStoppedButton({ dj: { ...stopped, manual_search: false }, onEncode: () => {} })).toBeNull();
+    expect(EncodeStoppedButton({ dj: { ...stopped, status: 'searching' }, onEncode: () => {} })).toBeNull();
   });
 });

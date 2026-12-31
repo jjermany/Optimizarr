@@ -642,7 +642,7 @@ export function logMatchesSearch(log, search) {
 
 export function logSeverityRowClass(severity) {
   const normalized = String(severity ?? '').toLowerCase();
-  if (normalized === 'error') return 'border-l-red-500/80 bg-red-950/[0.08]';
+  if (normalized === 'error' || normalized === 'critical') return 'border-l-red-500/80 bg-red-950/[0.08]';
   if (normalized === 'warning' || normalized === 'warn') return 'border-l-amber-400/80 bg-amber-950/[0.07]';
   if (normalized === 'success') return 'border-l-emerald-400/80 bg-emerald-950/[0.07]';
   return 'border-l-cyan-400/55';
@@ -1155,4 +1155,32 @@ export function formatJobError(message) {
   if (!message) return '';
   const key = String(message).trim();
   return JOB_ERROR_MESSAGES[key] ?? key;
+}
+
+// ── Application log (the lines the container console shows) ─────────────────
+
+export const APP_LOG_LEVELS = ['INFO', 'WARNING', 'ERROR'];
+const APP_LOG_LEVEL_RANK = { DEBUG: 10, INFO: 20, WARNING: 30, ERROR: 40, CRITICAL: 50 };
+
+export function filterAppLog(entries, { search = '', level = 'all' } = {}) {
+  const threshold = APP_LOG_LEVEL_RANK[String(level).toUpperCase()] ?? 0;
+  const words = String(search).toLowerCase().split(/\s+/).filter(Boolean);
+  return entries.filter((entry) => {
+    if (threshold && (APP_LOG_LEVEL_RANK[String(entry.level).toUpperCase()] ?? 0) < threshold) return false;
+    if (words.length === 0) return true;
+    const haystack = `${entry.time} ${entry.level} ${entry.logger} ${entry.message}`.toLowerCase();
+    return words.every((word) => haystack.includes(word));
+  });
+}
+
+export function appLogText(entries) {
+  return entries.map((entry) => `${entry.time} ${entry.level} [${entry.logger}] ${entry.message}`).join('\n');
+}
+
+export function appLogLevelTextClass(level) {
+  const normalized = String(level ?? '').toUpperCase();
+  if (normalized === 'ERROR' || normalized === 'CRITICAL') return 'text-red-300';
+  if (normalized === 'WARNING') return 'text-amber-300';
+  if (normalized === 'DEBUG') return 'text-slate-400';
+  return 'text-cyan-300';
 }

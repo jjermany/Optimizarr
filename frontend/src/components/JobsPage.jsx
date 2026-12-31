@@ -134,6 +134,15 @@ function ResumeEncodeButton({ waitNote, actionPending, encodeActionPending, onJo
   );
 }
 
+// An encode that is running because the download search found nothing.
+export function isEncodingAfterNoDownload(job, activeDj) {
+  return activeDj?.status === 'waiting_encode'
+    && ['queued', 'starting', 'preflight', 'running', 'paused'].includes(job?.status);
+}
+
+export const NO_DOWNLOAD_ENCODE_NOTE = 'No download found. Encoding this file instead.';
+const STOP_AND_SEARCH_TITLE = 'Stops this encode and searches the indexers for a download';
+
 function ResetSearchButton({ dj, actionPending, onCancel }) {
   // For a row already handed to the encoder, re-searching is a secondary
   // option, not the main action, so don't style it as a destructive primary.
@@ -273,7 +282,7 @@ const QueueDownloadCard = memo(function QueueDownloadCard({ dj, libName, actionP
         )}
         {['failed', 'timed_out', 'stalled'].includes(dj.status) && (
           <Btn size="sm" variant="primary" disabled={Boolean(actionPending)} onClick={() => onRetry(dj.id)}>
-            {actionPending === 'retry' ? 'Working…' : 'Retry Search'}
+            {actionPending === 'retry' ? 'Working…' : (dj.manual_search ? 'Search again' : 'Retry Search')}
           </Btn>
         )}
         {dj.status !== 'needs_review' && (
@@ -294,8 +303,10 @@ const QueueEncodeCard = memo(function QueueEncodeCard({ job, libName, actionPend
   const title = getDisplayTitle(job.source_path);
   const djIsActive = activeDj && ['checking', 'searching', 'queued', 'paused', 'downloading', 'repairing', 'unpacking', 'moving', 'importing'].includes(activeDj.status);
   const activeDownloadProgress = hasObservedDownloadProgress(activeDj) ? `${activeDj.progress_percent}%` : 'Connecting…';
+  const fallbackEncode = isEncodingAfterNoDownload(job, activeDj);
   const queueWaitingForRoute = downloadEnabled
     && !djIsActive
+    && !fallbackEncode
     && (
       ['queued', 'pending', 'created', 'starting', 'preflight'].includes(job.status)
       || (job.status === 'paused' && progress === 0)
@@ -316,6 +327,7 @@ const QueueEncodeCard = memo(function QueueEncodeCard({ job, libName, actionPend
         <span>{year ?? '—'}</span>
         <span>{libName}</span>
       </div>
+      {fallbackEncode && <p className="mt-1.5 text-xs text-fuchsia-300/90">{NO_DOWNLOAD_ENCODE_NOTE}</p>}
       {holdReason && job.status === 'queued' && <p className="mt-1.5 text-xs text-amber-300">On hold: {holdReason}</p>}
       <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
         <span>{formatResolution(job.source_resolution)} · {formatHdrIndicator(job.source_is_hdr)}</span>
@@ -367,8 +379,8 @@ const QueueEncodeCard = memo(function QueueEncodeCard({ job, libName, actionPend
         {(job.status === 'queued' || (job.status === 'paused' && progress === 0)) && !downloadEnabled && <Btn size="sm" variant="success" disabled={Boolean(actionPending)} onClick={() => onJobAction('start', job.id)}>{actionPending === 'start' ? 'Working…' : 'Start Now'}</Btn>}
         {job.status === 'interrupted' && <Btn size="sm" variant="primary" disabled={Boolean(actionPending)} onClick={() => onJobAction('requeue', job.id)}>{actionPending === 'requeue' ? 'Working…' : 'Requeue'}</Btn>}
         {(ACTIVE_STATUSES.has(job.status) || (job.status === 'paused' && progress > 0)) && (
-          <Btn size="sm" variant="secondary" disabled={Boolean(actionPending)} onClick={() => onJobAction('discard', job.id)}>
-            {actionPending === 'discard' ? 'Working…' : (downloadEnabled ? 'Search Instead' : 'Restart From Beginning')}
+          <Btn size="sm" variant="secondary" disabled={Boolean(actionPending)} title={downloadEnabled ? STOP_AND_SEARCH_TITLE : undefined} onClick={() => onJobAction('discard', job.id)}>
+            {actionPending === 'discard' ? 'Working…' : (downloadEnabled ? 'Stop and search again' : 'Restart From Beginning')}
           </Btn>
         )}
         {['queued', 'starting', 'running', 'paused', 'preflight'].includes(job.status) && (
@@ -465,7 +477,7 @@ const QueueDownloadRow = memo(function QueueDownloadRow({ dj, libName, actionPen
           )}
           {['failed', 'timed_out', 'stalled'].includes(dj.status) && (
             <Btn size="sm" variant="primary" disabled={Boolean(actionPending)} onClick={() => onRetry(dj.id)}>
-              {actionPending === 'retry' ? 'Working…' : 'Retry Search'}
+              {actionPending === 'retry' ? 'Working…' : (dj.manual_search ? 'Search again' : 'Retry Search')}
             </Btn>
           )}
           {dj.status !== 'needs_review' && (
@@ -497,8 +509,10 @@ const QueueEncodeRow = memo(function QueueEncodeRow({ job, libName, actionPendin
   const title = getDisplayTitle(job.source_path);
   const djIsActive = activeDj && ['checking', 'searching', 'queued', 'paused', 'downloading', 'repairing', 'unpacking', 'moving', 'importing'].includes(activeDj.status);
   const activeDownloadProgress = hasObservedDownloadProgress(activeDj) ? `${activeDj.progress_percent}%` : 'Connecting…';
+  const fallbackEncode = isEncodingAfterNoDownload(job, activeDj);
   const queueWaitingForRoute = downloadEnabled
     && !djIsActive
+    && !fallbackEncode
     && (
       ['queued', 'pending', 'created', 'starting', 'preflight'].includes(job.status)
       || (job.status === 'paused' && progress === 0)
@@ -514,6 +528,9 @@ const QueueEncodeRow = memo(function QueueEncodeRow({ job, libName, actionPendin
         <span className={`rounded-full border px-2 py-0.5 text-xs font-medium ${queueWaitingForRoute ? 'border-sky-500/40 bg-sky-950/30 text-sky-300' : job.status === 'running' ? 'border-cyan-500/40 bg-cyan-950/30 text-cyan-300' : job.status === 'failed' ? 'border-red-500/40 bg-red-950/30 text-red-300' : job.status === 'paused' ? 'border-amber-500/40 bg-amber-950/30 text-amber-300' : 'border-slate-700 bg-slate-800/60 text-slate-300'}`}>{jobStatusLabel}</span>
         {queueWaitingForRoute && (
           <p className="mt-0.5 text-xs text-sky-400">Auto-routing: download first, encode fallback.</p>
+        )}
+        {fallbackEncode && (
+          <p className="mt-0.5 text-xs normal-case text-fuchsia-300/90">{NO_DOWNLOAD_ENCODE_NOTE}</p>
         )}
         {holdReason && job.status === 'queued' && (
           <p className="mt-0.5 text-xs normal-case text-amber-300">On hold: {holdReason}</p>
@@ -622,8 +639,8 @@ const QueueEncodeRow = memo(function QueueEncodeRow({ job, libName, actionPendin
           {(job.status === 'queued' || (job.status === 'paused' && progress === 0)) && !downloadEnabled && <Btn size="sm" variant="success" disabled={Boolean(actionPending)} onClick={() => onJobAction('start', job.id)}>{actionPending === 'start' ? 'Working…' : 'Start Now'}</Btn>}
           {job.status === 'interrupted' && <Btn size="sm" variant="primary" disabled={Boolean(actionPending)} onClick={() => onJobAction('requeue', job.id)}>{actionPending === 'requeue' ? 'Working…' : 'Requeue'}</Btn>}
           {(ACTIVE_STATUSES.has(job.status) || (job.status === 'paused' && progress > 0)) && (
-            <Btn size="sm" variant="secondary" disabled={Boolean(actionPending)} onClick={() => onJobAction('discard', job.id)}>
-              {actionPending === 'discard' ? 'Working…' : (downloadEnabled ? 'Search Instead' : 'Restart From Beginning')}
+            <Btn size="sm" variant="secondary" disabled={Boolean(actionPending)} title={downloadEnabled ? STOP_AND_SEARCH_TITLE : undefined} onClick={() => onJobAction('discard', job.id)}>
+              {actionPending === 'discard' ? 'Working…' : (downloadEnabled ? 'Stop and search again' : 'Restart From Beginning')}
             </Btn>
           )}
           {['queued', 'starting', 'running', 'paused', 'preflight'].includes(job.status) && (
@@ -639,7 +656,24 @@ const QueueEncodeRow = memo(function QueueEncodeRow({ job, libName, actionPendin
 
 // ── History rows ─────────────────────────────────────────────────────────────
 
-const HistoryDownloadCard = memo(function HistoryDownloadCard({ dj, libName, actionPending, onRetry, onDelete, onDeleteFile }) {
+// Shown when the user stopped an encode to search and the search found
+// nothing: the file is neither downloading nor encoding until they choose.
+export function EncodeStoppedButton({ dj, actionPending, onEncode }) {
+  if (!dj.manual_search || !['failed', 'timed_out'].includes(dj.status) || !onEncode) return null;
+  return (
+    <Btn
+      size="sm"
+      variant="success"
+      disabled={Boolean(actionPending)}
+      title="Encode this file as it is, without searching again"
+      onClick={() => onEncode(dj.id)}
+    >
+      {actionPending === 'encode' ? 'Working…' : 'Encode'}
+    </Btn>
+  );
+}
+
+const HistoryDownloadCard = memo(function HistoryDownloadCard({ dj, libName, actionPending, onRetry, onEncode, onDelete, onDeleteFile }) {
   const { year } = extractTitleYear(dj.source_file_path);
   const title = getDisplayTitle(dj.source_file_path);
   const completedDate = formatHistoryCompletedAt(dj.completed_at);
@@ -677,9 +711,10 @@ const HistoryDownloadCard = memo(function HistoryDownloadCard({ dj, libName, act
         )}
         {['failed', 'timed_out', 'stalled'].includes(dj.status) && (
           <Btn size="sm" variant="primary" disabled={Boolean(actionPending)} onClick={() => onRetry(dj.id)}>
-            {actionPending === 'retry' ? 'Working…' : 'Retry Search'}
+            {actionPending === 'retry' ? 'Working…' : (dj.manual_search ? 'Search again' : 'Retry Search')}
           </Btn>
         )}
+        <EncodeStoppedButton dj={dj} actionPending={actionPending} onEncode={onEncode} />
         <Btn size="sm" variant="secondary" disabled={Boolean(actionPending)} onClick={() => onDelete(dj.id)}>
           {actionPending === 'delete' ? 'Working…' : 'Remove'}
         </Btn>
@@ -735,7 +770,7 @@ const HistoryEncodeCard = memo(function HistoryEncodeCard({ job, libName, action
   );
 });
 
-const HistoryDownloadRow = memo(function HistoryDownloadRow({ dj, libName, actionPending, onRetry, onDelete, onDeleteFile }) {
+const HistoryDownloadRow = memo(function HistoryDownloadRow({ dj, libName, actionPending, onRetry, onEncode, onDelete, onDeleteFile }) {
   const { year } = extractTitleYear(dj.source_file_path);
   const title = getDisplayTitle(dj.source_file_path);
   const completedDate = formatHistoryCompletedAt(dj.completed_at);
@@ -773,9 +808,10 @@ const HistoryDownloadRow = memo(function HistoryDownloadRow({ dj, libName, actio
           )}
           {['failed', 'timed_out', 'stalled'].includes(dj.status) && (
             <Btn size="sm" variant="primary" disabled={Boolean(actionPending)} onClick={() => onRetry(dj.id)}>
-              {actionPending === 'retry' ? 'Working…' : 'Retry Search'}
+              {actionPending === 'retry' ? 'Working…' : (dj.manual_search ? 'Search again' : 'Retry Search')}
             </Btn>
           )}
+          <EncodeStoppedButton dj={dj} actionPending={actionPending} onEncode={onEncode} />
           <Btn size="sm" variant="secondary" disabled={Boolean(actionPending)} onClick={() => onDelete(dj.id)}>
             {actionPending === 'delete' ? 'Working…' : 'Remove'}
           </Btn>
@@ -865,6 +901,7 @@ function JobsPage({
   onJobAction,
   onCancelDownloadJob,
   onRetryDownloadJob,
+  onEncodeDownloadJob,
   onReviewDownloadJob,
   onDeleteDownloadJob,
   onDeleteDownloadedFile,
@@ -1441,6 +1478,7 @@ function JobsPage({
                     libName={libNameFor(item.library_id)}
                     actionPending={pendingDownloadActions[item.id]}
                     onRetry={onRetryDownloadJob}
+                    onEncode={onEncodeDownloadJob}
                     onDelete={onDeleteDownloadJob}
                     onDeleteFile={onDeleteDownloadedFile}
                   />
@@ -1490,6 +1528,7 @@ function JobsPage({
                         libName={libNameFor(item.library_id)}
                         actionPending={pendingDownloadActions[item.id]}
                         onRetry={onRetryDownloadJob}
+                        onEncode={onEncodeDownloadJob}
                         onDelete={onDeleteDownloadJob}
                         onDeleteFile={onDeleteDownloadedFile}
                       />

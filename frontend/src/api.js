@@ -256,6 +256,13 @@ export function fetchLogs(limit = 200) {
   return request(`/logs?limit=${encodeURIComponent(limit)}`);
 }
 
+export function fetchAppLog(limit = 1000, level = '') {
+  const levelQuery = level ? `&level=${encodeURIComponent(level)}` : '';
+  return request(`/logs/app?limit=${encodeURIComponent(limit)}${levelQuery}`);
+}
+
+export const APP_LOG_DOWNLOAD_URL = `${API_BASE}/logs/app/download`;
+
 export function clearLogs() {
   return request('/logs', { method: 'DELETE' });
 }
@@ -387,6 +394,10 @@ export function deleteAllDownloadJobs() {
 
 export function retryDownloadJob(jobId) {
   return request(`/download-jobs/${jobId}/retry`, { method: 'POST' });
+}
+
+export function encodeStoppedDownloadJob(jobId) {
+  return request(`/download-jobs/${jobId}/encode`, { method: 'POST' });
 }
 
 export function importReviewedDownload(jobId, selectedFilePath) {

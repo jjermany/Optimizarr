@@ -183,7 +183,7 @@ def _download_attempts_are_closed(dj: DownloadJob) -> bool:
     if dj.status in _DOWNLOAD_ATTEMPTS_CLOSED_STATUSES:
         return True
     return bool(
-        dj.encode_job_id is not None
+        (dj.encode_job_id is not None or getattr(dj, 'manual_search', False))
         and dj.status in {
             DownloadJobStatus.failed.value,
             DownloadJobStatus.timed_out.value,
@@ -6813,6 +6813,9 @@ def reconcile_waiting_encode_downloads(db: Session) -> int:
 
 def _fallback_to_encode(db: Session, dj: DownloadJob, library: Library, profile: LibraryProfile) -> None:
     """Atomically leave download processing and create the source encode job."""
+    if getattr(dj, 'manual_search', False):
+        _stop_manual_search(db, dj)
+        return
     with _fallback_in_progress_lock:
         _fallback_in_progress.add(dj.id)
     try:
@@ -6820,6 +6823,39 @@ def _fallback_to_encode(db: Session, dj: DownloadJob, library: Library, profile:
     finally:
         with _fallback_in_progress_lock:
             _fallback_in_progress.discard(dj.id)
+
+
+MANUAL_SEARCH_STOPPED_MESSAGE = 'No download found'
+
+
+def _stop_manual_search(db: Session, dj: DownloadJob) -> None:
+    """End a search the user asked for after stopping this file's encode.
+
+    The encode is not queued again: the user stopped it. The job is left
+    stopped until they choose to encode or to search once more.
+    """
+    dj.status = DownloadJobStatus.failed.value
+    dj.error_message = MANUAL_SEARCH_STOPPED_MESSAGE
+    dj.eta_seconds = None
+    dj.download_speed_bps = None
+    dj.completed_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(dj)
+    _publish_download_job(dj)
+    broker.publish_system_event(
+        'download_search_stopped',
+        download_job_id=dj.id,
+        name=Path(dj.source_file_path).name,
+    )
+    logger.info('Download job %s: no release found after the user stopped its encode; not encoding again', dj.id)
+
+
+def start_encode_for_stopped_search(db: Session, dj: DownloadJob, library: Library, profile: LibraryProfile) -> None:
+    """Encode the source of a job that ended without a download, at the user's request."""
+    dj.manual_search = False
+    dj.encode_job_id = None
+    db.commit()
+    _fallback_to_encode(db, dj, library, profile)
 
 
 def _fallback_to_encode_inner(db: Session, dj: DownloadJob, library: Library, profile: LibraryProfile) -> None:

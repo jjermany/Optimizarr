@@ -1109,6 +1109,7 @@ class DownloadJobResponse(BaseModel):
     review_data: dict | None = None
     error_message: str | None = None
     encode_job_id: int | None = None
+    manual_search: bool = False
     created_at: str | None = None
     download_started_at: str | None = None
     completed_at: str | None = None
@@ -1156,6 +1157,7 @@ class DownloadJobResponse(BaseModel):
             review_data=json.loads(dj.review_data) if dj.review_data else None,
             error_message=dj.error_message,
             encode_job_id=dj.encode_job_id,
+            manual_search=bool(dj.manual_search),
             created_at=dj.created_at.replace(tzinfo=timezone.utc).isoformat() if dj.created_at else None,
             download_started_at=dj.download_started_at.replace(tzinfo=timezone.utc).isoformat() if dj.download_started_at else None,
             completed_at=dj.completed_at.replace(tzinfo=timezone.utc).isoformat() if dj.completed_at else None,
@@ -1907,10 +1909,13 @@ def scan_jobs(_: None = Depends(require_ui_auth), db: Session = Depends(get_db))
         worker_queue.resume_queue(reason='manual_scan')
 
 
-def _promote_encode_to_download(db: Session, job, *, cancel_job_first: bool = False) -> bool:
+def _promote_encode_to_download(db: Session, job, *, cancel_job_first: bool = False, manual: bool = False) -> bool:
     """If the job's library has download_enabled and Prowlarr/a client are ready,
     cancel the encoding job (optionally stopping ffmpeg first) and create a
     download (search) job for the same source file.
+
+    ``manual`` marks a search the user asked for by stopping the encode: if it
+    finds nothing the job stays stopped and the encode is not queued again.
 
     Returns True if a download job was created, False otherwise.
     """
@@ -2014,6 +2019,7 @@ def _promote_encode_to_download(db: Session, job, *, cancel_job_first: bool = Fa
         reusable_download_job.downloaded_file_path = None
         reusable_download_job.imported_file_path = None
         reusable_download_job.encode_job_id = job.id
+        reusable_download_job.manual_search = manual or bool(reusable_download_job.manual_search)
         reusable_download_job.download_started_at = None
         reusable_download_job.completed_at = None
         reusable_download_job.created_at = _dt.now(timezone.utc)
@@ -2032,7 +2038,11 @@ def _promote_encode_to_download(db: Session, job, *, cancel_job_first: bool = Fa
         logger.info('Promote encode->download skipped: download job already exists for source %r', job.source_path)
         return False
 
-    create_download_job(db, job.source_path, library, profile)
+    created = create_download_job(db, job.source_path, library, profile)
+    if manual and created is not None and created.status == DownloadJobStatus.pending.value:
+        created.manual_search = True
+        created.encode_job_id = job.id
+        db.commit()
     return True
 
 
@@ -2340,7 +2350,7 @@ def discard_progress_endpoint(job_id: int, _: None = Depends(require_ui_auth), d
     job = get_job(db, job_id)
     if not job:
         raise HTTPException(status_code=404, detail='Job not found')
-    if _promote_encode_to_download(db, job, cancel_job_first=True):
+    if _promote_encode_to_download(db, job, cancel_job_first=True, manual=True):
         db.refresh(job)
         response = JobResponse.from_orm_job(job)
         broker.publish_job_update(response.model_dump(), throttle_progress=False)
@@ -2416,6 +2426,36 @@ def get_event_logs(
     db: Session = Depends(get_db),
 ) -> list[EventLogResponse]:
     return [EventLogResponse.from_orm_log(log) for log in event_log_service.list_events(db, limit=limit)]
+
+
+class AppLogEntry(BaseModel):
+    id: int
+    time: str
+    level: str
+    logger: str
+    message: str
+
+
+@router.get('/logs/app', response_model=list[AppLogEntry])
+def get_app_log(
+    limit: int = Query(default=1000, ge=1, le=5000),
+    level: str = Query(default='', max_length=16),
+    _: None = Depends(require_ui_auth),
+) -> list[AppLogEntry]:
+    """The newest lines of the application log file, oldest first."""
+    from app.services import app_log_service
+    return [AppLogEntry(**entry) for entry in app_log_service.read_entries(limit=limit, min_level=level)]
+
+
+@router.get('/logs/app/download')
+def download_app_log(_: None = Depends(require_ui_auth)):
+    from fastapi.responses import FileResponse
+    from app.services import app_log_service
+
+    path = app_log_service.log_file_path()
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail='No log file yet')
+    return FileResponse(path, media_type='text/plain; charset=utf-8', filename=app_log_service.LOG_FILE_NAME)
 
 
 @router.delete('/logs', response_model=ClearEventLogsResponse)
@@ -3015,6 +3055,35 @@ def retry_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Sess
         details={'download_job_id': dj.id, 'status': dj.status, 'source_file_path': dj.source_file_path},
     )
     broker.publish_system_event('download_job_retried', download_job_id=dj.id)
+    return DownloadJobResponse.from_orm(dj)
+
+
+@router.post('/download-jobs/{job_id}/encode', response_model=DownloadJobResponse)
+def encode_stopped_download_job(job_id: int, _: None = Depends(require_ui_auth), db: Session = Depends(get_db)) -> DownloadJobResponse:
+    """Encode the source file of a download job that ended without a download."""
+    from app.services import download_monitor_service as _dms
+
+    row = (
+        db.query(DownloadJob, Library, LibraryProfile)
+        .join(Library, DownloadJob.library_id == Library.id)
+        .join(LibraryProfile, LibraryProfile.library_id == Library.id)
+        .filter(DownloadJob.id == job_id)
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail='Download job not found')
+    dj, library, profile = row
+    if dj.status not in {DownloadJobStatus.failed.value, DownloadJobStatus.timed_out.value}:
+        raise HTTPException(status_code=409, detail='Only a failed or timed out download job can be sent to encode')
+    _dms._cleanup_download_attempt_before_reset(db, dj)
+    _dms.park_open_submission(db, dj, on_found=_dms.PARKED_REMOVE)
+    _dms.start_encode_for_stopped_search(db, dj, library, profile)
+    _record_log_event(
+        db,
+        'download_job_encode_requested',
+        f'Download job {dj.id} was sent to encode',
+        details={'download_job_id': dj.id, 'status': dj.status, 'source_file_path': dj.source_file_path},
+    )
     return DownloadJobResponse.from_orm(dj)
 
 

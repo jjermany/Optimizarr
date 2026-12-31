@@ -10,7 +10,19 @@ import {
   logSeverityRowClass,
   logSeverityTextClass,
 } from '../lib/appUtils';
+import AppLogView from './AppLogView';
 import { Btn, SectionCard, SectionTitle, SelectInput, TextInput } from './ui';
+
+const LOGS_VIEW_KEY = 'optimizarr.logsView';
+const LOG_VIEWS = [
+  { id: 'events', label: 'Events', hint: 'What Optimizarr did: jobs, scans and settings changes.' },
+  { id: 'app', label: 'Application log', hint: 'The detailed log the container console shows.' },
+];
+
+function loadLogsView() {
+  if (typeof window === 'undefined') return 'events';
+  return window.localStorage.getItem(LOGS_VIEW_KEY) === 'app' ? 'app' : 'events';
+}
 
 function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthError }) {
   const [logsPage, setLogsPage] = useState(1);
@@ -18,6 +30,12 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
   const [logEventFilter, setLogEventFilter] = useState('all');
   const [logSeverityFilter, setLogSeverityFilter] = useState('all');
   const [clearingLogs, setClearingLogs] = useState(false);
+  const [logsView, setLogsView] = useState(loadLogsView);
+
+  function chooseLogsView(view) {
+    setLogsView(view);
+    if (typeof window !== 'undefined') window.localStorage.setItem(LOGS_VIEW_KEY, view);
+  }
 
   const logEventOptions = useMemo(() => (
     [...new Set(logs.map((log) => String(log.event_type ?? '')).filter(Boolean))]
@@ -75,7 +93,7 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
       <SectionCard>
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <SectionTitle>Logs</SectionTitle>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className={`flex flex-wrap items-center gap-2 ${logsView === 'events' ? '' : 'hidden'}`}>
             <Btn variant="secondary" size="sm" disabled={loadingLogs || clearingLogs} onClick={onRefresh}>
               {loadingLogs ? 'Refreshing...' : 'Refresh'}
             </Btn>
@@ -85,6 +103,26 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
           </div>
         </div>
 
+        <div role="tablist" aria-label="Which log to show" className="mb-2 flex flex-wrap gap-2">
+          {LOG_VIEWS.map((view) => (
+            <button
+              key={view.id}
+              type="button"
+              role="tab"
+              aria-selected={logsView === view.id}
+              onClick={() => chooseLogsView(view.id)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-all duration-150 ${logsView === view.id ? 'bg-gradient-to-r from-cyan-400 to-sky-400 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+            >
+              {view.label}
+            </button>
+          ))}
+        </div>
+        <p className="mb-4 text-xs text-slate-400">{LOG_VIEWS.find((view) => view.id === logsView)?.hint}</p>
+
+        {logsView === 'app' && <AppLogView pushToast={pushToast} onAuthError={onAuthError} />}
+
+        {logsView === 'events' && (
+        <>
         <div className="mb-4 grid gap-3 md:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_minmax(0,1fr)]">
           <TextInput
             type="search"
@@ -185,6 +223,8 @@ function LogsPage({ logs, loadingLogs, onRefresh, setLogs, pushToast, onAuthErro
               ))}
             </div>
           </div>
+        )}
+        </>
         )}
       </SectionCard>
     </section>
