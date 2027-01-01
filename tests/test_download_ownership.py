@@ -543,7 +543,7 @@ def _seed_library(db, tmp_path=None):
 def _fail_on_client_changes(monkeypatch):
     """Any call that would change or delete a client item fails the test."""
     for name in (
-        'tag_qbt_torrent', 'mark_qbt_torrent', 'remove_qbt_torrent', 'remove_finished_qbt_seed',
+        'mark_qbt_torrent', 'remove_qbt_torrent', 'remove_finished_qbt_seed',
         'set_sab_category_and_priority', 'set_sab_category', 'set_sab_priority',
         'remove_sab_job', 'delete_sab_history',
     ):
@@ -586,7 +586,7 @@ def test_borrowed_torrent_is_never_tagged_struck_or_removed(monkeypatch):
 
         # Delayed tag/category retry in the progress check.
         _check_download_progress(db, dj, _qbt(), _sab(enabled=False))
-        assert dj.id in download_monitor_service._tagged_job_ids  # settled: nothing to retry
+        assert dj.id in download_monitor_service._categorized_qbt_job_ids  # settled: nothing to retry
         # Strikes, cleanup and "Remove completed".
         assert _cleanup_stale_qbt_torrents(db, _qbt(), force=True) == 0
         _cleanup_download_client(dj, _qbt(), None, delete_files=True)
@@ -738,16 +738,17 @@ def test_torrent_grab_records_ownership_and_applies_configured_category(monkeypa
         assert dj.download_hash == HASH_A
         row = ownership.get_owned_item(db, 'qbittorrent', HASH_A)
         assert row is not None and row.category == 'opt-movies'
-        # The category and tag go in with the add; nothing is changed afterwards.
+        # The category goes in with the add; nothing is changed afterwards.
         assert [add['category'] for add in grabs.fakes.qbt_adds] == ['opt-movies']
         assert marks == []
-        assert dj.id in download_monitor_service._tagged_job_ids
+        assert dj.id in download_monitor_service._categorized_qbt_job_ids
 
 
-def test_changing_category_setting_does_not_recategorize_existing_download(monkeypatch):
+@pytest.mark.parametrize('current_category', ['old-category', ''])
+def test_changing_category_setting_does_not_recategorize_existing_download(monkeypatch, current_category):
     _own('qbittorrent', HASH_A, category='old-category')
     torrent = {'hash': HASH_A, 'name': 'Existing.Download.2025.1080p.WEB-DL', 'state': 'downloading', 'progress': 0.5,
-               'tags': 'optimizarr', 'category': 'old-category', 'added_on': 500}
+               'tags': '', 'category': current_category, 'added_on': 500}
     monkeypatch.setattr(download_client_service, 'get_qbt_torrent', lambda _q, _h: torrent)
     monkeypatch.setattr(download_client_service, 'get_all_qbt_torrents', lambda _q: [torrent])
     monkeypatch.setattr(download_client_service, 'get_qbt_status', lambda _q, _h: {
@@ -778,7 +779,7 @@ def test_changing_category_setting_does_not_recategorize_existing_download(monke
         # After a restart the delayed retry runs again, with a new setting.
         _check_download_progress(db, dj, _qbt(category='new-category'), _sab(enabled=False))
 
-    assert marks == [(HASH_A, 'old-category')]
+    assert marks == ([] if current_category else [(HASH_A, 'old-category')])
 
 
 def test_no_hardcoded_sab_category_remains_in_monitor():
@@ -962,10 +963,6 @@ def _mark_recorder(monkeypatch):
     monkeypatch.setattr(
         download_client_service, 'mark_qbt_torrent',
         lambda _q, torrent_hash, *, category=None, max_attempts=5: marks.append((torrent_hash, category)) or True,
-    )
-    monkeypatch.setattr(
-        download_client_service, 'tag_qbt_torrent',
-        lambda _q, torrent_hash, max_attempts=5: marks.append((torrent_hash, None)) or True,
     )
     for name in ('remove_qbt_torrent', 'remove_finished_qbt_seed'):
         monkeypatch.setattr(

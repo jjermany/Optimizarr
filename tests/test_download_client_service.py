@@ -1017,7 +1017,7 @@ class _CategoryClient:
 
 
 @pytest.mark.parametrize('create_status', [200, 409])
-def test_mark_qbt_torrent_creates_category_and_keeps_tag(monkeypatch, create_status):
+def test_mark_qbt_torrent_creates_category_without_tagging(monkeypatch, create_status):
     client = _CategoryClient(create_status=create_status)
     monkeypatch.setattr(download_client_service, '_qbt_session', lambda _s: client)
 
@@ -1027,10 +1027,11 @@ def test_mark_qbt_torrent_creates_category_and_keeps_tag(monkeypatch, create_sta
     assert ('/api/v2/torrents/createCategory', {'category': 'opt-movies'}) in client.posts
     assert 'editCategory' not in client.urls()
     assert ('/api/v2/torrents/setCategory', {'hashes': 'abc123', 'category': 'opt-movies'}) in client.posts
-    assert ('/api/v2/torrents/addTags', {'hashes': 'abc123', 'tags': 'optimizarr'}) in client.posts
+    assert 'addTags' not in client.urls()
+    assert 'createTags' not in client.urls()
     assert 'removeTags' not in client.urls()
     assert 'setAutoManagement' not in client.urls()
-    assert client.torrent == {'hash': 'abc123', 'tags': 'optimizarr', 'category': 'opt-movies'}
+    assert client.torrent == {'hash': 'abc123', 'tags': '', 'category': 'opt-movies'}
 
 
 def test_mark_qbt_torrent_retries_until_torrent_is_indexed(monkeypatch):
@@ -1042,7 +1043,7 @@ def test_mark_qbt_torrent_retries_until_torrent_is_indexed(monkeypatch):
     assert download_client_service.mark_qbt_torrent(SimpleNamespace(), 'abc123', category='opt-movies') is True
     assert sleeps == [3, 3]
     assert client.torrent['category'] == 'opt-movies'
-    assert 'optimizarr' in client.torrent['tags']
+    assert client.torrent['tags'] == ''
 
 
 def test_mark_qbt_torrent_gives_up_when_torrent_never_appears(monkeypatch):
@@ -1054,14 +1055,14 @@ def test_mark_qbt_torrent_gives_up_when_torrent_never_appears(monkeypatch):
     assert 'setCategory' not in client.urls()
 
 
-def test_tag_qbt_torrent_does_not_touch_category(monkeypatch):
+def test_category_confirmation_preserves_existing_tags(monkeypatch):
     client = _CategoryClient()
+    client.torrent['tags'] = 'optimizarr, personal'
     monkeypatch.setattr(download_client_service, '_qbt_session', lambda _s: client)
 
-    assert download_client_service.tag_qbt_torrent(SimpleNamespace(), 'abc123') is True
-    assert 'createCategory' not in client.urls()
-    assert 'setCategory' not in client.urls()
-    assert client.torrent['category'] == 'prowlarr'
+    assert download_client_service.mark_qbt_torrent(SimpleNamespace(), 'abc123', category='prowlarr')
+    assert client.urls() == ['createCategory']
+    assert client.torrent['tags'] == 'optimizarr, personal'
 
 
 @pytest.mark.parametrize('value', ['', '   ', 'a\\b', 'a\x00b', 'tab\there', 'line\nbreak', '/lead', 'trail/', 'a//b'])

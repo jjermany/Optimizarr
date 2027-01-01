@@ -1388,7 +1388,6 @@ def test_check_download_progress_recovers_hash_when_qbit_title_is_renamed(monkey
             'is_stalled': False,
             'save_path': '/downloads/The.Gorge.2025.1080p.WEB-DL-GROUP',
         })
-        monkeypatch.setattr(download_client_service, 'tag_qbt_torrent', lambda *_args, **_kwargs: True)
 
         def _fake_import(_db, _dj, save_path, *_args):
             imported_paths.append(save_path)
@@ -1446,11 +1445,11 @@ def test_check_download_progress_recovers_qbit_hash_using_source_when_release_na
             'added_on': 1,
             'tags': '',
         }])
-        tag_calls = []
+        category_calls = []
         monkeypatch.setattr(
             download_client_service,
-            'tag_qbt_torrent',
-            lambda _qbt, torrent_hash, max_attempts=5: tag_calls.append((torrent_hash, max_attempts)) or True,
+            'mark_qbt_torrent',
+            lambda _qbt, torrent_hash, **kwargs: category_calls.append((torrent_hash, kwargs)) or True,
         )
 
         _check_download_progress(db, dj, qbt, sab)
@@ -1459,7 +1458,7 @@ def test_check_download_progress_recovers_qbit_hash_using_source_when_release_na
         assert dj.download_hash == 'protectorhash'
         assert dj.progress_percent == 34
         assert dj.eta_seconds == 196
-        assert tag_calls[-1][0] == 'protectorhash'
+        assert category_calls == []  # No recorded category on this older download.
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1513,7 +1512,6 @@ def test_check_download_progress_recovers_completed_qbit_torrent_from_sparse_rel
             'added_on': 1,
             'tags': 'optimizarr',
         }])
-        monkeypatch.setattr(download_client_service, 'tag_qbt_torrent', lambda *_args, **_kwargs: True)
 
         def _fake_import(_db, _dj, save_path, *_args):
             imported_paths.append(save_path)
@@ -1771,7 +1769,6 @@ def test_check_download_progress_imports_complete_download_despite_elapsed_timeo
             'is_stalled': False,
             'save_path': '/downloads/Inception.2010.1080p.WEB-DL',
         })
-        monkeypatch.setattr(download_client_service, 'tag_qbt_torrent', lambda *_args, **_kw: True)
 
         def _fake_import(_db, _dj, save_path, *_args):
             imported_paths.append(save_path)
@@ -1827,7 +1824,6 @@ def test_check_download_progress_qbit_elapsed_timeout_retries_search(monkeypatch
             'save_path': '/downloads/Avatar.2009.1080p.WEB-DL',
             'not_found': False,
         })
-        monkeypatch.setattr(download_client_service, 'tag_qbt_torrent', lambda *_args, **_kw: True)
 
         retry_calls = []
         monkeypatch.setattr(
@@ -4299,7 +4295,6 @@ def test_check_download_progress_qbit_stalled_stays_tracked(monkeypatch):
             'save_path': None,
             'not_found': False,
         })
-        monkeypatch.setattr(download_client_service, 'tag_qbt_torrent', lambda *_args, **_kwargs: True)
 
         fallback_calls = []
         monkeypatch.setattr(
@@ -4406,7 +4401,6 @@ def test_check_download_progress_qbit_error_state_retries_once_by_default(monkey
             'save_path': None,
             'not_found': False,
         })
-        monkeypatch.setattr(download_client_service, 'tag_qbt_torrent', lambda *_args, **_kwargs: True)
 
         _check_download_progress(db, dj, qbt, sab)
         db.refresh(dj)
@@ -4460,7 +4454,6 @@ def test_check_download_progress_qbit_queued_does_not_timeout_or_retry(monkeypat
             'save_path': None,
             'not_found': False,
         })
-        monkeypatch.setattr(download_client_service, 'tag_qbt_torrent', lambda *_args, **_kwargs: True)
 
         fallback_calls = []
         monkeypatch.setattr(
@@ -4753,7 +4746,6 @@ def test_check_download_progress_qbt_paused_stays_paused(monkeypatch):
             'save_path': None,
             'not_found': False,
         })
-        monkeypatch.setattr(download_client_service, 'tag_qbt_torrent', lambda *_args, **_kwargs: True)
 
         fallback_calls = []
         monkeypatch.setattr(
@@ -4854,7 +4846,6 @@ def test_check_download_progress_qbt_unlinks_mismatched_tv_episode_hash(monkeypa
         ]
         status_calls = []
         monkeypatch.setattr(download_client_service, 'get_all_qbt_torrents', lambda _qbt: torrents)
-        monkeypatch.setattr(download_client_service, 'tag_qbt_torrent', lambda *_args, **_kwargs: True)
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: status_calls.append(True) or torrents[0])
 
         _check_download_progress(db, dj, qbt, sab)
@@ -5908,7 +5899,6 @@ def test_do_search_excludes_usenet_when_protocol_marker_present(monkeypatch):
             monkeypatch,
             lambda *_args, **_kwargs: (grabbed.append(_args[1]) or {'downloadId': 'TORRENT_HASH_123'}),
         )
-        monkeypatch.setattr(download_client_service, 'tag_qbt_torrent', lambda *_args, **_kwargs: True)
 
         _do_search(db, dj, prowlarr_stub, qbt, sab)
         db.refresh(dj)
@@ -5965,11 +5955,11 @@ def test_do_search_reuses_existing_qbit_torrent_by_hash_instead_of_grabbing(monk
             'added_on': 1234,
             'tags': '',
         }])
-        tag_calls = []
+        category_calls = []
         monkeypatch.setattr(
             download_client_service,
-            'tag_qbt_torrent',
-            lambda _qbt, torrent_hash, max_attempts=5: tag_calls.append((torrent_hash, max_attempts)) or True,
+            'mark_qbt_torrent',
+            lambda _qbt, torrent_hash, **kwargs: category_calls.append((torrent_hash, kwargs)) or True,
         )
 
         _do_search(db, dj, prowlarr_stub, qbt, sab)
@@ -5980,8 +5970,8 @@ def test_do_search_reuses_existing_qbit_torrent_by_hash_instead_of_grabbing(monk
         assert dj.download_hash == '0123456789abcdef0123456789abcdef01234567'
         assert dj.release_name == 'Reattach.Existing.Torrent.2025.1080p.WEB-DL'
         assert dj.status == DownloadJobStatus.downloading.value
-        # Another app added this torrent: it is borrowed, so it is never tagged.
-        assert tag_calls == []
+        # Another app added this torrent: it is borrowed, so its category stays unchanged.
+        assert category_calls == []
 
 
 def test_do_search_reuses_existing_sab_job_instead_of_grabbing_duplicate(monkeypatch):

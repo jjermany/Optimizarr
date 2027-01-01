@@ -188,21 +188,6 @@ def _qbt_torrent_info(client: httpx.Client, torrent_hash: str) -> dict | None:
     return items[0] if items else None
 
 
-def _ensure_qbt_tag(client: httpx.Client) -> None:
-    """Create the 'optimizarr' tag in qBittorrent if it does not already exist.
-
-    Older qBittorrent versions (< 4.4) require the tag to be created via
-    /api/v2/torrents/createTags before it can be applied; calling addTags on a
-    non-existent tag silently does nothing on those versions.
-    """
-    try:
-        resp = client.post('/api/v2/torrents/createTags', data={'tags': _QBT_TAG})
-        if resp.status_code != 200:
-            logger.warning('createTags returned HTTP %d (non-fatal)', resp.status_code)
-    except Exception as exc:
-        logger.warning('createTags call failed (non-fatal): %s', exc)
-
-
 def _ensure_qbt_category(client: httpx.Client, category: str) -> bool:
     """Create a qBittorrent category if it is missing.
 
@@ -220,26 +205,14 @@ def _ensure_qbt_category(client: httpx.Client, category: str) -> bool:
     return False
 
 
-def _qbt_has_tag(info: dict) -> bool:
-    return _QBT_TAG in {part.strip().lower() for part in str(info.get('tags') or '').split(',')}
-
-
 def mark_qbt_torrent(
     s: QBittorrentSettings,
     torrent_hash: str,
     *,
-    category: str | None = None,
+    category: str,
     max_attempts: int = 5,
 ) -> bool:
-    """Tag a torrent with 'optimizarr' and, when given, move it to a category.
-
-    Only call this for torrents Optimizarr owns. Calls createTags first to
-    ensure the tag exists on older qBittorrent versions, creates the category
-    if it is missing, then retries up to max_attempts times with a short
-    back-off to handle the race where the torrent hasn't been indexed by qBit
-    yet (e.g. magnet links need metadata first). Returns True once the tag,
-    and the category when requested, are confirmed on the torrent.
-    Use max_attempts=1 for a quick fire-and-check with no sleeping.
+    """Confirm the recorded category on an owned torrent without changing tags.
 
     Automatic Torrent Management is never switched on or off here. When it is
     on, qBittorrent may move the files after a category change, so callers
@@ -247,17 +220,10 @@ def mark_qbt_torrent(
     """
     try:
         client = _qbt_session(s)
-        _ensure_qbt_tag(client)
-        if category:
-            _ensure_qbt_category(client, category)
+        if not _ensure_qbt_category(client, category):
+            return False
         hash_lower = torrent_hash.lower()
         for attempt in range(max_attempts):
-            resp = client.post('/api/v2/torrents/addTags', data={'hashes': hash_lower, 'tags': _QBT_TAG})
-            if resp.status_code != 200:
-                logger.warning(
-                    'addTags returned HTTP %d for torrent %s (attempt %d/%d)',
-                    resp.status_code, torrent_hash, attempt + 1, max_attempts,
-                )
             info = _qbt_torrent_info(client, hash_lower)
             if info is not None and category and str(info.get('category') or '') != category:
                 resp = client.post(
@@ -276,36 +242,19 @@ def mark_qbt_torrent(
                     'torrent may not be indexed yet',
                     torrent_hash, attempt + 1, max_attempts,
                 )
-            elif _qbt_has_tag(info) and (not category or str(info.get('category') or '') == category):
-                logger.info(
-                    'Confirmed optimizarr tag%s on torrent %s (attempt %d)',
-                    f' and category {category!r}' if category else '',
-                    torrent_hash,
-                    attempt + 1,
-                )
+            elif str(info.get('category') or '') == category:
                 return True
-            else:
-                logger.debug(
-                    'mark_qbt_torrent: tag/category not confirmed on torrent %s '
-                    '(attempt %d/%d); current tags=%r category=%r',
-                    torrent_hash, attempt + 1, max_attempts, info.get('tags'), info.get('category'),
-                )
             if attempt < max_attempts - 1:
                 time.sleep(3)
         logger.warning(
-            'Could not verify optimizarr tag/category on torrent %s after %d attempts',
+            'Could not verify category on torrent %s after %d attempts',
             torrent_hash,
             max_attempts,
         )
         return False
     except Exception as exc:
-        logger.warning('Failed to tag qBittorrent torrent %s: %s', torrent_hash, exc)
+        logger.warning('Failed to categorize qBittorrent torrent %s: %s', torrent_hash, exc)
         return False
-
-
-def tag_qbt_torrent(s: QBittorrentSettings, torrent_hash: str, max_attempts: int = 5) -> bool:
-    """Tag an owned torrent with 'optimizarr' without changing its category."""
-    return mark_qbt_torrent(s, torrent_hash, category=None, max_attempts=max_attempts)
 
 
 def get_all_qbt_tagged_torrents(s: QBittorrentSettings) -> list[dict]:
@@ -465,7 +414,7 @@ def add_qbt_torrent(
 ) -> str:
     """Add a torrent file or magnet link to qBittorrent in Optimizarr's category.
 
-    The torrent gets the ``optimizarr`` tag and ``one_time_tag``. No save
+    The only tag is a temporary receipt removed after confirmation. No save
     path, Automatic Torrent Management mode or stopped state is sent, so
     qBittorrent's own settings and the category decide those. Share limits are
     sent only when given, so qBittorrent's global limits apply otherwise.
@@ -478,14 +427,13 @@ def add_qbt_torrent(
         return ADD_NOT_SENT
     try:
         client = _qbt_session(s)
-        _ensure_qbt_tag(client)
         if not _ensure_qbt_category(client, category):
             return ADD_NOT_SENT
     except Exception as exc:
         logger.warning('qBittorrent could not be prepared for an add: %s', type(exc).__name__)
         return ADD_NOT_SENT
 
-    data: dict[str, str] = {'category': category, 'tags': f'{_QBT_TAG},{one_time_tag}'}
+    data: dict[str, str] = {'category': category, 'tags': one_time_tag}
     if ratio_limit is not None:
         data['ratioLimit'] = _format_limit(ratio_limit)
     if seeding_time_limit is not None:

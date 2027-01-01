@@ -91,7 +91,7 @@ class SubmitFakes:
         self.added_torrents[kwargs['one_time_tag']] = {
             'hash': torrent_hash,
             'name': self.torrent_name or 'added by optimizarr',
-            'tags': f"optimizarr, {kwargs['one_time_tag']}",
+            'tags': kwargs['one_time_tag'],
             'category': kwargs['category'],
             'added_on': 1,
             'state': 'downloading',

@@ -72,9 +72,9 @@ _scan_recovery_event = threading.Event()
 _download_queue_stopped: bool = False
 _download_queue_stop_reason: str = ''
 
-# Track which DownloadJob IDs have had their qBittorrent tag confirmed.
+# Track which DownloadJob IDs have had their qBittorrent category confirmed.
 # In-memory only; entries are re-added after restart on the first progress check.
-_tagged_job_ids: set[int] = set()
+_categorized_qbt_job_ids: set[int] = set()
 # Track which DownloadJob IDs have had their SABnzbd category confirmed.
 # In-memory only; entries are retried on restart/progress checks as needed.
 _categorized_sab_job_ids: set[int] = set()
@@ -659,37 +659,27 @@ def _mark_qbt_download(
     torrent: dict | None = None,
     max_attempts: int = 5,
 ) -> None:
-    """Tag and categorize a job's torrent, but only when Optimizarr owns it.
-
-    A borrowed torrent (another app added it first) is left exactly as it is.
-    The category comes from the ownership record made when it was added, so a
-    later settings change never recategorizes an existing download.
-    """
+    """Restore only the category recorded when Optimizarr added this torrent."""
     normalized = ownership.normalize_client_id(ownership.QBITTORRENT, torrent_hash)
     if not normalized:
         return
-    info = torrent if isinstance(torrent, dict) else download_client_service.get_qbt_torrent(qbt, normalized)
-    if info is None:
-        return  # not visible in qBittorrent yet; a later poll retries
-    if not ownership.qbt_torrent_is_owned(db, qbt, {**info, 'hash': normalized}):
-        logger.info(
-            'Download job %s: qBittorrent torrent %s was not added by Optimizarr; '
-            'leaving its tags and category alone',
-            dj.id,
-            normalized,
-        )
-        _tagged_job_ids.add(dj.id)
-        return
     row = ownership.get_owned_item(db, ownership.QBITTORRENT, normalized)
     category = str(row.category or '').strip() if row is not None else ''
-    if category:
-        confirmed = download_client_service.mark_qbt_torrent(
-            qbt, normalized, category=category, max_attempts=max_attempts,
-        )
-    else:
-        confirmed = download_client_service.tag_qbt_torrent(qbt, normalized, max_attempts=max_attempts)
+    if not category:
+        # Legacy and borrowed items keep their existing category and tags.
+        _categorized_qbt_job_ids.add(dj.id)
+        return
+    info = torrent if isinstance(torrent, dict) else download_client_service.get_qbt_torrent(qbt, normalized)
+    if info is None:
+        return  # Not visible yet. Retry on the next poll.
+    if not ownership.qbt_torrent_is_owned(db, qbt, {**info, 'hash': normalized}):
+        _categorized_qbt_job_ids.add(dj.id)
+        return
+    confirmed = str(info.get('category') or '') == category or download_client_service.mark_qbt_torrent(
+        qbt, normalized, category=category, max_attempts=max_attempts,
+    )
     if confirmed:
-        _tagged_job_ids.add(dj.id)
+        _categorized_qbt_job_ids.add(dj.id)
 
 
 def _categorize_sab_download(db: Session, dj: DownloadJob, sab, nzo_id: str) -> None:
@@ -2779,14 +2769,13 @@ def _extract_hash_from_release(release: dict) -> str:
     return ''
 
 
-def _find_existing_qbt_torrent_for_release(release: dict, torrents: list[dict]) -> dict | None:
+def _find_existing_qbt_torrent_for_release(db: Session, release: dict, torrents: list[dict]) -> dict | None:
     """Return an already-present qBit torrent for a release when safely identifiable.
 
     Exact infohash matches are preferred because they are stable across retries
     and avoid duplicate grabs of the same underlying torrent. As a fallback,
-    reuse an exact-name match only when that torrent is already tagged by
-    Optimizarr, which keeps the match conservative and avoids attaching to an
-    unrelated manually-added torrent with the same title.
+    reuse an exact name only with a current ownership record or legacy tag.
+    A category alone is shared by potentially unrelated applications.
     """
     if not torrents:
         return None
@@ -2803,13 +2792,17 @@ def _find_existing_qbt_torrent_for_release(release: dict, torrents: list[dict]) 
     if not release_title:
         return None
 
-    exact_tagged_matches = [
-        torrent for torrent in torrents
-        if str(torrent.get('name') or '').strip() == release_title and _is_optimizarr_tagged(torrent)
-    ]
-    if not exact_tagged_matches:
+    exact_matches = []
+    for torrent in torrents:
+        if str(torrent.get('name') or '').strip() != release_title:
+            continue
+        row = ownership.get_owned_item(db, ownership.QBITTORRENT, torrent.get('hash'))
+        recognized = ownership._row_covers_torrent(row, torrent) if row else _is_optimizarr_tagged(torrent)
+        if recognized:
+            exact_matches.append(torrent)
+    if not exact_matches:
         return None
-    return max(exact_tagged_matches, key=lambda torrent: int(torrent.get('added_on') or 0))
+    return max(exact_matches, key=lambda torrent: int(torrent.get('added_on') or 0))
 
 
 def _extract_year_from_path(path: str | None) -> int | None:
@@ -3926,8 +3919,7 @@ def _qbt_torrent_with_any_hash(torrents: list[dict] | None, hashes) -> dict | No
 def _borrow_existing_qbt_torrent(db: Session, dj: DownloadJob, qbt, torrent: dict, release_meta: dict) -> None:
     """Track a torrent that is already in qBittorrent instead of adding it again.
 
-    It is tagged only when it is already ours; another app's torrent is
-    borrowed for the import and otherwise left alone.
+    Another app's torrent is borrowed for import and otherwise left alone.
     """
     result = match_media(dj.source_file_path, str(torrent.get('name') or ''))
     if result.verdict is not Verdict.MATCH:
@@ -4026,7 +4018,7 @@ def _submit_torrent_release(
         _note_client_unreadable(ownership.QBITTORRENT)
         _wait_for_unreachable_client(db, dj, 'qBittorrent')
         return
-    existing_torrent = _find_existing_qbt_torrent_for_release(release, existing_torrents)
+    existing_torrent = _find_existing_qbt_torrent_for_release(db, release, existing_torrents)
     if existing_torrent is not None and str(existing_torrent.get('hash') or '').strip():
         _borrow_existing_qbt_torrent(db, dj, qbt, existing_torrent, release_meta)
         return
@@ -4185,11 +4177,8 @@ def _finish_owned_qbt_submission(db: Session, dj: DownloadJob, qbt, torrent: dic
     logger.info('Download job %s now downloading via qbittorrent; hash=%s', dj.id, torrent_hash)
     download_client_service.clear_qbt_one_time_tag(qbt, token, torrent_hash)
     _confirm_qbt_share_limits(db, dj, qbt, torrent_hash, pending.get('limits'))
-    if (
-        download_client_service._QBT_TAG in download_client_service.qbt_torrent_tags(torrent)
-        and str(torrent.get('category') or '') == category
-    ):
-        _tagged_job_ids.add(dj.id)
+    if str(torrent.get('category') or '') == category:
+        _categorized_qbt_job_ids.add(dj.id)
     else:
         _mark_qbt_download(db, dj, qbt, torrent_hash, max_attempts=1)
     _reconcile_duplicate_qbt_downloads(db, qbt)
@@ -5009,8 +4998,7 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
         dj.download_hash = recovered_hash
         db.commit()
         db.refresh(dj)
-        # A torrent found by matching is never recorded as ours: it is tagged
-        # only when an ownership record or the legacy rule already covers it.
+        # Matching a name never creates an ownership record.
         _mark_qbt_download(db, dj, qbt, recovered_hash, torrent=recovered)
 
     # If SAB grab succeeded but Prowlarr didn't return NZO id, recover by
@@ -5067,7 +5055,7 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
             return
         if client_type == ownership.SABNZBD:
             _categorized_sab_job_ids.add(dj.id)
-        elif qbt.enabled and dj.id not in _tagged_job_ids:
+        elif qbt.enabled and dj.id not in _categorized_qbt_job_ids:
             _mark_qbt_download(db, dj, qbt, dj.download_hash, max_attempts=3)
 
     # A just-recovered torrent may be complete in the listing before the
@@ -5093,7 +5081,7 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
                     replacement_hash,
                 )
                 dj.download_hash = replacement_hash
-                _tagged_job_ids.discard(dj.id)
+                _categorized_qbt_job_ids.discard(dj.id)
                 db.commit()
                 db.refresh(dj)
                 _mark_qbt_download(db, dj, qbt, replacement_hash, torrent=replacement, max_attempts=3)

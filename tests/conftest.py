@@ -49,7 +49,7 @@ def reset_service_runtime_state():
     download_monitor_service._scan_recovery_event.clear()
     download_monitor_service._download_queue_stopped = False
     download_monitor_service._download_queue_stop_reason = ''
-    download_monitor_service._tagged_job_ids.clear()
+    download_monitor_service._categorized_qbt_job_ids.clear()
     download_monitor_service._categorized_sab_job_ids.clear()
     download_monitor_service._qbt_strike_state.clear()
     download_monitor_service._startup_grace_until = None
@@ -81,7 +81,7 @@ def reset_service_runtime_state():
     download_monitor_service._scan_recovery_event.clear()
     download_monitor_service._download_queue_stopped = False
     download_monitor_service._download_queue_stop_reason = ''
-    download_monitor_service._tagged_job_ids.clear()
+    download_monitor_service._categorized_qbt_job_ids.clear()
     download_monitor_service._categorized_sab_job_ids.clear()
     download_monitor_service._qbt_strike_state.clear()
     download_monitor_service._startup_grace_until = None

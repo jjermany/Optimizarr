@@ -267,7 +267,6 @@ def test_a_job_that_moved_on_meanwhile_is_not_overwritten(monkeypatch, qbt, sab)
 
 @pytest.mark.parametrize('client, version', [('qbittorrent', 5), ('qbittorrent', 4), ('sabnzbd', None)])
 def test_a_paused_download_never_times_out(monkeypatch, qbt, sab, client, version):
-    monkeypatch.setattr(clients, 'tag_qbt_torrent', lambda *_a, **_k: True)
     job_id = _job('paused', client, download_started_at=datetime.now(UTC) - timedelta(days=3))
     qbt.torrent['state'] = 'stoppedDL' if version == 5 else 'pausedDL'
     sab.slots[0]['status'] = 'Paused'
