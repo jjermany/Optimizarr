@@ -676,7 +676,7 @@ def test_torrent_another_app_already_has_is_borrowed_and_not_submitted(monkeypat
     }
     # Radarr already has this torrent. The search payload carries no hash, so
     # it is only recognized once the .torrent file has been fetched.
-    existing = [{'hash': HASH_A, 'name': 'Radarr named it differently', 'added_on': 500, 'tags': '', 'category': 'radarr'}]
+    existing = [{'hash': HASH_A, 'name': 'Shared Grab (2025) 1080p WEB-DL', 'added_on': 500, 'tags': '', 'category': 'radarr'}]
     monkeypatch.setattr(download_client_service, 'list_qbt_torrents', lambda _q: existing)
     monkeypatch.setattr(download_client_service, 'get_all_qbt_torrents', lambda _q: existing)
     monkeypatch.setattr(download_client_service, 'get_qbt_torrent', lambda _q, _h: existing[0])
@@ -807,7 +807,7 @@ _USENET_RELEASE = {
 def test_sab_grab_with_id_uses_configured_category(monkeypatch):
     calls = _sab_category_recorder(monkeypatch)
     monkeypatch.setattr(download_client_service, 'list_sab_nzo_ids', lambda _s: {'SABnzbd_nzo_other'})
-    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _s, _name: '')
+    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _s, _name, **_kwargs: '')
 
     with SessionLocal() as db:
         dj, grabs = _search_setup(monkeypatch, db, _USENET_RELEASE, {'downloadId': 'SABnzbd_nzo_new'})
@@ -998,7 +998,7 @@ def test_unreachable_client_causes_no_indexer_searches_and_search_resumes(monkey
     monkeypatch.setattr(download_client_service, 'list_qbt_torrents', lambda _q: [] if readable['value'] else None)
     monkeypatch.setattr(download_client_service, 'get_all_qbt_torrents', lambda _q: [])
     monkeypatch.setattr(download_client_service, 'list_sab_nzo_ids', lambda _s: set() if readable['value'] else None)
-    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _s, _name: '')
+    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _s, _name, **_kwargs: '')
     _sab_category_recorder(monkeypatch)
     _mark_recorder(monkeypatch)
     qbt, sab = _qbt(enabled=torrent), _sab(enabled=not torrent)
@@ -1045,7 +1045,7 @@ def test_other_client_is_used_when_one_of_two_is_unreachable(monkeypatch, down):
     monkeypatch.setattr(download_client_service, 'list_qbt_torrents', lambda _q: None if down == 'qBittorrent' else [])
     monkeypatch.setattr(download_client_service, 'get_all_qbt_torrents', lambda _q: [])
     monkeypatch.setattr(download_client_service, 'list_sab_nzo_ids', lambda _s: None if down == 'SABnzbd' else set())
-    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _s, _name: '')
+    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _s, _name, **_kwargs: '')
     _sab_category_recorder(monkeypatch)
     _mark_recorder(monkeypatch)
     torrent_release = {**_PROBE_RELEASE}
@@ -1103,7 +1103,7 @@ def test_snapshot_failure_after_a_search_waits_before_searching_again(monkeypatc
     monkeypatch.setattr(download_client_service, 'list_qbt_torrents', lambda _q: _read([]))
     monkeypatch.setattr(download_client_service, 'get_all_qbt_torrents', lambda _q: [])
     monkeypatch.setattr(download_client_service, 'list_sab_nzo_ids', lambda _s: _read(set()))
-    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _s, _name: '')
+    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _s, _name, **_kwargs: '')
     _sab_category_recorder(monkeypatch)
     _mark_recorder(monkeypatch)
     qbt, sab = _qbt(enabled=torrent), _sab(enabled=not torrent)

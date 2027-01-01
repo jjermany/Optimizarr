@@ -345,8 +345,8 @@ def test_sab_adoption_ignores_the_remake_of_a_show(monkeypatch):
         ('24.S02E03.1080p.WEB.x265-GRP', '/tv/24/Season 02/24 - S02E03 - Title.mkv'),
     ],
 )
-def test_short_titles_score_high_enough_to_be_grabbed(release, source):
-    from app.services.download_monitor_service import _release_match_confidence_score
+def test_short_titles_are_eligible_only_for_the_same_media(release, source):
+    from app.services.media_identity import Verdict, match_media
 
-    assert _release_match_confidence_score(release, source) >= 75
-    assert _release_match_confidence_score('Some.Other.Film.2009.1080p', source) == 0
+    assert match_media(source, release).verdict is Verdict.MATCH
+    assert match_media(source, 'Some.Other.Film.2009.1080p').verdict is Verdict.NO_MATCH

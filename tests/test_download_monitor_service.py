@@ -81,7 +81,7 @@ def _download_client_test_defaults(monkeypatch):
     monkeypatch.setattr(download_client_service, 'list_qbt_torrents', _list_qbt_torrents)
     monkeypatch.setattr(download_client_service, 'get_qbt_torrent', _get_qbt_torrent)
     monkeypatch.setattr(download_client_service, 'list_sab_nzo_ids', lambda _sab: set())
-    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _sab, _name: '')
+    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _sab, _name, **_kwargs: '')
     monkeypatch.setattr(download_client_service, 'get_sab_item_category', lambda _sab, _nzo_id: None)
     monkeypatch.setattr(download_client_service, 'get_sab_item_name', lambda _sab, _nzo_id: None)
     monkeypatch.setattr(download_client_service, 'get_sab_completed_dir', lambda _sab: '/sab/complete')
@@ -181,7 +181,7 @@ def test_import_assessment_checks_source_movie_edition(monkeypatch, tmp_path, re
     selected, review = _assess_download_for_import(dj, str(tmp_path), _profile(DownloadQualityProfileEnum.web_dl))
 
     assert selected == (video if expected_match else None)
-    assert review['confidence'] == ('high' if expected_match else 'low')
+    assert review['confidence'] == ('high' if expected_match else 'low' if release_edition else 'medium')
     assert sum('source movie edition' in reason for reason in review['reasons']) == (
         int(not release_edition) + int(payload_edition != 'Extended.Cut')
     )
@@ -1382,6 +1382,7 @@ def test_check_download_progress_recovers_hash_when_qbit_title_is_renamed(monkey
             'added_on': 1,
         }])
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 100,
             'is_complete': True,
             'is_stalled': False,
@@ -1502,13 +1503,13 @@ def test_check_download_progress_recovers_completed_qbit_torrent_from_sparse_rel
             'not_found': True,
         })
         monkeypatch.setattr(download_client_service, 'get_all_qbt_torrents', lambda _q: [{
-            'name': 'Animal.Farm.2025.1080p.AMZN.WEB-DL.DDP5.1.Atmos.H.264-SCOPE',
+            'name': 'Animal.Farm.2026.1080p.AMZN.WEB-DL.DDP5.1.Atmos.H.264-SCOPE',
             'hash': 'animalhash',
             'state': 'seeding',
             'progress': 1.0,
             'eta': 0,
             'dlspeed': 0,
-            'content_path': '/downloads/Animal.Farm.2025.1080p.AMZN.WEB-DL.DDP5.1.Atmos.H.264-SCOPE',
+            'content_path': '/downloads/Animal.Farm.2026.1080p.AMZN.WEB-DL.DDP5.1.Atmos.H.264-SCOPE',
             'added_on': 1,
             'tags': 'optimizarr',
         }])
@@ -1526,7 +1527,7 @@ def test_check_download_progress_recovers_completed_qbit_torrent_from_sparse_rel
 
         assert dj.download_hash == 'animalhash'
         assert dj.progress_percent == 100
-        assert imported_paths == ['/downloads/Animal.Farm.2025.1080p.AMZN.WEB-DL.DDP5.1.Atmos.H.264-SCOPE']
+        assert imported_paths == ['/downloads/Animal.Farm.2026.1080p.AMZN.WEB-DL.DDP5.1.Atmos.H.264-SCOPE']
 
 
 def _full_profile(quality: DownloadQualityProfileEnum):
@@ -1764,6 +1765,7 @@ def test_check_download_progress_imports_complete_download_despite_elapsed_timeo
 
         # qBit reports the torrent as complete
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 100,
             'is_complete': True,
             'is_stalled': False,
@@ -1816,6 +1818,7 @@ def test_check_download_progress_qbit_elapsed_timeout_retries_search(monkeypatch
         sab = SimpleNamespace(enabled=False)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 43,
             'eta_seconds': 1200,
             'download_speed_bps': 1024,
@@ -1875,6 +1878,7 @@ def test_check_download_progress_sab_elapsed_timeout_removes_orphaned_client_job
         sab = SimpleNamespace(enabled=True)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 17,
             'eta_seconds': 1200,
             'download_speed_bps': 1024,
@@ -1929,6 +1933,7 @@ def test_check_download_progress_sab_failed_removes_orphaned_client_job(monkeypa
         sab = SimpleNamespace(enabled=True)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 0,
             'eta_seconds': None,
             'is_complete': False,
@@ -2093,6 +2098,7 @@ def test_process_downloading_jobs_fetches_sab_snapshot_once_for_many_jobs(monkey
                 'slots': [
                     {
                         'nzo_id': f'SAB_BATCH_{i}',
+                        'filename': f'Batch.Item.{i}.2025.1080p.WEB-DL',
                         'percentage': str(i * 10),
                         'status': 'Downloading',
                         # Only the head slot needs real throughput to avoid
@@ -2309,6 +2315,7 @@ def test_startup_recovery_keeps_existing_sab_queue_item_without_retrying(monkeyp
         monkeypatch.setattr(download_client_service, 'get_or_create_sab_settings', lambda _db: SimpleNamespace(enabled=True))
         monkeypatch.setattr(download_client_service, 'get_sab_completed_history_items', lambda _s: [])
         monkeypatch.setattr(download_client_service, 'get_sab_status', lambda _s, _nzo: {
+            'name': dj.release_name, 'nzo_id': _nzo,
             'progress_percent': 0,
             'eta_seconds': None,
             'download_speed_bps': 0,
@@ -3526,7 +3533,12 @@ def test_reconcile_duplicate_sab_downloads_removes_incomplete_alternatives(monke
         assert removed == [('SAB_NZO_ALT1', True), ('SAB_NZO_ALT2', True)]
 
 
-def test_reconcile_duplicate_sab_downloads_retargets_to_most_progressed_nzo(monkeypatch):
+@pytest.mark.parametrize('same_title', [True, False])
+def test_reconcile_duplicate_sab_downloads_retargets_to_most_progressed_nzo(monkeypatch, same_title):
+    queued_name = (
+        'Goat.2026.1080p.NF.WEB-DL' if same_title
+        else 'Goat.Sampiyon.Keci.Tum.Zamanlarin.En.Iyisi.2026.Animasyon.1080p.NF.WEB-DL'
+    )
     _own('sabnzbd', 'SAB_NZO_QUEUED', category='optimizarr')
     with SessionLocal() as db:
         db.query(DownloadJob).delete()
@@ -3541,7 +3553,7 @@ def test_reconcile_duplicate_sab_downloads_retargets_to_most_progressed_nzo(monk
         active = DownloadJob(
             library_id=library.id,
             source_file_path='/media/movies/GOAT (2026)/GOAT.2026.2160p.HDR.mkv',
-            release_name='Goat.Sampiyon.Keci.Tum.Zamanlarin.En.Iyisi.2026.Animasyon.1080p.NF.WEB-DL',
+            release_name=queued_name,
             download_hash='SAB_NZO_QUEUED',
             client_type='sabnzbd',
             status=DownloadJobStatus.queued.value,
@@ -3561,7 +3573,7 @@ def test_reconcile_duplicate_sab_downloads_retargets_to_most_progressed_nzo(monk
             },
             {
                 'nzo_id': 'SAB_NZO_QUEUED',
-                'name': 'Goat.Sampiyon.Keci.Tum.Zamanlarin.En.Iyisi.2026.Animasyon.1080p.NF.WEB-DL',
+                'name': queued_name,
                 'percentage': 20,
                 'status': 'Queued',
                 'index': 1,
@@ -3580,6 +3592,11 @@ def test_reconcile_duplicate_sab_downloads_retargets_to_most_progressed_nzo(monk
         removed_count = _reconcile_duplicate_sab_downloads(db, SimpleNamespace(enabled=True))
         db.refresh(active)
 
+        if not same_title:
+            assert removed_count == 0
+            assert removed == []
+            assert active.download_hash == 'SAB_NZO_QUEUED'
+            return
         assert removed_count == 1
         assert removed == [('SAB_NZO_QUEUED', True)]
         assert active.download_hash == 'SAB_NZO_DOWNLOADING'
@@ -4076,6 +4093,7 @@ def test_check_download_progress_marks_moving_and_preserves_nonzero_progress(mon
         sab = SimpleNamespace(enabled=False)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 0,
             'eta_seconds': None,
             'download_speed_bps': 0,
@@ -4118,6 +4136,7 @@ def test_check_download_progress_marks_unpacking_and_preserves_nonzero_progress(
         sab = SimpleNamespace(enabled=True)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 0,
             'eta_seconds': 240,
             'download_speed_bps': 0,
@@ -4164,6 +4183,7 @@ def test_check_download_progress_marks_repairing_and_preserves_nonzero_progress(
         sab = SimpleNamespace(enabled=True)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 0,
             'eta_seconds': 120,
             'download_speed_bps': 0,
@@ -4213,6 +4233,7 @@ def test_check_download_progress_sab_stalled_stays_tracked_until_timeout(monkeyp
         sab = SimpleNamespace(enabled=True)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 0,
             'eta_seconds': None,
             'is_complete': False,
@@ -4269,6 +4290,7 @@ def test_check_download_progress_qbit_stalled_stays_tracked(monkeypatch):
         sab = SimpleNamespace(enabled=False)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 12,
             'eta_seconds': None,
             'download_speed_bps': 0,
@@ -4322,6 +4344,7 @@ def test_check_download_progress_sab_history_failed_retries_immediately(monkeypa
         sab = SimpleNamespace(enabled=True)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 40,
             'eta_seconds': None,
             'download_speed_bps': 0,
@@ -4372,6 +4395,7 @@ def test_check_download_progress_qbit_error_state_retries_once_by_default(monkey
         sab = SimpleNamespace(enabled=False)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 8,
             'eta_seconds': None,
             'download_speed_bps': 0,
@@ -4424,6 +4448,7 @@ def test_check_download_progress_qbit_queued_does_not_timeout_or_retry(monkeypat
         sab = SimpleNamespace(enabled=False)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 0,
             'eta_seconds': 8640000,
             'download_speed_bps': 0,
@@ -4484,6 +4509,7 @@ def test_check_download_progress_sab_queued_does_not_timeout_or_retry(monkeypatc
         sab = SimpleNamespace(enabled=True)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 0,
             'eta_seconds': None,
             'download_speed_bps': 0,
@@ -4594,6 +4620,7 @@ def test_check_download_progress_sab_partial_paused_item_stays_paused(monkeypatc
         sab = SimpleNamespace(enabled=True)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 37,
             'eta_seconds': 300,
             'download_speed_bps': 123456,
@@ -4652,6 +4679,7 @@ def test_check_download_progress_sab_queue_wide_pause_with_progress_stays_paused
                 'slots': [
                     {
                         'nzo_id': 'SAB_QPAUSE_NZO',
+                        'filename': dj.release_name,
                         'percentage': '24',
                         'status': 'Downloading',
                         'timeleft': '0:12:00',
@@ -4711,6 +4739,7 @@ def test_check_download_progress_qbt_paused_stays_paused(monkeypatch):
         # 'stoppedDL'/'pausedDL') -- it must be surfaced as paused and must
         # NOT be treated like a stall that eventually times out and retries.
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 45,
             'eta_seconds': None,
             'download_speed_bps': 0,
@@ -4779,7 +4808,7 @@ def test_check_download_progress_sab_unlinks_mismatched_tv_episode_nzo(monkeypat
         status_calls = []
         monkeypatch.setattr(download_client_service, 'get_sab_queue_items', lambda _sab: queue_items)
         monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
-        monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: status_calls.append(True) or {})
+        monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: status_calls.append(True) or queue_items[0])
 
         _check_download_progress(db, dj, qbt, sab)
         db.refresh(dj)
@@ -4788,7 +4817,7 @@ def test_check_download_progress_sab_unlinks_mismatched_tv_episode_nzo(monkeypat
         assert dj.status == DownloadJobStatus.searching.value
         assert dj.progress_percent == 0
         assert 'different episode' in (dj.error_message or '').lower()
-        assert status_calls == []
+        assert status_calls == [True]
 
 
 def test_check_download_progress_qbt_unlinks_mismatched_tv_episode_hash(monkeypatch):
@@ -4826,7 +4855,7 @@ def test_check_download_progress_qbt_unlinks_mismatched_tv_episode_hash(monkeypa
         status_calls = []
         monkeypatch.setattr(download_client_service, 'get_all_qbt_torrents', lambda _qbt: torrents)
         monkeypatch.setattr(download_client_service, 'tag_qbt_torrent', lambda *_args, **_kwargs: True)
-        monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: status_calls.append(True) or {})
+        monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: status_calls.append(True) or torrents[0])
 
         _check_download_progress(db, dj, qbt, sab)
         db.refresh(dj)
@@ -4835,7 +4864,7 @@ def test_check_download_progress_qbt_unlinks_mismatched_tv_episode_hash(monkeypa
         assert dj.status == DownloadJobStatus.searching.value
         assert dj.progress_percent == 0
         assert 'different episode' in (dj.error_message or '').lower()
-        assert status_calls == []
+        assert status_calls == [True]
 
 
 def test_check_download_progress_sab_continues_until_extended_attempt_cap(monkeypatch):
@@ -4866,6 +4895,7 @@ def test_check_download_progress_sab_continues_until_extended_attempt_cap(monkey
         sab = SimpleNamespace(enabled=True)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 0,
             'eta_seconds': None,
             'is_complete': False,
@@ -4921,6 +4951,7 @@ def test_check_download_progress_sab_zero_retry_limit_falls_back(monkeypatch):
         db.refresh(dj)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 0,
             'eta_seconds': None,
             'is_complete': False,
@@ -4986,6 +5017,7 @@ def test_check_download_progress_sab_does_not_switch_to_torrent_before_attempt_c
         sab = SimpleNamespace(enabled=True)
 
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+            'name': dj.release_name,
             'progress_percent': 0,
             'eta_seconds': None,
             'is_complete': False,
@@ -5043,7 +5075,7 @@ def test_check_download_progress_sab_hashless_waits_for_nzo_recovery(monkeypatch
         sab = SimpleNamespace(enabled=True)
 
         # NZO id not visible in SAB yet — job should remain downloading and wait.
-        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda *_args: '')
+        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda *_args, **_kwargs: '')
         status_calls = []
         monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: status_calls.append(True) or {})
 
@@ -5082,6 +5114,7 @@ def test_check_download_progress_sab_not_found_recovers_existing_nzo_by_release(
             status_calls.append(download_hash)
             if download_hash == 'RECOVERED_NZO':
                 return {
+                    'name': dj.release_name, 'nzo_id': download_hash,
                     'progress_percent': 33,
                     'eta_seconds': 120,
                     'download_speed_bps': 2048,
@@ -5108,7 +5141,7 @@ def test_check_download_progress_sab_not_found_recovers_existing_nzo_by_release(
 
         retry_calls = []
         monkeypatch.setattr(download_client_service, 'get_download_status', fake_status)
-        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _sab, _release: 'RECOVERED_NZO')
+        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _sab, _release, **_kwargs: 'RECOVERED_NZO')
         monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
         monkeypatch.setattr(
             'app.services.download_monitor_service._retry_failed_download',
@@ -5159,7 +5192,7 @@ def test_check_download_progress_sab_not_found_waits_during_tracking_grace(monke
             'save_path': None,
             'not_found': True,
         })
-        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda *_args: '')
+        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda *_args, **_kwargs: '')
         monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: False)
         monkeypatch.setattr(
             'app.services.download_monitor_service._retry_failed_download',
@@ -5208,7 +5241,7 @@ def test_check_download_progress_sab_not_found_retries_after_tracking_grace(monk
             'save_path': None,
             'not_found': True,
         })
-        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda *_args: '')
+        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda *_args, **_kwargs: '')
         monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: False)
         monkeypatch.setattr(
             'app.services.download_monitor_service._retry_failed_download',
@@ -5382,7 +5415,7 @@ def test_do_search_requires_the_source_movie_edition(
         monkeypatch.setattr(prowlarr_service, 'search', search)
         monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args: [{'id': 1, 'name': 'Indexer'}])
         patch_submit(monkeypatch, lambda _settings, guid, *args, **kwargs: grabs.append(guid) or {'downloadId': 'NZO'})
-        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda *_args: '')
+        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda *_args, **_kwargs: '')
         monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
         monkeypatch.setattr(download_monitor_service, '_fallback_to_encode', lambda _db, job, *_args: fallbacks.append(job.id))
 
@@ -5399,7 +5432,7 @@ def test_do_search_requires_the_source_movie_edition(
         ('The.Gorge.2025.1080p.WEB-DL', True),
     ],
 )
-def test_do_search_usenet_requires_source_year_or_min_confidence(monkeypatch, release_title, expect_grab):
+def test_do_search_usenet_requires_source_movie_year(monkeypatch, release_title, expect_grab):
     from app.services import download_monitor_service, prowlarr_service
 
     with SessionLocal() as db:
@@ -5421,7 +5454,7 @@ def test_do_search_usenet_requires_source_year_or_min_confidence(monkeypatch, re
         monkeypatch.setattr(prowlarr_service, 'search', lambda *_a, **_k: [release])
         monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_args: [{'id': 1, 'name': 'Indexer'}])
         patch_submit(monkeypatch, lambda _settings, guid, *args, **kwargs: grabs.append(guid) or {'downloadId': 'NZO'})
-        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda *_args: '')
+        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda *_args, **_kwargs: '')
         monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
         monkeypatch.setattr(download_monitor_service, '_fallback_to_encode', lambda _db, job, *_args: fallbacks.append(job.id))
 
@@ -5429,6 +5462,34 @@ def test_do_search_usenet_requires_source_year_or_min_confidence(monkeypatch, re
 
         assert grabs == (['gorge'] if expect_grab else [])
         assert fallbacks == ([] if expect_grab else [dj.id])
+
+
+@pytest.mark.parametrize('series', ['Fallout', 'Fallout (2024)'])
+def test_do_search_submits_matching_episode_despite_episode_title(monkeypatch, series):
+    from app.services import download_monitor_service as monitor, prowlarr_service
+
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        library = _seed_library_with_profile(db)
+        job = DownloadJob(
+            library_id=library.id,
+            source_file_path=f'/tv/{series} - S01E06 - The Trap.mkv',
+            status=DownloadJobStatus.searching.value,
+        )
+        db.add(job)
+        db.commit()
+        releases = [
+            {'title': f'Fallout.{code}.1080p.WEB', 'guid': code, 'seeders': seeds, 'protocol': 'torrent'}
+            for code, seeds in [('S01E07', 999), ('S01.Complete', 500), ('S01E06', 5)]
+        ]
+        submitted = []
+        monkeypatch.setattr(prowlarr_service, 'search', lambda *_a, **_kw: releases)
+        monkeypatch.setattr(prowlarr_service, 'list_indexers', lambda *_a, **_kw: [])
+        monkeypatch.setattr(monitor, '_submit_torrent_release', lambda *args, **_kw: submitted.append(args[7]['guid']))
+        _do_search(db, job, SimpleNamespace(enabled=True), SimpleNamespace(enabled=True), SimpleNamespace(enabled=False))
+        assert submitted == ['S01E06']
 
 
 def test_do_search_uses_tv_category_when_source_looks_like_episode(monkeypatch):
@@ -5900,7 +5961,7 @@ def test_do_search_reuses_existing_qbit_torrent_by_hash_instead_of_grabbing(monk
         )
         monkeypatch.setattr(download_client_service, 'get_all_qbt_torrents', lambda _q: [{
             'hash': '0123456789abcdef0123456789abcdef01234567',
-            'name': 'Existing qBit torrent',
+            'name': release['title'],
             'added_on': 1234,
             'tags': '',
         }])
@@ -5963,7 +6024,7 @@ def test_do_search_reuses_existing_sab_job_instead_of_grabbing_duplicate(monkeyp
             monkeypatch,
             lambda *_args, **_kwargs: (grab_calls.append(True) or {'downloadId': 'should-not-happen'}),
         )
-        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _sab, release_name: 'SABNZBD_NZO_existing')
+        monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _sab, release_name, **_kwargs: 'SABNZBD_NZO_existing')
         category_calls = []
         monkeypatch.setattr(
             download_client_service,
@@ -6925,6 +6986,27 @@ def test_import_file_sab_imports_main_file_when_a_sample_is_present(monkeypatch,
         assert Path(dj.imported_file_path).read_bytes() == b'v' * 1000
 
 
+@pytest.mark.parametrize('client_type', ['qbittorrent', 'sabnzbd'])
+def test_import_file_missing_payload_year_holds_without_retry(monkeypatch, tmp_path, client_type):
+    from app.services import download_monitor_service as monitor
+
+    with SessionLocal() as db:
+        db.query(DownloadJob).delete()
+        db.query(LibraryProfile).delete()
+        db.query(Library).delete()
+        library, _, _, video, dj = _seed_sab_import_job(db, tmp_path)
+        dj.client_type = client_type
+        payload = video.rename(tmp_path / 'The.Gorge.1080p.WEB-DL.mkv')
+        monkeypatch.setattr(monitor, 'probe_video_height', lambda _: 1080)
+        monkeypatch.setattr(monitor, '_cleanup_download_client', lambda *_a, **_kw: pytest.fail('unexpected cleanup'))
+        monkeypatch.setattr(monitor, '_retry_failed_download', lambda *_a, **_kw: pytest.fail('unexpected retry'))
+        monkeypatch.setattr(notification_service, 'enqueue_download_needs_review', lambda *_a, **_kw: None)
+        _import_file(db, dj, str(payload), library, library.profile, SimpleNamespace(), SimpleNamespace())
+        assert dj.status == DownloadJobStatus.needs_review.value
+        assert json.loads(dj.review_data)['candidates'][0]['identity_reason'] == 'MISSING_YEAR'
+        assert payload.exists()
+
+
 def test_import_file_sab_holds_an_unclear_payload_for_review_instead_of_deleting(monkeypatch, tmp_path):
     _own('sabnzbd', 'SABNZBD_NZO_import', category='optimizarr')
     monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
@@ -7116,6 +7198,7 @@ def _seed_sab_job_reported_complete_without_path(db, monkeypatch):
 
     monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
     monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+        'name': dj.release_name,
         'progress_percent': 100,
         'is_complete': True,
         'is_stalled': False,

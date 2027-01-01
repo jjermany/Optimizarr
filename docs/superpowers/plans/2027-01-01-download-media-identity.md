@@ -1,12 +1,21 @@
 # Implementation plan for shared download identity
 
-Follow the [design](../specs/2027-01-01-download-media-identity-design.md) in five stages. Each numbered task below ends with a green commit. Tasks 4a–4d can ship separately. Leave the monitor and its monkeypatch targets in place.
+The [design](../specs/2027-01-01-download-media-identity-design.md) covers five stages. The checklist below records the original plan.
+
+## Implementation notes
+
+The [historical baseline](2027-01-01-download-media-identity-baseline.md) records the pre-change results. The shared case table lives in `tests/test_media_identity.py` so each row can use the actual reason enum. `tests/test_download_identity_paths.py` applies the same cases to discovery and import. `tests/test_identity_recovery.py` exercises ownership, stale bindings, duplicate reconciliation and recovery side effects.
+
+The monitor keeps its existing entry points. Search, recovery and import migrated together because changing one decision in isolation can cause a later step to retry a valid download. The client no longer needs its ASCII key normalizer. The monitor keeps the original key format for persisted retries and pending submissions. D9's reordered title now fails the ordered-word rule. D12's library job deduplication remains outside this change.
 
 Run from the repository root in PowerShell. Use the temporary database setup in `tests/conftest.py`, fake client snapshots, `tmp_path` and stubbed probes. Never exercise a live download client.
 
 ```powershell
 $python = '.venv/Scripts/python.exe'
 $downloads = @(
+  'tests/test_media_identity.py',
+  'tests/test_download_identity_paths.py',
+  'tests/test_identity_recovery.py',
   'tests/test_release_matching_safety.py',
   'tests/test_download_monitor_service.py',
   'tests/test_download_client_service.py',

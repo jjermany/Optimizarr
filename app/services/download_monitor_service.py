@@ -3,7 +3,6 @@ from __future__ import annotations
 import errno
 import json
 import logging
-import math
 import os
 import re
 import shutil
@@ -34,8 +33,9 @@ from app.services.job_service import (
     media_identity_key,
     resume_job,
 )
+from app.services.media_identity import Reason, Verdict, allows_tracking, match_media, parse_candidate, parse_source
 from app.services.media_extras import has_extra_suffix, is_extras_directory_name
-from app.services.movie_edition import movie_path_edition, split_movie_edition
+from app.services.movie_edition import movie_path_edition
 from app.services.optimization_service import (
     dimensions_match_target_box,
     is_hdr_video,
@@ -79,7 +79,6 @@ _tagged_job_ids: set[int] = set()
 # In-memory only; entries are retried on restart/progress checks as needed.
 _categorized_sab_job_ids: set[int] = set()
 _DEFAULT_DOWNLOAD_MAX_RETRIES = 5
-_QBT_MIN_AUTOMATIC_CONFIDENCE = 75
 
 # Download-job statuses polled against the download client each monitor tick.
 # 'stalled' is included so rows parked by startup recovery (qBit stalledDL /
@@ -509,39 +508,23 @@ def _tv_download_identity_key(value: str | None) -> str | None:
     raw = str(value or '').strip()
     if not raw:
         return None
-    season, episode = _extract_season_episode(raw)
-    if season is None or episode is None:
+    identity = parse_source(raw)
+    if not identity.tokens or identity.episode is None or identity.pack:
         return None
-
-    stem = Path(raw).stem
-    clean = re.sub(r'[._-]+', ' ', stem)
-    match = re.search(r'\bs\d{1,2}e\d{1,3}\b|\b\d{1,2}x\d{1,3}\b', clean, flags=re.IGNORECASE)
-    title_part = clean[:match.start()] if match else clean
-    title_part = re.sub(r'\b(?:19|20)\d{2}\b', ' ', title_part)
-    tokens = [
-        token
-        for token in re.findall(r'[a-z0-9]+', title_part.lower())
-        if len(token) > 1 and token not in {'the', 'and', 'season', 'series', 'downloads'}
-    ]
-    if not tokens:
-        return None
-    return f'tvrel:{" ".join(tokens[:6])}:s{season:02d}:e{episode:03d}'
+    return f'tvrel:{" ".join(identity.tokens)}:s{identity.season:02d}:e{identity.episode:03d}'
 
 
 def _loose_download_identity_key(value: str | None) -> str | None:
-    raw = str(value or '').strip()
-    if not raw:
+    # Conservative cleanup veto only. Never select or delete by this key.
+    identity = parse_source(value or '')
+    if identity.is_tv or identity.year is None:
         return None
-    if _extract_season_episode(raw) != (None, None) or _is_probable_tv_episode_title(raw):
+    ignored = {'the', 'a', 'an', 'and', 'part', 'pt', 'movie'}
+    first = next((word for word in identity.tokens if len(word) > 2 and word not in ignored), None)
+    if not first:
         return None
-    year = _extract_year_from_path(raw)
-    if year is None:
-        return None
-    tokens = _extract_title_tokens(raw)
-    if not tokens:
-        return None
-    editions = '+'.join(sorted(movie_path_edition(raw)))
-    key = f'loose:{year}:{tokens[0]}'
+    editions = '+'.join(sorted(identity.editions))
+    key = f'loose:{identity.year}:{first}'
     return f'{key}:{editions}' if editions else key
 
 
@@ -581,43 +564,16 @@ def _name_has_unreadable_letters(value: str | None) -> bool:
     return any(char.isalpha() and not char.isascii() for char in folded if not unicodedata.combining(char))
 
 
-def _years_named(value: str | None) -> set[int]:
-    return {int(year) for year in re.findall(r'\b(?:19|20)\d{2}\b', re.sub(r'[._]', ' ', str(value or '')))}
-
-
-def _names_disagree_on_year(names: list[str | None]) -> bool:
-    """True when two of the names each give a year and none is shared.
-
-    A show and its remake ("Ghosts (2019)", "Ghosts (2021)") share every
-    identity key for an episode; only the year tells them apart.
-    """
-    year_sets = [years for years in (_years_named(name) for name in names) if years]
-    return any(
-        first.isdisjoint(second)
-        for index, first in enumerate(year_sets)
-        for second in year_sets[index + 1:]
-    )
-
-
 def _torrent_identity_key(torrent: dict) -> str | None:
     return _client_item_identity_key(str(torrent.get('name') or ''))
 
 
 def _client_item_name_matches_download_job(name: str, dj: DownloadJob) -> bool:
-    """True when a client item's name identifies the media of this job.
-
-    A shared loose key alone is not enough; then the name must also pass the
-    release title check against the job's source file.
-    """
-    if _names_disagree_on_year([name, dj.source_file_path]):
+    result = match_media(dj.source_file_path, name)
+    if result.verdict is not Verdict.MATCH:
+        logger.debug('Download job %s: refused client candidate %s (%s)', dj.id, result.verdict.value, result.reason.value)
         return False
-    job_keys = _download_identity_keys(dj.source_file_path) | _download_identity_keys(dj.release_name)
-    shared = job_keys & _download_identity_keys(name)
-    if not shared:
-        return False
-    if any(not key.startswith('loose:') for key in shared) and not _name_has_unreadable_letters(name):
-        return True
-    return _release_matches_source_title(name, dj.source_file_path)
+    return True
 
 
 def _qbt_torrent_progress(torrent: dict) -> float:
@@ -986,13 +942,30 @@ def _strict_job_identity_keys(dj: DownloadJob) -> set[str]:
     }
 
 
-def _duplicate_group_sources(db: Session, groups: dict[str, str]) -> dict[str, list[str]]:
-    """Source files of the active jobs behind each duplicate group."""
-    sources: dict[str, list[str]] = {}
-    for dj in _active_download_job_rows(db):
-        for group in {groups[key] for key in _strict_job_identity_keys(dj) if key in groups}:
-            sources.setdefault(group, []).append(str(dj.source_file_path or ''))
-    return sources
+def _duplicate_media_agree(db: Session, groups: dict[str, str], group: str, items: list[dict], client_type: str) -> bool:
+    """The grouping key is only an index. Verify every affected job before any mutation."""
+    id_field = 'hash' if client_type == ownership.QBITTORRENT else 'nzo_id'
+    ids = {ownership.normalize_client_id(client_type, item.get(id_field)) for item in items}
+    affected = [
+        job for job in _active_download_job_rows(db)
+        if any(groups.get(key) == group for key in _strict_job_identity_keys(job))
+    ]
+    # A row pointing at one of the displaced IDs may no longer share its key.
+    affected.extend(db.query(DownloadJob).filter(
+        DownloadJob.client_type == client_type, DownloadJob.download_hash.in_(ids),
+    ).all())
+    # Reconciliation must not restart a held job or remove a payload under review.
+    if any(job.status in (DownloadJobStatus.needs_review.value, DownloadJobStatus.importing.value)
+           or job.pending_submission for job in affected):
+        return False
+    sources = {job.source_file_path for job in affected}
+    names = [str(item.get('name') or '') for item in items]
+    # An undated source cannot distinguish two explicitly dated remakes.
+    years = {parse_candidate(name).year for name in names}
+    years.update(parse_source(source).year for source in sources)
+    return bool(sources) and len(years - {None}) <= 1 and all(
+        match_media(source, name).verdict is Verdict.MATCH for source in sources for name in names
+    )
 
 
 def _active_download_job_rows(db: Session) -> list[DownloadJob]:
@@ -1062,8 +1035,7 @@ def _active_download_jobs_for_identity(db: Session, identity_key: str) -> list[D
     )
     matches: list[DownloadJob] = []
     for dj in rows:
-        keys = _download_identity_keys(dj.source_file_path) | _download_identity_keys(dj.release_name)
-        if identity_key in keys:
+        if identity_key in _strict_job_identity_keys(dj):
             matches.append(dj)
     return matches
 
@@ -1148,13 +1120,11 @@ def _reconcile_duplicate_qbt_downloads(db: Session, qbt) -> int:
         torrents_by_group.setdefault(group, []).append(torrent)
 
     tracked_hashes = _tracked_qbt_hashes_by_identity(db)
-    group_sources = _duplicate_group_sources(db, groups)
     removed = 0
     for group, torrents in torrents_by_group.items():
         if len(torrents) <= 1:
             continue
-        if _names_disagree_on_year([str(torrent.get('name') or '') for torrent in torrents] + group_sources.get(group, [])):
-            # Same name, different years: a remake, not a duplicate.
+        if not _duplicate_media_agree(db, groups, group, torrents, ownership.QBITTORRENT):
             continue
         tracked: set[str] = set()
         for torrent in torrents:
@@ -1233,13 +1203,11 @@ def _reconcile_duplicate_sab_downloads(db: Session, sab) -> int:
         items_by_group.setdefault(group, []).append(item)
 
     tracked_nzos = _tracked_sab_nzos_by_identity(db)
-    group_sources = _duplicate_group_sources(db, groups)
     removed = 0
     for group, items in items_by_group.items():
         if len(items) <= 1:
             continue
-        if _names_disagree_on_year([str(item.get('name') or '') for item in items] + group_sources.get(group, [])):
-            # Same name, different years: a remake, not a duplicate.
+        if not _duplicate_media_agree(db, groups, group, items, ownership.SABNZBD):
             continue
         tracked: set[str] = set()
         for item in items:
@@ -1310,20 +1278,10 @@ def _reconcile_duplicate_sab_downloads(db: Session, sab) -> int:
 def _find_sab_queue_item_for_download_job(dj: DownloadJob, sab) -> dict | None:
     if not getattr(sab, 'enabled', False):
         return None
-    target_keys = _download_identity_keys(dj.source_file_path) | _download_identity_keys(dj.release_name)
-    if not target_keys:
-        return None
-
-    candidates: list[dict] = []
-    expected_edition = _expected_movie_edition(dj.source_file_path)
-    for item in download_client_service.get_sab_queue_items(sab):
-        name = str(item.get('name') or '')
-        if not _release_matches_edition(name, expected_edition):
-            continue
-        if not _client_item_name_matches_download_job(name, dj):
-            continue
-        candidates.append(item)
-
+    candidates = [
+        item for item in download_client_service.get_sab_queue_items(sab)
+        if item.get('nzo_id') and _client_item_name_matches_download_job(str(item.get('name') or ''), dj)
+    ]
     if not candidates:
         return None
 
@@ -1341,54 +1299,46 @@ def _find_sab_queue_item_for_download_job(dj: DownloadJob, sab) -> dict | None:
     return max(candidates, key=score)
 
 
-def _sab_queue_item_for_nzo(sab, nzo_id: str | None) -> dict | None:
-    target_nzo = str(nzo_id or '').strip()
-    if not target_nzo or not getattr(sab, 'enabled', False):
-        return None
-    for item in download_client_service.get_sab_queue_items(sab):
-        if str(item.get('nzo_id') or '').strip() == target_nzo:
-            return item
-    return None
+def _binding_allowed(db: Session, dj: DownloadJob, qbt, item: dict, *, already_bound: bool = True) -> bool:
+    """Check the item already bound to this job before tracking or mutating it."""
+    result = match_media(dj.source_file_path, str(item.get('name') or ''))
+    if result.verdict is Verdict.MATCH:
+        return True
 
+    client_type = dj.client_type
+    is_qbt = client_type == ownership.QBITTORRENT
+    item_id = item.get('hash' if is_qbt else 'nzo_id')
+    verified = (
+        result.verdict is Verdict.UNKNOWN
+        and already_bound
+        and client_type in (ownership.QBITTORRENT, ownership.SABNZBD)
+        and bool(dj.download_hash)
+        and ownership.normalize_client_id(client_type, item_id) == ownership.normalize_client_id(client_type, dj.download_hash)
+        and ownership.get_owned_item(db, client_type, dj.download_hash) is not None
+        and (not is_qbt or ownership.qbt_torrent_is_owned(db, qbt, item))
+    )
+    if allows_tracking(result, verified_binding=verified):
+        return True
 
-def _qbt_torrent_for_hash(qbt, torrent_hash: str | None) -> dict | None:
-    target_hash = str(torrent_hash or '').strip().lower()
-    if not target_hash or not getattr(qbt, 'enabled', False):
-        return None
-    for torrent in download_client_service.get_all_qbt_torrents(qbt):
-        if str(torrent.get('hash') or '').strip().lower() == target_hash:
-            return torrent
-    return None
-
-
-def _tv_identity_keys(keys: set[str]) -> set[str]:
-    return {key for key in keys if key.startswith('tv:') or key.startswith('tvrel:')}
-
-
-def _sab_nzo_mismatches_tv_download_job(dj: DownloadJob, sab) -> bool:
-    if str(dj.client_type or '').lower() != 'sabnzbd' or not dj.download_hash:
-        return False
-    item = _sab_queue_item_for_nzo(sab, dj.download_hash)
-    if not item:
-        return False
-    target_tv_keys = _tv_identity_keys(_download_identity_keys(dj.source_file_path) | _download_identity_keys(dj.release_name))
-    if not target_tv_keys:
-        return False
-    item_tv_keys = _tv_identity_keys(_download_identity_keys(str(item.get('name') or '')))
-    return bool(item_tv_keys and target_tv_keys.isdisjoint(item_tv_keys))
-
-
-def _qbt_hash_mismatches_tv_download_job(dj: DownloadJob, qbt) -> bool:
-    if str(dj.client_type or '').lower() != 'qbittorrent' or not dj.download_hash:
-        return False
-    torrent = _qbt_torrent_for_hash(qbt, dj.download_hash)
-    if not torrent:
-        return False
-    target_tv_keys = _tv_identity_keys(_download_identity_keys(dj.source_file_path) | _download_identity_keys(dj.release_name))
-    if not target_tv_keys:
-        return False
-    torrent_tv_keys = _tv_identity_keys(_download_identity_keys(str(torrent.get('name') or '')))
-    return bool(torrent_tv_keys and target_tv_keys.isdisjoint(torrent_tv_keys))
+    logger.warning('Download job %s: refused %s binding %s (%s)', dj.id, client_type, result.verdict.value, result.reason.value)
+    if result.verdict is Verdict.UNKNOWN:
+        _hold_download_for_review(db, dj, {
+            'reasons': [f'Cannot confirm client item identity ({result.reason.value})'],
+            'candidates': [],
+        })
+    else:
+        # Unlink without deleting, tagging or blacklisting an unrelated item.
+        dj.download_hash = None
+        dj.status = DownloadJobStatus.searching.value
+        dj.progress_percent = 0
+        dj.progress_observed = False
+        dj.eta_seconds = None
+        dj.download_speed_bps = None
+        dj.error_message = f'{client_type} item belongs to a different episode or movie ({result.reason.value})'
+        db.commit()
+        db.refresh(dj)
+        _publish_download_job(dj)
+    return False
 
 
 _ACTIVE_DOWNLOAD_STATUSES = (
@@ -1869,38 +1819,13 @@ def recover_completed_artifact_for_source(
                 )
 
     if getattr(sab, 'enabled', False):
-        probe = DownloadJob(
-            library_id=library.id,
-            source_file_path=source_path,
-            release_name=None,
-            client_type='sabnzbd',
-            status=DownloadJobStatus.downloading.value,
-        )
-        keys = _build_completed_root_match_keys(probe)
-        if not keys:
-            return False
-
         completed_items = download_client_service.get_sab_completed_history_items(sab)
-        expected_edition = _expected_movie_edition(source_path)
         for item in completed_items:
-            name = str(item.get('name') or '')
-            name_key = _normalize_release_key(name)
-            if not name_key or not _release_matches_edition(name, expected_edition):
+            if not _usable_sab_history_item(item, source_path, profile):
                 continue
-            if not any(k and (k in name_key or name_key in k) for k in keys):
-                continue
-            if not _release_title_matches_profile(name, profile):
-                logger.info(
-                    'Completed-artifact recovery: source %r matched completed SAB history %r but failed profile check',
-                    source_path,
-                    name,
-                )
-                return False
-
-            save_path = str(item.get('save_path') or '').strip()
-            nzo_id = str(item.get('nzo_id') or '').strip()
-            if not save_path or not nzo_id:
-                return False
+            name = str(item['name'])
+            save_path = str(item['save_path']).strip()
+            nzo_id = str(item['nzo_id']).strip()
 
             dj = DownloadJob(
                 library_id=library.id,
@@ -1943,6 +1868,16 @@ def recover_completed_artifact_for_queue_job(
     )
 
 
+def _usable_sab_history_item(item: dict, source_path: str, profile: LibraryProfile) -> bool:
+    name = str(item.get('name') or '')
+    return bool(
+        str(item.get('nzo_id') or '').strip()
+        and str(item.get('save_path') or '').strip()
+        and match_media(source_path, name).verdict is Verdict.MATCH
+        and _release_title_matches_profile(name, profile)
+    )
+
+
 def _recover_sab_completed_for_waiting_queue_jobs(
     db: Session,
     qbt,
@@ -1979,43 +1914,15 @@ def _recover_sab_completed_for_waiting_queue_jobs(
             )
             continue
 
-        probe = DownloadJob(
-            library_id=library.id,
-            source_file_path=job.source_path,
-            release_name=None,
-            client_type='sabnzbd',
-            status=DownloadJobStatus.downloading.value,
+        matched_item = next(
+            (item for item in completed_items if _usable_sab_history_item(item, job.source_path, profile)),
+            None,
         )
-        keys = _build_completed_root_match_keys(probe)
-        if not keys:
-            continue
-
-        matched_item = None
-        expected_edition = _expected_movie_edition(probe.source_file_path)
-        for item in completed_items:
-            name = str(item.get('name') or '')
-            name_key = _normalize_release_key(name)
-            if not name_key or not _release_matches_edition(name, expected_edition):
-                continue
-            if any(k and (k in name_key or name_key in k) for k in keys):
-                matched_item = item
-                break
         if not matched_item:
             continue
-
-        matched_name = str(matched_item.get('name') or '')
-        if not _release_title_matches_profile(matched_name, profile):
-            logger.info(
-                'SAB queue adoption: source %r matched completed history %r but failed profile check',
-                job.source_path,
-                matched_name,
-            )
-            continue
-
-        save_path = str(matched_item.get('save_path') or '').strip()
-        nzo_id = str(matched_item.get('nzo_id') or '').strip()
-        if not save_path or not nzo_id:
-            continue
+        matched_name = str(matched_item['name'])
+        save_path = str(matched_item['save_path']).strip()
+        nzo_id = str(matched_item['nzo_id']).strip()
 
         dj = DownloadJob(
             library_id=library.id,
@@ -2082,39 +1989,31 @@ def _recover_sab_completed_for_existing_download_jobs(
         if dj.client_type and dj.client_type != 'sabnzbd':
             continue
 
-        keys = _build_completed_root_match_keys(dj)
-        if not keys:
+        if dj.pending_submission:
             continue
-
-        matched_idx = None
-        matched_item = None
-        expected_edition = _expected_movie_edition(dj.source_file_path)
-        for idx, item in enumerate(completed_items):
-            name = str(item.get('name') or '')
-            name_key = _normalize_release_key(name)
-            if not name_key or not _release_matches_edition(name, expected_edition):
+        current_id = str(dj.download_hash or '').strip()
+        if current_id:
+            # A history entry with a similar name is no evidence that a
+            # queued or running submission has disappeared.
+            current = download_client_service.get_sab_status(sab, current_id)
+            if current.get('status_unavailable'):
                 continue
-            if any(k and (k in name_key or name_key in k) for k in keys):
-                matched_idx = idx
-                matched_item = item
-                break
-        if matched_item is None:
-            continue
+            if current.get('not_found') or current.get('is_failed'):
+                current_id = ''
+            elif not current.get('is_complete'):
+                continue
 
-        matched_name = str(matched_item.get('name') or '')
-        if not _release_title_matches_profile(matched_name, profile):
-            logger.info(
-                'SAB %s: download job %s matched completed history %r but failed profile check',
-                context,
-                dj.id,
-                matched_name,
-            )
+        matched_idx = next((
+            idx for idx, item in enumerate(completed_items)
+            if (not current_id or str(item.get('nzo_id') or '').strip() == current_id)
+            and _usable_sab_history_item(item, dj.source_file_path, profile)
+        ), None)
+        if matched_idx is None:
             continue
-
-        save_path = str(matched_item.get('save_path') or '').strip()
-        nzo_id = str(matched_item.get('nzo_id') or '').strip()
-        if not save_path or not nzo_id:
-            continue
+        matched_item = completed_items.pop(matched_idx)
+        matched_name = str(matched_item['name'])
+        save_path = str(matched_item['save_path']).strip()
+        nzo_id = str(matched_item['nzo_id']).strip()
 
         dj.client_type = 'sabnzbd'
         dj.download_hash = nzo_id
@@ -2132,9 +2031,6 @@ def _recover_sab_completed_for_existing_download_jobs(
         )
         _import_file(db, dj, save_path, library, profile, qbt, sab)
         imported += 1
-
-        if matched_idx is not None:
-            completed_items.pop(matched_idx)
 
     if imported:
         logger.info('SAB %s: imported %s completed history item(s) into existing download jobs', context, imported)
@@ -2366,7 +2262,10 @@ def _build_search_query(
     *,
     include_resolution: bool | None = None,
 ) -> str:
-    title, year = _extract_source_title_and_year(source_path)
+    identity = parse_source(source_path)
+    title, year = identity.title, identity.year
+    if identity.episode is not None:
+        title += f' S{identity.season:02d}E{identity.episode:02d}'
     if include_resolution is None:
         include_resolution = _infer_search_categories(source_path) != [2000]
     resolution = f"{profile.target_resolution}p" if include_resolution else ''
@@ -2377,13 +2276,6 @@ def _build_search_query(
     # releases when indexers use non-standard naming (e.g. "WEB.DL" instead of
     # "WEB-DL"), producing zero results even when good releases exist.
     return ' '.join(filter(None, [title, str(year) if year else '', resolution]))
-
-
-def _strip_bracketed_metadata(value: str) -> str:
-    cleaned = re.sub(r'\{[^}]*\}', ' ', value or '')
-    cleaned = re.sub(r'\[[^\]]*\]', ' ', cleaned)
-    cleaned = re.sub(r'\([^)]*(?:imdb|tmdb|tvdb|tvmaze|trakt|rid)[^)]*\)', ' ', cleaned, flags=re.IGNORECASE)
-    return re.sub(r'\s+', ' ', cleaned).strip()
 
 
 def _extract_tagged_ids(source_path: str) -> dict[str, str]:
@@ -2418,37 +2310,12 @@ def _format_prowlarr_token(field: str, value: object) -> str:
 
 
 def _extract_tv_episode_details(source_path: str) -> dict[str, object]:
-    stem = _strip_bracketed_metadata(Path(source_path or '').stem)
-    clean_stem = re.sub(r'[._-]+', ' ', stem)
-    clean_stem = re.sub(r'\s+', ' ', clean_stem).strip()
-    season: int | None = None
-    episode: int | None = None
-    title = clean_stem
-
-    match = re.search(r'\bS(?P<season>\d{1,2})E(?P<episode>\d{1,3})\b', clean_stem, flags=re.IGNORECASE)
-    if match is None:
-        match = re.search(r'\b(?P<season>\d{1,2})x(?P<episode>\d{1,3})\b', clean_stem, flags=re.IGNORECASE)
-
-    if match is not None:
-        season = int(match.group('season'))
-        episode = int(match.group('episode'))
-        title = re.sub(r'[\s()\[\]{}._-]+$', '', clean_stem[:match.start()]).strip()
-    else:
-        season_dir_match = re.search(r'[\\/]+Season\s*(\d+)\b', str(source_path or ''), flags=re.IGNORECASE)
-        episode_match = re.search(r'\bEpisode\s*(\d{1,3})\b', clean_stem, flags=re.IGNORECASE)
-        if season_dir_match and episode_match:
-            season = int(season_dir_match.group(1))
-            episode = int(episode_match.group(1))
-            title = re.sub(r'[\s()\[\]{}._-]+$', '', clean_stem[:episode_match.start()]).strip()
-
-    year_match = re.search(r'\b(19|20)\d{2}\b', _strip_bracketed_metadata(str(source_path or '')))
-    year = int(year_match.group(0)) if year_match else None
-
+    identity = parse_source(source_path)
     return {
-        'title': title.strip(),
-        'season': season,
-        'episode': episode,
-        'year': year,
+        'title': identity.title,
+        'season': identity.season,
+        'episode': identity.episode,
+        'year': identity.year,
         'ids': _extract_tagged_ids(source_path),
     }
 
@@ -2689,276 +2556,14 @@ def _search_passes_for_job(dj: DownloadJob, profile: LibraryProfile) -> list[dic
     return search_passes
 
 
-def _source_year_position(clean_stem: str) -> tuple[int | None, int | None]:
-    """Locate the release year in a file name; returns (position, year).
-
-    A title can itself be or contain a year ("1917 (2019)", "Blade Runner
-    2049 (2017)", "Wonder Woman 1984 2020"). The year in parentheses wins.
-    Otherwise it is the first year that does not start the name, unless
-    another year follows it directly: then the first belongs to the title.
-    A later year after other words is a remaster date ("1982 Remastered 2007").
-    """
-    paren_match = re.search(r'\(((?:19|20)\d{2})\)', clean_stem)
-    if paren_match and clean_stem[:paren_match.start()].strip():
-        return paren_match.start(1), int(paren_match.group(1))
-    matches = [
-        match
-        for match in re.finditer(r'\b(?:19|20)\d{2}\b', clean_stem)
-        if clean_stem[:match.start()].strip(' ([{')
-    ]
-    if not matches:
-        return None, None
-    chosen = matches[0]
-    for following in matches[1:]:
-        if clean_stem[chosen.end():following.start()].strip(' ._-'):
-            break
-        chosen = following
-    return chosen.start(), int(chosen.group(0))
-
-
 def _extract_source_title_and_year(source_path: str) -> tuple[str, int | None]:
-    stem = Path(source_path or '').stem
-    clean = re.sub(r'[._]', ' ', stem)
-    year_start, year = _source_year_position(clean)
-    if year_start is not None:
-        title = re.sub(r'[\s()\[\]{}._-]+$', '', clean[:year_start]).strip()
-    else:
-        title = clean.strip()
-    if _infer_search_categories(source_path) != [5000]:
-        base_title, editions = split_movie_edition(stem)
-        if editions:
-            title = base_title
-    return title, year
-
-
-def _fold_title_for_matching(value: str, *, split_apostrophes: bool = False) -> str:
-    """Normalize a title so spelling variants of one title compare equal.
-
-    Accents are folded ("Amélie" = "Amelie") and dotted acronyms joined
-    ("S.H.I.E.L.D." = "SHIELD", "9-1-1" = "911"). Apostrophes are dropped
-    ("Schindler's" = "Schindlers") or, with ``split_apostrophes``, treated as
-    a separator ("Don.t.Look.Up"); release names use both forms.
-    """
-    text = unicodedata.normalize('NFKD', str(value or ''))
-    text = ''.join(char for char in text if not unicodedata.combining(char))
-    text = re.sub(r"['\u2018\u2019\u02bc`\u00b4]", ' ' if split_apostrophes else '', text)
-    text = re.sub(r'\s+', ' ', _normalize_release_title(text))
-    return re.sub(r'\b[a-z0-9](?: [a-z0-9])+\b', lambda match: match.group(0).replace(' ', ''), text)
-
-
-def _title_tokens_for_matching(value: str, *, split_apostrophes: bool = False) -> list[str]:
-    normalized = _fold_title_for_matching(value, split_apostrophes=split_apostrophes)
-    raw_tokens = re.findall(r'[a-z0-9]+', normalized)
-    stopwords = {'the', 'a', 'an', 'and', 'movie'}
-    tokens = [token for token in raw_tokens if len(token) > 2 and token not in stopwords]
-
-    # Preserve sequel markers so "Part One" / "Part Two" style titles can be
-    # distinguished even though short numerals are usually dropped.
-    sequel_markers = re.findall(r'\b(?:part|pt)\s*([0-9ivx]+)\b', normalized)
-    for marker in sequel_markers:
-        token = f'part{marker}'
-        if token not in tokens:
-            tokens.append(token)
-    return tokens
-
-
-def _is_probable_tv_episode_title(title: str) -> bool:
-    normalized = _normalize_release_title(title)
-    patterns = (
-        r'\bs\d{1,2}e\d{1,3}\b',
-        r'\bseason\s*\d+\b',
-        r'\bepisode\s*\d+\b',
-        r'\bcomplete\s+series\b',
-        r'\bseries\s+pack\b',
-    )
-    return any(re.search(pattern, normalized) for pattern in patterns)
-
-
-def _extract_season_episode(value: str) -> tuple[int | None, int | None]:
-    normalized = _normalize_release_title(value)
-    match = re.search(r'\bs(?P<season>\d{1,2})e(?P<episode>\d{1,3})\b', normalized, flags=re.IGNORECASE)
-    if match is None:
-        match = re.search(r'\b(?P<season>\d{1,2})x(?P<episode>\d{1,3})\b', normalized, flags=re.IGNORECASE)
-    if match is None:
-        return None, None
-    return int(match.group('season')), int(match.group('episode'))
-
-
-def _release_has_multi_episode_marker(release_title: str) -> bool:
-    text = str(release_title or '').lower()
-    # Keep hyphens for range detection, but normalize common filename separators.
-    text = re.sub(r'[._]+', ' ', text)
-    text = re.sub(r'\s+', ' ', text).strip()
-
-    range_patterns = (
-        r'\bs\d{1,2}e(?P<start>\d{1,3})\s*(?:-|to|thru|through)\s*e?(?P<end>\d{1,3})\b',
-        r'\b\d{1,2}x(?P<start>\d{1,3})\s*(?:-|to|thru|through)\s*(?P<end>\d{1,3})\b',
-        r'\b(?:episodes?|eps?)\s*(?P<start>\d{1,3})\s*(?:-|to|thru|through)\s*(?P<end>\d{1,3})\b',
-    )
-    for pattern in range_patterns:
-        match = re.search(pattern, text, flags=re.IGNORECASE)
-        if match and int(match.group('start')) != int(match.group('end')):
-            return True
-
-    # Compact multi-episode naming such as S01E01E02 or repeated S01E01 S01E02.
-    if re.search(r'\bs\d{1,2}e\d{1,3}(?:\s*e\d{1,3})+\b', text, flags=re.IGNORECASE):
-        return True
-    episode_codes = re.findall(r'\bs\d{1,2}e\d{1,3}\b|\b\d{1,2}x\d{1,3}\b', text, flags=re.IGNORECASE)
-    return len(set(episode_codes)) > 1
-
-
-_YEAR_TOKEN_PATTERN = r'(?:19|20)\d{2}'
-
-
-def _source_identity_for_matching(source_path: str) -> tuple[str, int | None, int | None, int | None]:
-    """Title, year, season and episode a release must agree with."""
-    source_season, source_episode = _extract_season_episode(source_path)
-    source_title, source_year = _extract_source_title_and_year(source_path)
-    if source_season is not None and source_episode is not None:
-        tv_details = _extract_tv_episode_details(source_path)
-        tv_title = str(tv_details.get('title') or '').strip()
-        if tv_title:
-            # "24 (2001) - S02E03": the year is not part of the show's name.
-            source_title = re.sub(r'[\s(\[]+(?:19|20)\d{2}[)\]]?$', '', tv_title).strip() or tv_title
-        tv_year = tv_details.get('year')
-        if isinstance(tv_year, int):
-            source_year = tv_year
-    return source_title, source_year, source_season, source_episode
-
-
-def _title_needs_exact_match(source_tokens: list[str]) -> bool:
-    """True when word overlap cannot identify the title.
-
-    That is a title with no word longer than two letters ("Up", "It", "24")
-    or made only of numbers: a year ("1984", "2012") would match every
-    release of that year, and "9-1-1" would match "9-1-1 Lone Star".
-    """
-    return all(token.isdigit() for token in source_tokens)
-
-
-def _release_matches_short_source_title(
-    release_title: str,
-    source_title: str,
-    source_year: int | None,
-    source_season: int | None,
-    source_episode: int | None,
-    *,
-    split_apostrophes: bool = False,
-) -> bool:
-    """Match a title that word overlap cannot identify (see above).
-
-    The release must start with exactly the title, followed directly by its
-    year (movie) or its episode code (TV). A leading "The" is optional. A
-    title with no readable words at all cannot be verified.
-    """
-    def words(value: str) -> list[str]:
-        found = re.findall(r'[^\W_]+', _fold_title_for_matching(value, split_apostrophes=split_apostrophes))
-        return found[1:] if len(found) > 1 and found[0] == 'the' else found
-
-    target = ''.join(words(source_title))
-    if not target:
-        return False
-    release_words = words(release_title)
-    joined = ''
-    rest: list[str] = []
-    for index, word in enumerate(release_words):
-        joined += word
-        if joined == target:
-            rest = release_words[index + 1:]
-            break
-        if not target.startswith(joined):
-            return False
-    if not rest:
-        return False
-
-    if source_season is not None and source_episode is not None:
-        if _release_has_multi_episode_marker(release_title):
-            return False
-        if _extract_season_episode(release_title) != (source_season, source_episode):
-            return False
-        if re.fullmatch(_YEAR_TOKEN_PATTERN, rest[0]) and len(rest) > 1:
-            rest = rest[1:]
-        return bool(re.fullmatch(r's\d{1,2}e\d{1,3}|\d{1,2}x\d{1,3}', rest[0]))
-
-    if _is_probable_tv_episode_title(release_title):
-        return False
-    if not re.fullmatch(_YEAR_TOKEN_PATTERN, rest[0]):
-        return False
-    return source_year is None or int(rest[0]) == source_year
+    identity = parse_source(source_path)
+    return identity.title, identity.year
 
 
 def _release_matches_source_title(release_title: str, source_path: str) -> bool:
-    # Release names write an apostrophe either as nothing ("Dont") or as a
-    # separator ("Don.t"); the release may match in either reading.
-    return any(
-        _release_matches_source_title_reading(release_title, source_path, split_apostrophes=split_apostrophes)
-        for split_apostrophes in (False, True)
-    )
-
-
-def _release_matches_source_title_reading(release_title: str, source_path: str, *, split_apostrophes: bool) -> bool:
-    source_title, source_year, source_season, source_episode = _source_identity_for_matching(source_path)
-    source_tokens = _title_tokens_for_matching(source_title, split_apostrophes=split_apostrophes)
-    if _title_needs_exact_match(source_tokens):
-        return _release_matches_short_source_title(
-            release_title,
-            source_title,
-            source_year,
-            source_season,
-            source_episode,
-            split_apostrophes=split_apostrophes,
-        )
-
-    normalized_release = _fold_title_for_matching(release_title, split_apostrophes=split_apostrophes)
-    release_tokens = _title_tokens_for_matching(release_title, split_apostrophes=split_apostrophes)
-    if not release_tokens:
-        return False
-
-    release_season, release_episode = _extract_season_episode(release_title)
-    if source_season is not None and source_episode is not None:
-        if _release_has_multi_episode_marker(release_title):
-            return False
-        if release_season != source_season or release_episode != source_episode:
-            return False
-    elif _is_probable_tv_episode_title(release_title):
-        return False
-
-    if source_year is not None:
-        release_years = {int(match) for match in re.findall(r'\b(?:19|20)\d{2}\b', release_title)}
-        if release_years and source_year not in release_years:
-            return False
-
-    overlap = len(set(source_tokens) & set(release_tokens))
-    if len(source_tokens) >= 2:
-        # Require stronger overlap for longer multi-word titles to reduce
-        # accidental grabs from similarly named releases.
-        token_count = len(set(source_tokens))
-        required_overlap = min(token_count, max(2, math.ceil(token_count * 0.7)))
-        return overlap >= required_overlap
-
-    # Single-word titles are ambiguous ("Wicked", "It", etc.). Require the
-    # token to appear near the start of the release title to avoid partial
-    # matches from unrelated episode names.
-    token = source_tokens[0]
-    match = re.search(rf'\b{re.escape(token)}\b', normalized_release)
-    if not match:
-        return False
-    return match.start() <= 12
-
-
-def _release_lacks_source_movie_year(release_title: str, source_path: str) -> bool:
-    """True when a movie source has a year but the release title carries none.
-
-    TV episodes are excluded: their season/episode match is the identity
-    check and episode releases routinely omit the series year.
-    """
-    source_season, source_episode = _extract_season_episode(source_path)
-    if source_season is not None and source_episode is not None:
-        return False
-    _source_title, source_year = _extract_source_title_and_year(source_path)
-    if source_year is None:
-        return False
-    return not re.search(r'\b(?:19|20)\d{2}\b', release_title)
+    """Title-only compatibility adapter. Eligibility also checks the edition."""
+    return match_media(source_path, release_title, check_edition=False).verdict is Verdict.MATCH
 
 
 def _is_hdr_release(title_lower: str) -> bool:
@@ -2970,53 +2575,9 @@ def _is_hdr_release(title_lower: str) -> bool:
     return bool(re.search(r'\b(dv|hlg)\b', title_lower))
 
 
-def _expected_movie_edition(source_path: str) -> frozenset[str] | None:
-    if _infer_search_categories(source_path) == [5000]:
-        return None
-    return movie_path_edition(source_path)
-
-
-def _release_matches_edition(title: str, expected_edition: frozenset[str] | None) -> bool:
-    return expected_edition is None or split_movie_edition(title)[1] == expected_edition
-
-
-def _release_match_confidence_score(release_title: str, source_path: str) -> int:
-    """Score identity evidence separately from availability and file quality."""
-    exact_title = _source_identity_for_matching(source_path)[0]
-    if _title_needs_exact_match(_title_tokens_for_matching(exact_title)):
-        # No words to score ("Up", "24", "1984"): the strict title check that
-        # such a title must pass is the identity evidence.
-        return 90 if _release_matches_source_title(release_title, source_path) else 0
-
-    source_title, source_year = _extract_source_title_and_year(source_path)
-    source_tokens = set(_title_tokens_for_matching(source_title))
-    release_tokens = set(_title_tokens_for_matching(release_title))
-    if not source_tokens or not release_tokens:
-        return 0
-
-    coverage = len(source_tokens & release_tokens) / len(source_tokens)
-    score = int(round(45 * coverage))
-    normalized_source = _fold_title_for_matching(source_title).strip()
-    normalized_release = _fold_title_for_matching(release_title).strip()
-    if normalized_source and normalized_release.startswith(normalized_source):
-        score += 20
-
-    release_years = {int(value) for value in re.findall(r'\b(?:19|20)\d{2}\b', release_title)}
-    if source_year is not None:
-        if source_year in release_years:
-            score += 25
-        elif not release_years:
-            score += 8
-    else:
-        score += 10
-
-    return max(0, min(100, score))
-
-
 def _rank_candidates(releases: list[dict]) -> list[dict]:
     """
-    Prefer identity confidence first. Within comparable matches, prefer SAB
-    (its payload can be safely discarded), then indexer quality/availability.
+    Among eligible releases, prefer SAB, then indexer priority and availability.
     File size is the final quality signal and is deliberately descending.
     """
     def _safe_int(value: object, default: int = 0) -> int:
@@ -3028,7 +2589,6 @@ def _rank_candidates(releases: list[dict]) -> list[dict]:
     return sorted(
         releases,
         key=lambda r: (
-            -_safe_int(r.get('_match_confidence', 0), 0),
             0 if str(r.get('protocol') or '').lower() == 'usenet' else 1,
             _safe_int(r.get('_indexer_priority', 10_000_000), 10_000_000),
             -_safe_int(r.get('seeders', 0), 0),
@@ -3063,13 +2623,11 @@ def _select_best_release(
     filtered_by_tonemap_hdr = 0
     filtered_by_quality = 0
     filtered_by_client = 0
-    filtered_by_edition = 0
+    filtered_by_identity = 0
     filtered_by_codec = 0
     filtered_by_language = 0
     audio_language_preference = str(getattr(profile, 'audio_language', '') or '')
     allowed_codecs = _allowed_download_codecs(profile)
-    expected_edition = _expected_movie_edition(source_path)
-
     for r in releases:
         title = r.get('title', '')
         title_lower = title.lower()
@@ -3085,8 +2643,10 @@ def _select_best_release(
             filtered_by_tonemap_hdr += 1
             continue
 
-        if not _release_matches_edition(title, expected_edition):
-            filtered_by_edition += 1
+        if (source_path and match_media(source_path, title).verdict is not Verdict.MATCH) or (
+            not source_path and parse_candidate(title).editions
+        ):
+            filtered_by_identity += 1
             continue
 
         # A release in another language only is no use; MULTI and dual-language ones are fine.
@@ -3136,7 +2696,6 @@ def _select_best_release(
                 '_indexer_id': indexer_id,
                 '_indexer_name': indexer_name,
                 '_indexer_priority': indexer_priority,
-                '_match_confidence': _release_match_confidence_score(title, source_path),
             }
         )
 
@@ -3151,14 +2710,14 @@ def _select_best_release(
     logger.info(
         'Download filtering produced no candidates: total=%d filtered_resolution=%d '
         'filtered_tone_map_hdr=%d filtered_quality=%d '
-        'filtered_edition=%d filtered_codec=%d filtered_language=%d '
+        'filtered_identity=%d filtered_codec=%d filtered_language=%d '
         'filtered_client=%d profile={target_resolution=%s quality=%s tone_map_hdr=%s} '
         'clients={qbt=%s sab=%s}',
         len(releases),
         filtered_by_resolution,
         filtered_by_tonemap_hdr,
         filtered_by_quality,
-        filtered_by_edition,
+        filtered_by_identity,
         filtered_by_codec,
         filtered_by_language,
         filtered_by_client,
@@ -3254,17 +2813,7 @@ def _find_existing_qbt_torrent_for_release(release: dict, torrents: list[dict]) 
 
 
 def _extract_year_from_path(path: str | None) -> int | None:
-    if not path:
-        return None
-    stem = Path(path).stem
-    spaced = re.sub(r'[._]', ' ', stem)
-    paren_match = re.search(r'\(((?:19|20)\d{2})\)', spaced)
-    if paren_match:
-        return int(paren_match.group(1))
-    year_match = re.search(r'\b((?:19|20)\d{2})\b', spaced)
-    if year_match:
-        return int(year_match.group(1))
-    return None
+    return parse_source(path).year if path else None
 
 
 def _pending_download_sort_option(db: Session) -> str:
@@ -3307,16 +2856,6 @@ def _select_next_pending_download_job(db: Session) -> DownloadJob | None:
             continue
         eligible_jobs.append(job)
     return eligible_jobs[0] if eligible_jobs else None
-
-
-def _extract_title_tokens(source_path: str) -> list[str]:
-    stem = Path(source_path or '').stem.lower()
-    stem = re.sub(r'[\._-]+', ' ', stem)
-    stem = re.sub(r'\(?(19|20)\d{2}\)?', ' ', stem)
-    raw_tokens = re.findall(r'[a-z0-9]+', stem)
-    stopwords = {'the', 'a', 'an', 'and', 'part', 'pt', 'movie'}
-    tokens = [t for t in raw_tokens if len(t) > 2 and t not in stopwords]
-    return tokens[:8]
 
 
 def _release_selection_key_from_release(release: dict) -> str:
@@ -3532,56 +3071,7 @@ def _recover_qbt_hash_for_job(dj: DownloadJob, torrents: list[dict]) -> str:
         logger.info('Download job %s hash-recovery: using name-based match hash=%s', dj.id, recovered)
         return recovered
 
-    tokens = _extract_title_tokens(dj.source_file_path)
-    if not tokens:
-        logger.info('Download job %s hash-recovery: no source tokens extracted from %r', dj.id, dj.source_file_path)
-        return ''
-    job_ts = dj.download_started_at or dj.created_at
-    job_epoch = int(job_ts.replace(tzinfo=timezone.utc).timestamp()) if job_ts else 0
-
-    scored: list[tuple[int, int, int, dict]] = []
-    for torrent in torrents:
-        name = str(torrent.get('name') or '').lower()
-        if not name:
-            continue
-        overlap = sum(1 for token in tokens if token in name)
-        if overlap == 0:
-            continue
-        added_on = int(torrent.get('added_on') or 0)
-        recency_bonus = 1 if added_on >= (job_epoch - 600) else 0
-        tagged_bonus = 1 if _is_optimizarr_tagged(torrent) else 0
-        scored.append((overlap + recency_bonus, tagged_bonus, added_on, torrent))
-
-    if not scored:
-        logger.info(
-            'Download job %s hash-recovery: token overlap found no candidates; tokens=%s torrent_count=%d',
-            dj.id,
-            tokens,
-            len(torrents),
-        )
-        return ''
-    scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    winner = scored[0][3]
-    recovered = str(winner.get('hash') or '').lower()
-    top = scored[:3]
-    top_preview = [
-        {
-            'score': item[0],
-            'tagged': bool(item[1]),
-            'added_on': item[2],
-            'hash': str(item[3].get('hash', '')).lower(),
-            'name': item[3].get('name'),
-        }
-        for item in top
-    ]
-    logger.info(
-        'Download job %s hash-recovery: token match selected hash=%s using tokens=%s top_candidates=%s',
-        dj.id,
-        recovered,
-        tokens,
-        top_preview,
-    )
-    return recovered
+    return ''
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3814,6 +3304,7 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
     best = None
     matched_query = dj.search_query
     candidate_pool_by_key: dict[str, dict] = {}
+    best = None
     successful_passes = 0
     blocked_indexers = _blocked_indexer_ids()
     rate_limited_releases = 0
@@ -3890,7 +3381,7 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
         pre_title_filter_count = len(releases)
         releases = [
             release for release in releases
-            if _release_matches_source_title(str(release.get('title') or ''), dj.source_file_path)
+            if match_media(dj.source_file_path, str(release.get('title') or '')).verdict is Verdict.MATCH
         ]
         if pre_title_filter_count != len(releases):
             logger.info(
@@ -3921,10 +3412,8 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
                 {**release, '_matched_query': query},
             )
 
-        # A high-confidence identity match already satisfies the safeguard.
-        # Continue broader passes only while the best available match remains
-        # uncertain; this avoids noisy/redundant indexer traffic on obvious hits.
-        provisional_best = _select_best_release(
+        # Broaden the query only if no eligible release satisfies the profile.
+        best = _select_best_release(
             list(candidate_pool_by_key.values()),
             profile,
             qbt_enabled=qbt_ready,
@@ -3932,7 +3421,7 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
             indexer_by_id=indexer_by_id,
             source_path=dj.source_file_path,
         )
-        if int((provisional_best or {}).get('_match_confidence', 0) or 0) >= 90:
+        if best is not None:
             break
 
     if successful_passes == 0:
@@ -3947,14 +3436,6 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
         _publish_download_job(dj)
         return
 
-    best = _select_best_release(
-        list(candidate_pool_by_key.values()),
-        profile,
-        qbt_enabled=qbt_ready,
-        sab_enabled=sab_ready,
-        indexer_by_id=indexer_by_id,
-        source_path=dj.source_file_path,
-    )
     if best is not None:
         matched_query = str(best.get('_matched_query') or dj.search_query or '')
 
@@ -3976,36 +3457,6 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
         _fallback_to_encode(db, dj, library, profile)
         return
     best_protocol = str(best.get('protocol') or '').strip().lower()
-    best_confidence = int(best.get('_match_confidence', 0) or 0)
-    if best_protocol == 'torrent' and best_confidence < _QBT_MIN_AUTOMATIC_CONFIDENCE:
-        logger.warning(
-            'Download job %s: best qBit candidate confidence=%s is below automatic threshold=%s; '
-            'skipping torrent grab and falling back to encode',
-            dj.id,
-            best_confidence,
-            _QBT_MIN_AUTOMATIC_CONFIDENCE,
-        )
-        _fallback_to_encode(db, dj, library, profile)
-        return
-    if (
-        best_protocol == 'usenet'
-        and best_confidence < _QBT_MIN_AUTOMATIC_CONFIDENCE
-        and _release_lacks_source_movie_year(str(best.get('title') or ''), dj.source_file_path)
-    ):
-        logger.warning(
-            'Download job %s: best SAB candidate %r has no year while the source movie does '
-            '(confidence=%s < %s); skipping usenet grab and falling back to encode',
-            dj.id,
-            best.get('title'),
-            best_confidence,
-            _QBT_MIN_AUTOMATIC_CONFIDENCE,
-        )
-        if qbt_too_old:
-            # As when usenet has nothing at all: wait for qBittorrent to be updated.
-            _hold_search(db, dj, download_client_service.QBT_TOO_OLD_MESSAGE, _QBT_TOO_OLD_RECHECK_SECONDS)
-            return
-        _fallback_to_encode(db, dj, library, profile)
-        return
     if dj.search_query != matched_query:
         dj.search_query = matched_query
         db.commit()
@@ -4060,15 +3511,8 @@ def _release_indexer_id(release: dict) -> int | None:
 
 def _release_is_season_pack(title: str) -> bool:
     """True for a whole-season (or whole-series) release rather than one episode."""
-    season, episode = _extract_season_episode(title)
-    if season is not None and episode is not None:
-        return False
-    normalized = _normalize_release_title(title)
-    return bool(
-        re.search(r'\bs\d{1,2}\b', normalized, flags=re.IGNORECASE)
-        or re.search(r'\bseasons?\s*\d{1,2}\b', normalized, flags=re.IGNORECASE)
-        or re.search(r'\bcomplete\s+series\b', normalized, flags=re.IGNORECASE)
-    )
+    identity = parse_candidate(title)
+    return identity.pack and identity.episode is None
 
 
 def _blocked_indexer_ids() -> dict[int, float]:
@@ -4485,6 +3929,15 @@ def _borrow_existing_qbt_torrent(db: Session, dj: DownloadJob, qbt, torrent: dic
     It is tagged only when it is already ours; another app's torrent is
     borrowed for the import and otherwise left alone.
     """
+    result = match_media(dj.source_file_path, str(torrent.get('name') or ''))
+    if result.verdict is not Verdict.MATCH:
+        # An existing hash precludes another add. Never link it or fail the
+        # chosen release on the strength of the other client's name.
+        _hold_download_for_review(db, dj, {
+            'reasons': [f'Existing torrent identity could not be confirmed ({result.reason.value})'],
+            'candidates': [],
+        })
+        return
     existing_hash = str(torrent.get('hash') or '').strip().lower()
     logger.warning(
         'Download job %s: using qBit torrent hash=%s that is already there for release %r instead of adding it',
@@ -4760,7 +4213,7 @@ def _submit_usenet_release(
         _note_client_unreadable(ownership.SABNZBD)
         _wait_for_unreachable_client(db, dj, 'SABnzbd')
         return
-    existing_nzo = download_client_service.find_sab_nzo_for_release(sab, release_title) if release_title else ''
+    existing_nzo = download_client_service.find_sab_nzo_for_release(sab, release_title, source_path=dj.source_file_path) if release_title else ''
     if existing_nzo is None:
         # Could not look: whether SABnzbd already has this release is unknown,
         # so nothing is fetched or uploaded until it answers again.
@@ -5479,7 +4932,8 @@ def _rekeyed_owned_qbt_torrent(db: Session, dj: DownloadJob, torrents: list[dict
         v2 = str(torrent.get('infohash_v2') or '').strip().lower()
         if old_hash not in (v1, v2) and not (v2 and v2[:40] == old_hash):
             continue
-        if not ownership._row_covers_torrent(row, torrent):
+        result = match_media(dj.source_file_path, str(torrent.get('name') or ''))
+        if not ownership._row_covers_torrent(row, torrent) or not allows_tracking(result, verified_binding=True):
             continue
         category = row.category
         ownership.record_owned_item(db, ownership.QBITTORRENT, new_hash, category=category)
@@ -5496,6 +4950,18 @@ def _rekeyed_owned_qbt_torrent(db: Session, dj: DownloadJob, torrents: list[dict
     return None
 
 
+def _qbt_status_from_listing(torrent: dict) -> dict:
+    return {
+        'progress_percent': int((torrent.get('progress', 0) or 0) * 100),
+        'eta_seconds': torrent.get('eta'),
+        'download_speed_bps': torrent.get('dlspeed'),
+        **download_client_service.qbt_state_flags(torrent.get('state', '')),
+        'qbt_state': torrent.get('state', ''),
+        'save_path': torrent.get('content_path') or torrent.get('save_path'),
+        'not_found': False,
+    }
+
+
 def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snapshot: tuple[dict, dict] | None = None) -> None:
     library = db.query(Library).filter(Library.id == dj.library_id).first()
     if library is None or library.profile is None:
@@ -5507,6 +4973,8 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
     if dj.pending_submission:
         _settle_pending_submission_of_tracked_job(db, dj, qbt, sab)
 
+    original_id = dj.download_hash
+    recovered = None
     invalid_qbt_hash = False
     if client_type == 'qbittorrent' and dj.download_hash and not _normalize_qbt_info_hash(dj.download_hash):
         logger.warning(
@@ -5519,98 +4987,22 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
         db.commit()
         db.refresh(dj)
 
-    # If the hash is unknown (grab succeeded but Prowlarr returned no hash),
-    # look up the torrent in qBit using the release name stored at grab time.
+    # A missing hash can only be recovered by matching the library source.
     if not dj.download_hash and client_type == 'qbittorrent' and qbt.enabled:
         all_torrents = download_client_service.get_all_qbt_torrents(qbt)
 
-        recovered: dict | None = None
-
-        if dj.release_name:
-            # Primary strategy: exact name match against the release title
-            # Prowlarr sent to qBit.  This is unambiguous regardless of how many
-            # other torrents exist in the client.
-            name_matches = [t for t in all_torrents if t.get('name') == dj.release_name]
-            if len(name_matches) == 1:
-                recovered = name_matches[0]
-                logger.info(
-                    'Download job %s: recovered hash via release name %r',
-                    dj.id, dj.release_name,
-                )
-            elif len(name_matches) > 1:
-                # Duplicate torrents with the same name — pick the newest one.
-                recovered = max(name_matches, key=lambda t: t.get('added_on', 0))
-                logger.info(
-                    'Download job %s: %d torrents named %r; picked newest',
-                    dj.id, len(name_matches), dj.release_name,
-                )
-            else:
-                # qBit names can differ from the original indexer title (e.g.
-                # post-grab metadata normalization). Try fuzzy matching before
-                # giving up and waiting.
-                recovered = _find_qbt_torrent_for_release(dj, all_torrents)
-                if recovered is not None:
-                    logger.info(
-                        'Download job %s: recovered hash via fuzzy release match for %r',
-                        dj.id, dj.release_name,
-                    )
-                else:
-                    if invalid_qbt_hash:
-                        _retry_failed_download(
-                            db,
-                            dj,
-                            library,
-                            profile,
-                            reason='Stored qBittorrent hash was invalid and no matching torrent was found',
-                            failed_release_key=_release_selection_key_from_job(dj),
-                        )
-                        return
-                    logger.debug(
-                        'Download job %s: release %r not found in qBit yet; waiting',
-                        dj.id, dj.release_name,
-                    )
-                    return
-        else:
-            # Fallback for jobs grabbed before release_name was stored: use
-            # timestamp filtering as before.
+        if not dj.release_name:
             job_ts = dj.created_at.replace(tzinfo=timezone.utc).timestamp()
-            recent = [t for t in all_torrents if t.get('added_on', 0) >= job_ts]
-            if not recent:
-                if invalid_qbt_hash:
-                    _retry_failed_download(
-                        db,
-                        dj,
-                        library,
-                        profile,
-                        reason='Stored qBittorrent hash was invalid and no recent torrent was found',
-                        failed_release_key=_release_selection_key_from_job(dj),
-                    )
-                    return
-                logger.debug('Download job %s: no recent qBit torrent found yet; waiting', dj.id)
-                return
-            if len(recent) == 1:
-                recovered = recent[0]
-            else:
-                logger.warning(
-                    'Download job %s: %d recent qBit torrents and no release_name to disambiguate — waiting',
-                    dj.id, len(recent),
+            all_torrents = [t for t in all_torrents if _qbt_torrent_added_on(t) >= job_ts]
+        recovered = _find_qbt_torrent_for_release(dj, all_torrents)
+        if not recovered or not recovered.get('hash'):
+            if invalid_qbt_hash and not all_torrents:
+                _retry_failed_download(
+                    db, dj, library, profile,
+                    reason='Stored qBittorrent hash was invalid and no matching torrent was found',
+                    failed_release_key=_release_selection_key_from_job(dj),
                 )
-                recovered_hash = _recover_qbt_hash_for_job(dj, all_torrents)
-                if not recovered_hash:
-                    if invalid_qbt_hash:
-                        _retry_failed_download(
-                            db,
-                            dj,
-                            library,
-                            profile,
-                            reason='Stored qBittorrent hash was invalid and no matching torrent was found',
-                            failed_release_key=_release_selection_key_from_job(dj),
-                        )
-                        return
-                    return
-                recovered = next((t for t in all_torrents if str(t.get('hash', '')).lower() == recovered_hash), None)
-                if recovered is None:
-                    return
+            return
 
         recovered_hash = recovered['hash'].lower()
         logger.info('Download job %s: recovered hash %s', dj.id, recovered_hash)
@@ -5628,7 +5020,7 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
         recovered_nzo = str(recovered_item.get('nzo_id') or '').strip() if recovered_item else ''
         if not recovered_nzo and dj.release_name:
             # None (SABnzbd could not be read) waits below, like "not there yet".
-            recovered_nzo = download_client_service.find_sab_nzo_for_release(sab, dj.release_name)
+            recovered_nzo = download_client_service.find_sab_nzo_for_release(sab, dj.release_name, source_path=dj.source_file_path)
         if recovered_nzo:
             dj.download_hash = recovered_nzo
             db.commit()
@@ -5647,53 +5039,6 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
                 logger.debug('Download job %s: no release_name for SABnzbd hash recovery yet; waiting', dj.id)
                 return
 
-    # If the initial tag attempt failed (e.g. torrent wasn't indexed in qBit
-    # yet when we grabbed it), retry with a few quick attempts each monitoring
-    # loop until confirmed.
-    if dj.id not in _tagged_job_ids and client_type == 'qbittorrent' and qbt.enabled and dj.download_hash:
-        _mark_qbt_download(db, dj, qbt, dj.download_hash, max_attempts=3)
-    if dj.id not in _categorized_sab_job_ids and client_type == 'sabnzbd' and sab.enabled and dj.download_hash:
-        # New/recovered SAB jobs are categorized at the moment they are linked.
-        # After a process restart this in-memory set is empty, but reapplying
-        # category/priority to every existing SAB row can perturb SAB's queue.
-        _categorized_sab_job_ids.add(dj.id)
-
-    if client_type == 'qbittorrent' and qbt.enabled and _qbt_hash_mismatches_tv_download_job(dj, qbt):
-        logger.warning(
-            'Download job %s: qBittorrent hash %s belongs to a different TV episode; unlinking and retrying search',
-            dj.id,
-            dj.download_hash,
-        )
-        dj.download_hash = None
-        dj.status = DownloadJobStatus.searching.value
-        dj.progress_percent = 0
-        dj.progress_observed = False
-        dj.eta_seconds = None
-        dj.download_speed_bps = None
-        dj.error_message = 'qBittorrent item belongs to a different episode; retrying search'
-        db.commit()
-        db.refresh(dj)
-        _publish_download_job(dj)
-        return
-
-    if client_type == 'sabnzbd' and sab.enabled and _sab_nzo_mismatches_tv_download_job(dj, sab):
-        logger.warning(
-            'Download job %s: SAB NZO %s belongs to a different TV episode; unlinking and retrying search',
-            dj.id,
-            dj.download_hash,
-        )
-        dj.download_hash = None
-        dj.status = DownloadJobStatus.searching.value
-        dj.progress_percent = 0
-        dj.progress_observed = False
-        dj.eta_seconds = None
-        dj.download_speed_bps = None
-        dj.error_message = 'SABnzbd item belongs to a different episode; retrying search'
-        db.commit()
-        db.refresh(dj)
-        _publish_download_job(dj)
-        return
-
     if client_type == 'sabnzbd' and sab_snapshot is not None:
         status = download_client_service.get_sab_status_from_snapshot(dj.download_hash or '', sab_snapshot[0], sab_snapshot[1])
     else:
@@ -5709,55 +5054,26 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
         )
         return
 
-    if client_type == 'sabnzbd' and dj.download_hash and not status.get('not_found'):
-        _categorized_sab_job_ids.add(dj.id)
+    if dj.download_hash and not status.get('not_found'):
+        # Current snapshots include a name, even when it is blank. Older
+        # status providers may need a separate item lookup for identity.
+        item = status
+        if 'name' not in item:
+            if client_type == ownership.QBITTORRENT:
+                item = recovered or download_client_service.get_qbt_torrent(qbt, dj.download_hash) or {}
+            else:
+                item = {'name': download_client_service.get_sab_item_name(sab, dj.download_hash), 'nzo_id': dj.download_hash}
+        if not _binding_allowed(db, dj, qbt, item, already_bound=dj.download_hash == original_id):
+            return
+        if client_type == ownership.SABNZBD:
+            _categorized_sab_job_ids.add(dj.id)
+        elif qbt.enabled and dj.id not in _tagged_job_ids:
+            _mark_qbt_download(db, dj, qbt, dj.download_hash, max_attempts=3)
 
-    # qBittorrent can occasionally return a stale hash from the grab response.
-    # If the lookup appears missing (0% and not complete), try re-matching by
-    # release name and continue tracking the real torrent instead of appearing
-    # stuck at 0% indefinitely.
-    if (
-        client_type == 'qbittorrent'
-        and qbt.enabled
-        and dj.download_hash
-        and not status.get('is_complete')
-        and not status.get('is_moving')
-        and not status.get('is_waiting')
-        and int(status.get('progress_percent', 0) or 0) == 0
-        # A torrent Optimizarr added itself is known by the hash qBittorrent
-        # gave it: it is found and simply has not started. Only hashes from
-        # before the ownership records can be stale.
-        and (
-            status.get('not_found')
-            or ownership.get_owned_item(db, ownership.QBITTORRENT, dj.download_hash) is None
-        )
-    ):
-        all_torrents = download_client_service.get_all_qbt_torrents(qbt)
-        replacement = (
-            _rekeyed_owned_qbt_torrent(db, dj, all_torrents)
-            or _find_qbt_torrent_for_release(dj, all_torrents)
-        )
-        if replacement and replacement.get('hash'):
-            replacement_hash = replacement['hash'].lower()
-            if replacement_hash != dj.download_hash:
-                logger.warning(
-                    'Download job %s: replacing stale qBit hash %s with %s via release-name match',
-                    dj.id, dj.download_hash, replacement_hash,
-                )
-                dj.download_hash = replacement_hash
-                _tagged_job_ids.discard(dj.id)
-                db.commit()
-                db.refresh(dj)
-                _mark_qbt_download(db, dj, qbt, replacement_hash, torrent=replacement, max_attempts=3)
-            status = {
-                'progress_percent': int((replacement.get('progress', 0) or 0) * 100),
-                'eta_seconds': replacement.get('eta'),
-                'download_speed_bps': replacement.get('dlspeed'),
-                **download_client_service.qbt_state_flags(replacement.get('state', '')),
-                'qbt_state': replacement.get('state', ''),
-                'save_path': replacement.get('content_path') or replacement.get('save_path'),
-                'not_found': False,
-            }
+    # A just-recovered torrent may be complete in the listing before the
+    # direct status lookup reflects that progress. Keep the same hash.
+    if recovered and not status.get('progress_percent') and not status.get('is_complete'):
+        status = _qbt_status_from_listing(recovered)
 
     # If the tracked item was removed/not found in the client, retry by
     # searching for another release instead of immediately falling back.
@@ -5781,20 +5097,12 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
                 db.commit()
                 db.refresh(dj)
                 _mark_qbt_download(db, dj, qbt, replacement_hash, torrent=replacement, max_attempts=3)
-                status = {
-                    'progress_percent': int((replacement.get('progress', 0) or 0) * 100),
-                    'eta_seconds': replacement.get('eta'),
-                    'download_speed_bps': replacement.get('dlspeed'),
-                    **download_client_service.qbt_state_flags(replacement.get('state', '')),
-                    'qbt_state': replacement.get('state', ''),
-                    'save_path': replacement.get('content_path') or replacement.get('save_path'),
-                    'not_found': False,
-                }
+                status = _qbt_status_from_listing(replacement)
         elif client_type == 'sabnzbd' and sab.enabled:
             replacement_item = _find_sab_queue_item_for_download_job(dj, sab)
             replacement_nzo = str(replacement_item.get('nzo_id') or '').strip() if replacement_item else ''
             if not replacement_nzo and dj.release_name:
-                replacement_nzo = download_client_service.find_sab_nzo_for_release(sab, dj.release_name)
+                replacement_nzo = download_client_service.find_sab_nzo_for_release(sab, dj.release_name, source_path=dj.source_file_path)
                 if replacement_nzo is None:
                     # Could not look. "Not in SABnzbd" is not known, so the job
                     # is not sent off to search again: try on the next poll.
@@ -5811,8 +5119,12 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
                 _categorized_sab_job_ids.discard(dj.id)
                 db.commit()
                 db.refresh(dj)
-                _categorize_sab_download(db, dj, sab, replacement_nzo)
                 status = download_client_service.get_download_status(client_type, qbt, sab, replacement_nzo)
+                if status.get('status_unavailable'):
+                    return
+                if not status.get('not_found') and not _binding_allowed(db, dj, qbt, status, already_bound=False):
+                    return
+                _categorize_sab_download(db, dj, sab, replacement_nzo)
                 if status.get('not_found'):
                     status = {
                         'progress_percent': int(dj.progress_percent or 0),
@@ -6117,9 +5429,9 @@ def _assess_download_for_import(
     candidates = _video_candidates_in_path(save_path)
     target_resolution = int(getattr(profile, 'target_resolution', 1080) or 1080)
     release_title = str(dj.release_name or Path(save_path).name or '').strip()
-    release_matches = _release_matches_source_title(release_title, dj.source_file_path)
-    expected_edition = _expected_movie_edition(dj.source_file_path)
-    release_edition_matches = _release_matches_edition(release_title, expected_edition)
+    expected = parse_source(dj.source_file_path)
+    release = match_media(dj.source_file_path, release_title)
+    edition_reasons = {Reason.MISSING_EDITION, Reason.EDITION_MISMATCH}
     inspected: list[dict] = []
     for candidate in candidates:
         try:
@@ -6130,6 +5442,13 @@ def _assess_download_for_import(
         width = probe_video_width(str(candidate))
         codec = probe_video_codec(str(candidate))
         duration_seconds = probe_video_duration(str(candidate))
+        # Only use a folder inside this download. A client's shared save
+        # directory cannot supply identity evidence for a single-file torrent.
+        payload = match_media(
+            dj.source_file_path, candidate.name,
+            folder=candidate.parent.name if candidate != Path(save_path) else None,
+        )
+        edition_issue = payload.reason in edition_reasons
         inspected.append(
             {
                 'path': str(candidate),
@@ -6139,8 +5458,10 @@ def _assess_download_for_import(
                 'height': height,
                 'codec': codec,
                 'duration_seconds': round(duration_seconds, 1) if duration_seconds is not None else None,
-                'title_matches': _release_matches_source_title(candidate.name, dj.source_file_path),
-                'edition_matches': expected_edition is None or movie_path_edition(str(candidate)) == expected_edition,
+                'identity': payload.verdict.name,
+                'identity_reason': payload.reason.name,
+                'title_matches': payload.verdict is Verdict.MATCH or edition_issue,
+                'edition_matches': not edition_issue,
                 'resolution_matches': dimensions_match_target_box(width, height, target_resolution),
             }
         )
@@ -6150,15 +5471,19 @@ def _assess_download_for_import(
         reasons.append('No supported video file was found')
     if len(inspected) > 1:
         reasons.append(f'{len(inspected)} video files require a selection')
-    if not release_matches:
-        reasons.append('The completed release title does not confidently match the source title/year')
-    if not release_edition_matches:
-        reasons.append('The completed release title does not confidently match the source movie edition')
+    if release.verdict is not Verdict.MATCH:
+        if release.reason in edition_reasons:
+            reasons.append('The completed release title does not confidently match the source movie edition')
+        else:
+            reasons.append('The completed release title does not confidently match the source title/year')
 
-    selected = inspected[0] if inspected else None
+    selected = inspected[0] if len(inspected) == 1 else None
     if selected is not None:
         if not selected['title_matches']:
-            reasons.append('The downloaded video filename does not confidently match the source title/year')
+            if selected['identity_reason'] == Reason.MISSING_YEAR.name:
+                reasons.append("The download's own name does not give the film's year")
+            else:
+                reasons.append('The downloaded video filename does not confidently match the source title/year')
         if not selected['edition_matches']:
             reasons.append('The downloaded video path does not confidently match the source movie edition')
         if selected['height'] is None:
@@ -6173,47 +5498,26 @@ def _assess_download_for_import(
                 f"Actual video resolution is {actual_resolution}; expected the {target_resolution}p target box"
             )
 
-    # The job's release name says what was asked for, not what this payload is:
-    # recovery can hand over a download another app added. A sequel or remake
-    # repeats the title words, so the payload's own file or folder name has to
-    # give the film's year before it is imported without a person looking.
-    payload_gives_year = selected is None or not all(
-        _release_lacks_source_movie_year(name, dj.source_file_path)
-        for name in (selected['name'], Path(save_path).name)
-    )
-    if not payload_gives_year:
-        reasons.append(
-            "The download's own name does not give the film's year, so it cannot be told apart from a sequel or remake"
-        )
-
-    high_confidence = bool(
-        len(inspected) == 1
-        and payload_gives_year
-        and release_matches
-        and release_edition_matches
-        and selected
-        and selected['title_matches']
-        and selected['edition_matches']
-        and selected['resolution_matches']
-    )
-    # Reasons that make the payload itself wrong, as opposed to unclear: a
-    # release for other media, or a video that is not the wanted resolution.
-    # Without a release name the title was read from the folder, which can be
-    # obfuscated; a resolution that could not be probed is unknown, not wrong.
-    has_release_name = bool(str(dj.release_name or '').strip())
-    definitive_mismatch = bool(
-        (has_release_name and (not release_matches or not release_edition_matches))
-        or (selected is not None and selected['height'] is not None and not selected['resolution_matches'])
+    high_confidence = selected is not None and not reasons
+    # A bad release or measured resolution can justify replacing an owned
+    # SAB item. A filename alone is never authority to purge the payload.
+    wrong_resolution = bool(selected and selected['height'] is not None and not selected['resolution_matches'])
+    wrong_release = bool(str(dj.release_name or '').strip() and release.verdict is Verdict.NO_MATCH)
+    definitive_mismatch = wrong_resolution or wrong_release
+    wrong_file = bool(selected and selected['identity'] == Verdict.NO_MATCH.name)
+    requires_review = not definitive_mismatch and (
+        selected is None or release.verdict is not Verdict.MATCH
+        or selected['identity'] == Verdict.UNKNOWN.name
     )
     review = {
+        'release_identity': release.verdict.name,
+        'release_identity_reason': release.reason.name,
+        'requires_review': requires_review,
         'definitive_mismatch': definitive_mismatch,
-        'confidence': 'high' if high_confidence else ('low' if any(
-            'does not confidently match' in reason or 'Actual video resolution' in reason
-            for reason in reasons
-        ) else 'medium'),
+        'confidence': 'high' if high_confidence else ('low' if definitive_mismatch or wrong_file else 'medium'),
         'source_file_path': dj.source_file_path,
-        'expected_title': _extract_source_title_and_year(dj.source_file_path)[0],
-        'expected_year': _extract_source_title_and_year(dj.source_file_path)[1],
+        'expected_title': expected.title,
+        'expected_year': expected.year,
         'target_resolution': target_resolution,
         'release_name': release_title or None,
         'save_path': save_path,
@@ -6425,6 +5729,9 @@ def _import_file(
                     failed_release_key=_release_selection_key_from_job(dj),
                     client_cleanup_done=True,
                 )
+                return
+            if review.get('requires_review'):
+                _hold_download_for_review(db, dj, review)
                 return
             client_type = str(dj.client_type or '').strip().lower()
             # An unclear SABnzbd payload (several videos, an obfuscated file
@@ -6842,160 +6149,21 @@ def _normalize_release_key(value: str | None) -> str:
     return re.sub(r'[^a-z0-9]+', '', value.lower())
 
 
-def _build_completed_root_match_keys(dj: DownloadJob) -> list[str]:
-    """Build broad-to-specific keys for completed-root directory matching.
-
-    The persisted source path often includes metadata tags (imdb id, codec,
-    quality blocks) that are not present in the qBit completed folder name.
-    Include simplified title/year variants so restarts can still recover files
-    like:
-      source: Doctor Strange (2016) {imdb-...} [Bluray-2160p]...
-      folder: Doctor Strange (2016) IMAX (1080p ...)
-    """
-    keys: list[str] = []
-
-    # Existing keys.
-    keys.append(_normalize_release_key(dj.release_name))
-
-    source_stem = Path(dj.source_file_path).stem if dj.source_file_path else ''
-    keys.append(_normalize_release_key(source_stem))
-
-    # Remove bracketed metadata blocks before title/year extraction.
-    clean = re.sub(r'\{[^}]*\}', ' ', source_stem)
-    clean = re.sub(r'\[[^\]]*\]', ' ', clean)
-    clean = re.sub(r'[._-]+', ' ', clean)
-    clean = re.sub(r'\s+', ' ', clean).strip()
-
-    year_match = re.search(r'\b(19|20)\d{2}\b', clean)
-    if year_match:
-        year = year_match.group(0)
-        title = re.sub(r'[\s()\[\]{}._-]+$', '', clean[:year_match.start()]).strip()
-        title_key = _normalize_release_key(title)
-        if title_key:
-            keys.append(_normalize_release_key(f'{title} {year}'))
-            keys.append(title_key)
-    else:
-        title_key = _normalize_release_key(clean)
-        if title_key:
-            keys.append(title_key)
-
-    # De-duplicate while preserving insertion order and prioritize specific
-    # keys first to reduce accidental partial matches.
-    seen: set[str] = set()
-    unique = []
-    for key in keys:
-        if key and key not in seen:
-            seen.add(key)
-            unique.append(key)
-    unique.sort(key=len, reverse=True)
-    return unique
-
-
 def _find_qbt_torrent_for_release(dj: DownloadJob, torrents: list[dict]) -> dict | None:
-    expected_edition = _expected_movie_edition(dj.source_file_path)
-    torrents = [t for t in torrents if _release_matches_edition(str(t.get('name') or ''), expected_edition)]
-    if not torrents:
-        logger.info('Download job %s match: no qBit torrents available for release matching', dj.id)
-        return None
-
-    if dj.release_name:
-        exact = [t for t in torrents if t.get('name') == dj.release_name]
-        if exact:
-            # Prefer optimizarr-tagged torrents first, then newest.
-            chosen = max(exact, key=lambda t: (1 if _is_optimizarr_tagged(t) else 0, t.get('added_on', 0)))
-            logger.info(
-                'Download job %s match: exact release-name match (%d candidate(s)); picked hash=%s name=%r',
-                dj.id,
-                len(exact),
-                str(chosen.get('hash', '')).lower(),
-                chosen.get('name'),
-            )
-            return chosen
-
-    candidate_keys = [
-        _normalize_release_key(dj.release_name),
-        _normalize_release_key(Path(dj.source_file_path).stem),
-    ]
-    keys = []
-    for key in candidate_keys:
-        if key and key not in keys:
-            keys.append(key)
-    if not keys:
-        logger.info('Download job %s match: no normalized key available from release/source name', dj.id)
-        return None
-
-    for key in keys:
-        partial_matches = [
-            t for t in torrents
-            if key in _normalize_release_key(t.get('name', ''))
-        ]
-        if partial_matches:
-            # Prefer optimizarr-tagged torrents first, then newest.
-            chosen = max(partial_matches, key=lambda t: (1 if _is_optimizarr_tagged(t) else 0, t.get('added_on', 0)))
-            logger.info(
-                'Download job %s match: normalized key=%r matched %d torrent(s); picked hash=%s name=%r',
-                dj.id,
-                key,
-                len(partial_matches),
-                str(chosen.get('hash', '')).lower(),
-                chosen.get('name'),
-            )
-            return chosen
-
-    token_sources = [str(dj.release_name or '')]
-    source_title, source_year = _extract_source_title_and_year(dj.source_file_path)
-    if source_title:
-        token_sources.append(source_title)
-
-    token_matches: list[dict] = []
-    quality_tokens = {'480p', '720p', '1080p', '2160p', '4k', 'h264', 'h265', 'x264', 'x265', 'hevc', 'av1'}
-    for token_source in token_sources:
-        source_tokens = {
-            token for token in _title_tokens_for_matching(token_source)
-            if token not in quality_tokens and not re.fullmatch(r'(?:19|20)\d{2}', token)
-        }
-        if len(source_tokens) < 2:
-            continue
-        for torrent in torrents:
-            torrent_name = str(torrent.get('name') or '')
-            ordered_tokens = _title_tokens_for_matching(torrent_name)
-            torrent_tokens = set(ordered_tokens)
-            if not source_tokens.issubset(torrent_tokens):
-                continue
-            # A sequel repeats the title words and adds its own before the
-            # year ("28 Years Later" 2025, "28 Years Later The Bone Temple"
-            # 2026). A release of the same film may be dated a year apart from
-            # the library, so the year alone does not rule a torrent out; a
-            # different year together with extra title words does.
-            torrent_years = _years_named(torrent_name)
-            if source_year is not None and torrent_years and source_year not in torrent_years:
-                year_at = next(
-                    (i for i, token in enumerate(ordered_tokens) if i and re.fullmatch(r'(?:19|20)\d{2}', token)),
-                    len(ordered_tokens),
-                )
-                if set(ordered_tokens[:year_at]) - source_tokens:
-                    continue
-            token_matches.append(torrent)
-
-    if token_matches:
-        chosen = max(token_matches, key=lambda t: (1 if _is_optimizarr_tagged(t) else 0, t.get('added_on', 0)))
-        logger.info(
-            'Download job %s match: title-token match (%d candidate(s)); picked hash=%s name=%r',
-            dj.id,
-            len(token_matches),
-            str(chosen.get('hash', '')).lower(),
-            chosen.get('name'),
-        )
-        return chosen
-
-    logger.info(
-        'Download job %s match: no qBit name matched normalized keys=%s (release=%r source=%r)',
-        dj.id,
-        keys,
-        dj.release_name,
-        dj.source_file_path,
+    """Rank only matching media, even for exact names or tagged torrents."""
+    chosen = max(
+        (torrent for torrent in torrents
+         if _client_item_name_matches_download_job(str(torrent.get('name') or ''), dj)),
+        key=lambda torrent: (
+            torrent.get('name') == dj.release_name,
+            _is_optimizarr_tagged(torrent),
+            _qbt_torrent_added_on(torrent),
+        ),
+        default=None,
     )
-    return None
+    if chosen:
+        logger.info('Download job %s match: selected qBit hash %s', dj.id, chosen.get('hash'))
+    return chosen
 
 
 def _find_completed_download_match(dj: DownloadJob, completed_root: str | None) -> str | None:
@@ -7008,42 +6176,14 @@ def _find_completed_download_match(dj: DownloadJob, completed_root: str | None) 
         logger.info('Download job %s match: qBit completed root %r is missing or not a directory', dj.id, completed_root)
         return None
 
-    keys = _build_completed_root_match_keys(dj)
-    if not keys:
-        logger.info('Download job %s match: no completed-root keys available for path matching', dj.id)
-        return None
-
-    expected_edition = _expected_movie_edition(dj.source_file_path)
     try:
         for candidate in root.iterdir():
-            name_key = _normalize_release_key(candidate.name)
-            if any(k and k in name_key for k in keys) and _release_matches_edition(candidate.name, expected_edition):
-                found = download_client_service.find_video_in_path(str(candidate))
-                if found:
-                    logger.info(
-                        'Download job %s match: completed-root match candidate=%r keys=%s',
-                        dj.id,
-                        str(candidate),
-                        keys,
-                    )
-                    return str(candidate)
+            if not _client_item_name_matches_download_job(candidate.name, dj):
+                continue
+            if download_client_service.find_video_in_path(str(candidate)):
+                return str(candidate)
     except OSError:
-        logger.info('Download job %s match: failed reading completed-root %r', dj.id, completed_root)
-        return None
-    if dj.id is None:
-        logger.debug(
-            'Download job %s match: no completed-root entry matched keys=%s in %r',
-            dj.id,
-            keys,
-            completed_root,
-        )
-    else:
-        logger.info(
-            'Download job %s match: no completed-root entry matched keys=%s in %r',
-            dj.id,
-            keys,
-            completed_root,
-        )
+        logger.info('Download job %s: failed reading completed root %r', dj.id, completed_root)
     return None
 
 
@@ -7505,6 +6645,7 @@ def run_download_startup_recovery(db: Session) -> dict:
 
     imported = 0
     reset_count = 0
+    sab_unreadable = False
 
     original_status_by_id = {dj.id: dj.status for dj in in_flight_jobs}
     _mark_startup_download_jobs_checking(db, in_flight_jobs)
@@ -7561,30 +6702,30 @@ def run_download_startup_recovery(db: Session) -> dict:
                 continue
 
             torrent_info = qbt_map.get(stored_hash)
-            if torrent_info is None and stored_hash:
+            if torrent_info is None and _normalize_qbt_info_hash(stored_hash):
                 # Hash might exist in qBit but wasn't tagged yet; try direct lookup
                 direct = download_client_service.get_qbt_status(qbt, stored_hash)
-                if direct.get('progress_percent', 0) > 0 or direct.get('is_complete'):
+                if direct.get('status_unavailable'):
+                    dj.status = original_status_by_id[dj.id]
+                    db.commit()
+                    continue
+                if not direct.get('not_found') and ('name' in direct or direct.get('progress_percent', 0) > 0 or direct.get('is_complete')):
                     # Found it — fabricate a minimal torrent_info for the check below
                     torrent_info = {
+                        **direct,
                         'hash': stored_hash,
-                        'state': 'uploading' if direct['is_complete'] else 'downloading',
+                        'state': 'uploading' if direct.get('is_complete') else 'downloading',
                         'content_path': direct.get('save_path'),
                         'save_path': direct.get('save_path'),
                     }
 
+            if torrent_info is not None and not _binding_allowed(db, dj, qbt, torrent_info):
+                continue
             if torrent_info is None:
                 recovered = (
                     _rekeyed_owned_qbt_torrent(db, dj, all_qbt_torrents)
                     or _find_qbt_torrent_for_release(dj, all_qbt_torrents)
                 )
-                if recovered is None and not stored_hash:
-                    recovered_hash = _recover_qbt_hash_for_job(dj, all_qbt_torrents)
-                    if recovered_hash:
-                        recovered = next(
-                            (t for t in all_qbt_torrents if str(t.get('hash', '')).lower() == recovered_hash),
-                            None,
-                        )
                 if recovered:
                     torrent_info = recovered
                 else:
@@ -7684,6 +6825,7 @@ def run_download_startup_recovery(db: Session) -> dict:
 
             status = download_client_service.get_sab_status(sab, dj.download_hash)
             if status.get('status_unavailable'):
+                sab_unreadable = True
                 logger.warning(
                     'Download job %s: SABnzbd status unavailable during startup; keeping job for runtime recovery',
                     dj.id,
@@ -7698,6 +6840,8 @@ def run_download_startup_recovery(db: Session) -> dict:
                 db.commit()
                 db.refresh(dj)
                 _publish_download_job(dj)
+                continue
+            if not status.get('not_found') and not _binding_allowed(db, dj, qbt, status):
                 continue
             if status.get('is_complete') and status.get('save_path'):
                 sab_release = str(dj.release_name or Path(status['save_path']).name)
@@ -7771,10 +6915,12 @@ def run_download_startup_recovery(db: Session) -> dict:
         qbt_candidate_jobs,
         context='startup',
     )
-    imported += _recover_sab_completed_for_existing_download_jobs(db, qbt, sab, context='startup')
+    if not sab_unreadable:
+        imported += _recover_sab_completed_for_existing_download_jobs(db, qbt, sab, context='startup')
 
     linked_jobs += _link_completed_downloads_to_waiting_jobs(db)
-    _cleanup_orphaned_sab_completed_downloads(db)
+    if not sab_unreadable:
+        _cleanup_orphaned_sab_completed_downloads(db)
 
     logger.info(
         'Download startup recovery complete: imported=%s, reset_to_searching=%s, linked_jobs=%s, adopted_queue_jobs=%s',
@@ -7806,21 +6952,10 @@ def _qbt_torrents_relevant_to_job(dj: DownloadJob, qbt_map: dict) -> frozenset:
     from app.services.download_client_service import _QBT_COMPLETE_STATES
 
     stored_hash = str(dj.download_hash or '').lower()
-    release_key = _normalize_release_key(dj.release_name)
-    source_title, _source_year = _extract_source_title_and_year(dj.source_file_path)
-    title_tokens = set(_title_tokens_for_matching(source_title))
-    if not title_tokens and not release_key:
-        # Nothing to tell torrents apart by: every one of them counts.
-        return frozenset((torrent_hash, True) for torrent_hash in qbt_map)
-
     relevant = set()
     for torrent_hash, torrent in qbt_map.items():
         name = str(torrent.get('name') or '')
-        if not (
-            torrent_hash == stored_hash
-            or (release_key and release_key in _normalize_release_key(name))
-            or (title_tokens and title_tokens.issubset(_title_tokens_for_matching(name)))
-        ):
+        if torrent_hash != stored_hash and match_media(dj.source_file_path, name).verdict is not Verdict.MATCH:
             continue
         relevant.add((torrent_hash, torrent.get('state', '') in _QBT_COMPLETE_STATES))
     return frozenset(relevant)
@@ -7882,6 +7017,9 @@ def _import_completed_qbt_candidates(
         stored_hash = (dj.download_hash or '').lower()
         torrent_info = qbt_map.get(stored_hash) if stored_hash else None
 
+        if torrent_info is not None and not _client_item_name_matches_download_job(str(torrent_info.get('name') or ''), dj):
+            _recovery_refusals[dj.id] = (refusal_signature, time.monotonic())
+            continue
         if torrent_info is None:
             torrent_info = _find_qbt_torrent_for_release(dj, all_qbt_torrents)
 

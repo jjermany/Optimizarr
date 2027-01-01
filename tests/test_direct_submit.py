@@ -297,7 +297,7 @@ class FakeQbittorrent:
         ids = self._ids(data, files)
         if self.rival_adds_first:
             self.torrents.append({
-                **ids, 'name': 'Radarr got there first', 'tags': ['radarr'], 'category': 'radarr',
+                **ids, 'name': TITLE, 'tags': ['radarr'], 'category': 'radarr',
                 'added_on': time.time(), 'state': 'downloading', 'progress': 0.0,
                 'ratio_limit': -2, 'seeding_time_limit': -2, 'inactive_seeding_time_limit': -2,
             })
@@ -707,7 +707,7 @@ def test_magnet_link_is_added_and_owned(monkeypatch):
 def test_hash_already_in_qbittorrent_is_borrowed_and_left_untouched(monkeypatch):
     fetched, hashes = _fetched_torrent()
     existing = {
-        'hash': hashes['v1'], 'name': 'Radarr has it', 'tags': ['radarr'], 'category': 'radarr',
+        'hash': hashes['v1'], 'name': TITLE, 'tags': ['radarr'], 'category': 'radarr',
         'added_on': 500, 'state': 'downloading', 'progress': 0.4,
     }
     fake = FakeQbittorrent(monkeypatch, [existing])
@@ -725,7 +725,7 @@ def test_hash_already_in_qbittorrent_that_we_own_is_reused_not_resubmitted(monke
     with SessionLocal() as db:
         ownership.record_owned_item(db, 'qbittorrent', hashes['v1'], category='optimizarr')
     existing = {
-        'hash': hashes['v1'], 'name': 'Ours', 'tags': ['optimizarr'], 'category': 'optimizarr',
+        'hash': hashes['v1'], 'name': TITLE, 'tags': ['optimizarr'], 'category': 'optimizarr',
         'added_on': 500, 'state': 'downloading', 'progress': 0.4,
     }
     fake = FakeQbittorrent(monkeypatch, [existing])
@@ -810,7 +810,7 @@ def test_hash_comes_from_qbittorrent_for_v1_v2_and_hybrid_torrents(monkeypatch, 
 def test_hybrid_torrent_already_present_under_any_of_its_ids_is_not_resubmitted(monkeypatch, listed):
     fetched, hashes = _fetched_torrent(v1=True, v2=True)
     existing = {
-        'hash': 'd' * 40, 'infohash_v1': '', 'infohash_v2': '', 'name': 'Hybrid', 'tags': [], 'category': 'radarr',
+        'hash': 'd' * 40, 'infohash_v1': '', 'infohash_v2': '', 'name': TITLE, 'tags': [], 'category': 'radarr',
         'added_on': 500, 'state': 'downloading', 'progress': 0.4,
     }
     existing[listed] = hashes['v2'] if listed == 'infohash_v2' else hashes['v1']
@@ -1009,7 +1009,7 @@ def test_seed_limits_are_applied_afterwards_when_qbittorrent_ignored_them_on_add
 
 
 def test_seed_limits_that_could_not_be_confirmed_are_retried_on_later_polls(monkeypatch):
-    fake = FakeQbittorrent(monkeypatch)
+    fake = FakeQbittorrent(monkeypatch, name=TITLE)
     fake.ignore_limits_on_add = True
     confirmations = iter([False, False, True])
     limit_calls = []
@@ -1822,7 +1822,7 @@ def test_unconfirmed_seed_limits_are_still_applied_after_the_job_has_finished(mo
 def test_magnet_of_a_hybrid_torrent_stays_ours_when_qbittorrent_lists_it_under_its_v2_hash(monkeypatch):
     v1, v2 = 'a' * 40, 'c' * 64
     fake = FakeQbittorrent(monkeypatch, [{
-        'hash': v2[:40], 'infohash_v1': v1, 'infohash_v2': v2, 'name': 'Shown.Under.Another.Name',
+        'hash': v2[:40], 'infohash_v1': v1, 'infohash_v2': v2, 'name': 'a8f3c0de91b2',
         'tags': ['optimizarr'], 'category': 'optimizarr', 'added_on': time.time() - 60,
         'state': 'downloading', 'progress': 0.3, 'dlspeed': 10, 'eta': 60,
     }])
@@ -1859,7 +1859,7 @@ def test_a_torrent_added_after_our_record_does_not_inherit_it(monkeypatch):
 
 def test_an_owned_torrent_that_has_not_started_is_not_swapped_for_another_apps_torrent(monkeypatch):
     fake = FakeQbittorrent(monkeypatch, [
-        {'hash': HASH_OTHER, 'name': 'Shown.Under.Another.Name', 'tags': ['optimizarr'], 'category': 'optimizarr',
+        {'hash': HASH_OTHER, 'name': 'a8f3c0de91b2', 'tags': ['optimizarr'], 'category': 'optimizarr',
          'added_on': 500, 'state': 'stalledDL', 'progress': 0.0},
         # Radarr has the same release, under the release's own name, and is further along.
         {'hash': 'd' * 40, 'name': TITLE, 'tags': ['radarr'], 'category': 'radarr', 'added_on': 400,
@@ -2295,7 +2295,7 @@ def test_same_file_searched_again_settles_the_old_add_first_and_does_not_downloa
         assert again.error_message == 'Waiting for qBittorrent to confirm an earlier download'
 
         # Now it shows up: it is recorded as ours, and the new job uses it instead of adding it again.
-        fake.torrents.append(_our_torrent(token, hashes['v1']))
+        fake.torrents.append(_our_torrent(token, hashes['v1'], name=TITLE))
         download_monitor_service._search_not_before.clear()
         _process_searching_jobs(db)
         db.refresh(again)
@@ -2952,12 +2952,12 @@ def test_a_lookup_that_fails_before_an_upload_means_no_fetch_and_no_upload(monke
     looked = []
     real_lookup = download_client_service.find_sab_nzo_for_release
 
-    def lookup_while_sabnzbd_is_down(settings, name):
+    def lookup_while_sabnzbd_is_down(settings, name, **kwargs):
         # SABnzbd answered the listing a moment ago and stops answering now.
         looked.append(name)
         fake.readable = False
         try:
-            return real_lookup(settings, name)
+            return real_lookup(settings, name, **kwargs)
         finally:
             fake.readable = True
 
@@ -2979,7 +2979,7 @@ def test_a_lookup_that_fails_before_an_upload_means_no_fetch_and_no_upload(monke
 
 def test_a_failed_lookup_for_a_missing_sab_job_does_not_send_the_job_off_to_search_again(monkeypatch):
     fake = FakeSabnzbd(monkeypatch)
-    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _s, _name: None)
+    monkeypatch.setattr(download_client_service, 'find_sab_nzo_for_release', lambda _s, _name, **_kwargs: None)
     monkeypatch.setattr(
         download_monitor_service, '_retry_failed_download', lambda *_a, **_k: pytest.fail('must wait, not search again'),
     )

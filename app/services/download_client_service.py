@@ -14,7 +14,7 @@ from app.core import secrets_store
 from app.core.security import normalize_http_host_without_port
 from app.models.qbittorrent_settings import QBittorrentSettings
 from app.models.sabnzbd_settings import SabnzbdSettings
-from app.services.movie_edition import split_movie_edition
+from app.services.media_identity import Verdict, match_media
 
 logger = logging.getLogger(__name__)
 
@@ -862,6 +862,9 @@ def get_qbt_status(s: QBittorrentSettings, torrent_hash: str) -> dict:
             'eta_seconds': eta_seconds,
             'download_speed_bps': download_speed_bps,
             **qbt_state_flags(state),
+            'name': info.get('name') or '',
+            'hash': info.get('hash') or torrent_hash,
+            'added_on': info.get('added_on'),
             'qbt_state': state,
             'save_path': save_path,
             'not_found': False,
@@ -1226,7 +1229,9 @@ def _sab_status_from_snapshot(nzo_id: str, queue_data: dict, history_data: dict 
     history only when the NZO isn't found in the queue.
     """
     target_nzo_id = str(nzo_id or '').strip()
-    queue_info = queue_data.get('queue', {})
+    if not isinstance(queue_data, dict) or not isinstance(queue_data.get('queue'), dict):
+        return {'status_unavailable': True}
+    queue_info = queue_data['queue']
     # SABnzbd's top-level queue.paused flag reflects an engine-wide pause
     # (the user paused the whole queue). This is a separate signal from
     # each slot's own `status` text, which is not guaranteed to be
@@ -1310,6 +1315,8 @@ def _sab_status_from_snapshot(nzo_id: str, queue_data: dict, history_data: dict 
             if is_waiting:
                 speed_bps = 0
             return {
+                'name': slot.get('filename') or slot.get('name') or '',
+                'nzo_id': target_nzo_id,
                 'progress_percent': pct,
                 'eta_seconds': eta_seconds,
                 'download_speed_bps': speed_bps,
@@ -1333,7 +1340,9 @@ def _sab_status_from_snapshot(nzo_id: str, queue_data: dict, history_data: dict 
             }
 
     if history_data is not None:
-        for slot in history_data.get('history', {}).get('slots', []):
+        if not isinstance(history_data, dict) or not isinstance(history_data.get('history'), dict):
+            return {'status_unavailable': True}
+        for slot in history_data['history'].get('slots', []):
             if str(slot.get('nzo_id') or '').strip() == target_nzo_id:
                 status = slot.get('status', '')
                 is_complete = status == 'Completed'
@@ -1343,6 +1352,8 @@ def _sab_status_from_snapshot(nzo_id: str, queue_data: dict, history_data: dict 
                 is_waiting = _sab_is_waiting_status(status) and not is_complete
                 save_path = slot.get('storage') if is_complete else None
                 return {
+                    'name': slot.get('name') or slot.get('filename') or '',
+                    'nzo_id': target_nzo_id,
                     'progress_percent': 100 if is_complete else 0,
                     'eta_seconds': 0 if is_complete else None,
                     'download_speed_bps': 0 if is_complete else None,
@@ -1392,6 +1403,10 @@ def get_sab_status(s: SabnzbdSettings, nzo_id: str) -> dict:
 
         # Not in the queue -- check history for a completed/failed entry.
         history_data = _sab_api(s, mode='history', limit=100)
+        # None is the internal queue-only sentinel, never a successful
+        # history response from the client.
+        if history_data is None:
+            return {'status_unavailable': True}
         return _sab_status_from_snapshot(nzo_id, queue_data, history_data)
     except Exception as exc:
         logger.warning('SABnzbd status check failed for %s: %s', nzo_id, exc)
@@ -1588,15 +1603,9 @@ def get_sab_completed_dir(s: SabnzbdSettings) -> str | None:
     return text or None
 
 
-def _normalize_release_key(value: str) -> str:
-    text = str(value or '').lower().strip()
-    if not text:
-        return ''
-    text = re.sub(r'[\.\-_]+', ' ', text)
-    return re.sub(r'[^a-z0-9]+', '', text)
-
-
-def find_sab_nzo_for_release(s: SabnzbdSettings, release_name: str) -> str | None:
+def find_sab_nzo_for_release(
+    s: SabnzbdSettings, release_name: str, *, source_path: str | None = None,
+) -> str | None:
     """Look a release up in SABnzbd by its title.
 
     Returns the NZO id, '' when SABnzbd was read and does not have it, and
@@ -1604,33 +1613,26 @@ def find_sab_nzo_for_release(s: SabnzbdSettings, release_name: str) -> str | Non
     must not be confused: a caller that uploads or searches again on the
     strength of '' would download the release twice.
     """
-    key = _normalize_release_key(release_name)
-    if not key:
-        return ''
-    edition = split_movie_edition(release_name)[1]
-    try:
-        queue_data = _sab_api(s, mode='queue')
-        # An answer without this section is an error payload, not an empty queue.
-        queue_slots = queue_data['queue'].get('slots') or []
-        for slot in queue_slots:
-            name = str(slot.get('filename') or slot.get('name') or '')
-            nzo_id = str(slot.get('nzo_id') or '').strip()
-            if not nzo_id:
-                continue
-            slot_key = _normalize_release_key(name)
-            if slot_key and (key in slot_key or slot_key in key) and split_movie_edition(name)[1] == edition:
-                return nzo_id
+    # Keep this release-specific: a different encode of the same movie
+    # cannot stand in for the release chosen by search.
+    def release_words(name: str) -> list[str]:
+        return re.findall(r'[^\W_]+', name.casefold().removesuffix('.nzb'))
 
-        history_data = _sab_api(s, mode='history', limit=200)
-        history_slots = history_data['history'].get('slots') or []
-        for slot in history_slots:
-            name = str(slot.get('name') or slot.get('filename') or '')
-            nzo_id = str(slot.get('nzo_id') or '').strip()
-            if not nzo_id:
-                continue
-            slot_key = _normalize_release_key(name)
-            if slot_key and (key in slot_key or slot_key in key) and split_movie_edition(name)[1] == edition:
-                return nzo_id
+    words = release_words(release_name)
+    if not words:
+        return ''
+    expected = source_path or f'{release_name}.mkv'
+    try:
+        for mode, params in (('queue', {}), ('history', {'limit': 200})):
+            response = _sab_api(s, mode=mode, **params)
+            for slot in response[mode].get('slots') or []:
+                field, alternate = ('filename', 'name') if mode == 'queue' else ('name', 'filename')
+                name = str(slot.get(field) or slot.get(alternate) or '')
+                nzo_id = str(slot.get('nzo_id') or '').strip()
+                if not nzo_id or release_words(name) != words:
+                    continue
+                if match_media(expected, name).verdict is Verdict.MATCH:
+                    return nzo_id
     except Exception as exc:
         logger.warning('SABnzbd release lookup failed for %r: %s', release_name, type(exc).__name__)
         return None
