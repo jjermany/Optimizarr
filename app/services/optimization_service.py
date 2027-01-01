@@ -918,6 +918,25 @@ _FFMPEG_STALL_TIMEOUT_SECS = 300
 _FFMPEG_WATCHDOG_POLL_SECS = 30
 
 
+# Jobs whose last FFmpeg run was stopped by the watchdog. A stall ends with the
+# same return code as any other kill, so this is what lets the log say which.
+_FFMPEG_STALLED_JOBS: set[int] = set()
+
+# One "key=value" line of FFmpeg's -progress output ("frame=36609", "speed=0.632x").
+_PROGRESS_COUNTER_PATTERN = re.compile(r'^[a-z][a-z0-9_]*=\S*$')
+
+
+def _ffmpeg_failure_reason(job_id: int | None, return_code: int | None) -> str:
+    if job_id is not None and job_id in _FFMPEG_STALLED_JOBS:
+        return 'stalled and was stopped'
+    return f'failed (rc={return_code})'
+
+
+def _ffmpeg_failure_tail(output_lines: list[str], limit: int = 40) -> list[str]:
+    """The end of FFmpeg's output without the progress counters, which say nothing about a failure."""
+    return [line for line in output_lines if not _PROGRESS_COUNTER_PATTERN.match(line)][-limit:]
+
+
 def _run_ffmpeg_watchdog(
     job_id: int,
     process: subprocess.Popen,
@@ -964,6 +983,7 @@ def _run_ffmpeg_watchdog(
                     job_tag,
                     stalled_for,
                 )
+                _FFMPEG_STALLED_JOBS.add(job_id)
                 try:
                     process.terminate()
                 except OSError:
@@ -1004,6 +1024,8 @@ def _run_ffmpeg(
         # encoder was failing over): don't start another ffmpeg.
         logger.info('[%s] Not starting FFmpeg: job was stopped', job_tag)
         return None, 0.0, None, True, []
+    if job_id is not None:
+        _FFMPEG_STALLED_JOBS.discard(job_id)
     logger.info('[%s] Running FFmpeg command: %s', job_tag, ' '.join(ffmpeg_command))
     try:
         process = subprocess.Popen(
@@ -1134,7 +1156,7 @@ def _run_ffmpeg(
         error_lines = [l for l in output_lines if _FFMPEG_ERROR_PATTERN.search(l)]
         if error_lines:
             logger.error('[%s] FFmpeg error lines:\n%s', job_tag, '\n'.join(error_lines))
-        tail = output_lines[-40:] if len(output_lines) > 40 else output_lines
+        tail = _ffmpeg_failure_tail(output_lines)
         logger.error('[%s] FFmpeg output (last %d lines):\n%s', job_tag, len(tail), '\n'.join(tail))
     elif rc == 0:
         logger.info('[%s] FFmpeg completed successfully (processed %.1fs)', job_tag, processed_seconds)
@@ -2366,12 +2388,12 @@ def _handle_vaapi_sw_decode_fallback(
                 codec=selection.codec, encoder=_vaapi_sw_encoder, use_qsv=False, use_vaapi=True, hw_decode=False,
             )
             _sw_reason = (
-                'VAAPI tone mapping failed' if _vaapi_tonemap_failed
-                else 'VAAPI hardware decode failed'
+                'Encode with hardware decode and tone mapping' if _vaapi_tonemap_failed
+                else 'VAAPI hardware decode'
             )
             logger.warning(
-                '[%s] %s (rc=%s); retrying with software decode + hwupload',
-                job_tag, _sw_reason, return_code,
+                '[%s] %s %s; retrying with software decode + hwupload',
+                job_tag, _sw_reason, _ffmpeg_failure_reason(job_id, return_code),
             )
             if encoder_selected_callback:
                 encoder_selected_callback(_vaapi_sw_encoder, True)
@@ -2861,9 +2883,9 @@ def _run_optimization(
             qsv_tonemap_encoder = None  # type: ignore[assignment]
         if qsv_tonemap_encoder and _encoder_available(qsv_tonemap_encoder) and not selection.is_explicit_preference:
             logger.warning(
-                '[%s] VAAPI tonemap_vaapi failed (rc=%s); retrying with %r + vpp_qsv=tonemap=1 '
+                '[%s] %r with hardware decode and tone mapping %s; retrying with %r + vpp_qsv=tonemap=1 '
                 '(Intel VPP — handles DV/HDR10+ dynamic metadata on the same iGPU)',
-                job_tag, return_code, qsv_tonemap_encoder,
+                job_tag, selection.encoder, _ffmpeg_failure_reason(job_id, return_code), qsv_tonemap_encoder,
             )
             qsv_tonemap_selection = EncoderSelection(
                 codec=selection.codec, encoder=qsv_tonemap_encoder, use_qsv=True, use_vaapi=False,

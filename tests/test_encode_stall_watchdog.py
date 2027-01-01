@@ -136,3 +136,31 @@ def test_frame_count_is_cleared_when_the_run_ends(monkeypatch):
     optimization_service._run_ffmpeg(88103, ['ffmpeg', '-i', 'film.mkv'], 100.0, lambda _update: None, None)
 
     assert 88103 not in optimization_service._ACTIVE_FFMPEG_FRAMES
+
+
+def test_a_stalled_encode_is_described_as_stalled_not_as_an_encoder_failure(monkeypatch):
+    _watch(monkeypatch, 88104, lambda _job_id, _step: None)
+
+    assert optimization_service._ffmpeg_failure_reason(88104, 255) == 'stalled and was stopped'
+    assert optimization_service._ffmpeg_failure_reason(88105, 251) == 'failed (rc=251)'
+
+
+def test_a_new_run_forgets_an_earlier_stall(monkeypatch):
+    _watch(monkeypatch, 88106, lambda _job_id, _step: None)
+    monkeypatch.setattr(optimization_service.subprocess, 'Popen', lambda *a, **k: _Popen(_progress(500, 20.0)))
+    monkeypatch.setattr(optimization_service, '_run_ffprobe_value', lambda _path, _entry: '24/1')
+
+    optimization_service._run_ffmpeg(88106, ['ffmpeg', '-i', 'film.mkv'], 100.0, lambda _update: None, None)
+
+    assert optimization_service._ffmpeg_failure_reason(88106, 1) == 'failed (rc=1)'
+
+
+def test_failure_output_leaves_out_the_progress_counters():
+    lines = []
+    for frame in range(20):
+        lines += [line.strip() for line in _progress(frame, 1.0)] + ['bitrate=10861.0kbits/s', 'speed=0.83x']
+    lines += ['[vf#0:0 @ 0x55] Error while filtering: Input/output error', 'Conversion failed!']
+
+    tail = optimization_service._ffmpeg_failure_tail(lines)
+
+    assert tail == ['[vf#0:0 @ 0x55] Error while filtering: Input/output error', 'Conversion failed!']
