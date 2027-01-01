@@ -123,6 +123,12 @@ const countOf = (count, noun, pluralNoun = `${noun}s`) => `${count} ${count === 
 
 export default function App() {
   const [activePage, setActivePage] = useState(pageFromHash);
+  // Set by a link that opens Jobs on a given view; cleared on leaving Jobs so
+  // the sidebar link goes back to the view remembered from last time.
+  const [jobsInitialView, setJobsInitialView] = useState(null);
+  useEffect(() => {
+    if (activePage !== 'jobs') setJobsInitialView(null);
+  }, [activePage]);
   const [metrics, setMetrics] = useState();
   const [queueState, setQueueState] = useState({ jobs: [], downloadJobs: [], jobTombstones: {}, downloadTombstones: {} });
   const { jobs, downloadJobs } = queueState;
@@ -2011,6 +2017,7 @@ export default function App() {
             pendingDownloadActions={pendingDownloadActions}
             onAttentionAction={handleAttentionAction}
             onNavigate={navigate}
+            onViewQueue={() => { setJobsInitialView('queue'); navigate('jobs'); }}
             onScanLibrary={handleLibraryScan}
             onEditLibrary={(libraryId) => { setSelectedLibraryId(libraryId); navigate('libraries'); scrollToLibraryEditor(); }}
           />
@@ -2062,6 +2069,7 @@ export default function App() {
         {/* ── Jobs ───────────────────────────────────────────────────────────── */}
         {activePage === 'jobs' && (
           <JobsPage
+            initialView={jobsInitialView}
             jobs={jobs}
             downloadJobs={downloadJobs}
             libraryById={libraryById}

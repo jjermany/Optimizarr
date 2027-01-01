@@ -101,12 +101,12 @@ function NowRow({ item }) {
   );
 }
 
-function Now({ items, waiting, status, onNavigate }) {
+function Now({ items, waiting, status, onViewQueue }) {
   return (
     <SectionCard className="p-0">
       <div className="flex items-center justify-between gap-3 py-2 pr-2 pl-4">
         <SectionTitle className="mb-0">Now</SectionTitle>
-        <Btn variant="ghost" size="sm" className={TOUCH} onClick={() => onNavigate('jobs')}>View queue</Btn>
+        <Btn variant="ghost" size="sm" className={TOUCH} onClick={onViewQueue}>View queue</Btn>
       </div>
       <div className="border-t border-line">
         {items.length === 0 ? (
@@ -165,6 +165,7 @@ export default function DashboardPage({
   pendingDownloadActions,
   onAttentionAction,
   onNavigate,
+  onViewQueue,
   onScanLibrary,
   onEditLibrary,
 }) {
@@ -195,7 +196,7 @@ export default function DashboardPage({
 
       <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
         {(hasLibraries || nowItems.length > 0) && (
-          <Now items={nowItems} waiting={waitingCounts} status={status} onNavigate={onNavigate} />
+          <Now items={nowItems} waiting={waitingCounts} status={status} onViewQueue={onViewQueue} />
         )}
         <SectionCard className="p-0">
           <SectionTitle className="mb-0 px-4 py-3">System</SectionTitle>

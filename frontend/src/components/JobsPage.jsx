@@ -194,6 +194,7 @@ function JobsPage({
   pendingDownloadActions,
   settingsQueueSort,
   pageResetSignal,
+  initialView,
   onJobAction,
   onCancelDownloadJob,
   onPauseDownloadJob,
@@ -210,7 +211,11 @@ function JobsPage({
   onPersistQueueSort,
 }) {
   const [jobsUiPrefs] = useState(loadJobsUiPrefs);
-  const [jobsView, setJobsView] = useState(() => (jobsUiPrefs.jobsView === 'history' ? 'history' : 'queue'));
+  const [jobsView, setJobsView] = useState(() => {
+    // A link that asks for a view wins over the view remembered from last time.
+    if (initialView === 'queue' || initialView === 'history') return initialView;
+    return jobsUiPrefs.jobsView === 'history' ? 'history' : 'queue';
+  });
   const [jobsPage, setJobsPage] = useState(1);
   const [historyPage, setHistoryPage] = useState(1);
   const [queueSearch, setQueueSearch] = useState(() => String(jobsUiPrefs.queueSearch ?? ''));

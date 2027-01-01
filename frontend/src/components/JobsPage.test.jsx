@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import JobsPage from './JobsPage';
 import { ConfirmDialog, ReviewDialog } from './jobs/JobDialogs';
@@ -121,5 +121,24 @@ describe('the record number on a row', () => {
     const html = page({ downloadJobs: [{ id: 1010, status: 'waiting_encode', source_file_path: path, library_id: 1 }] });
 
     expect(html).toContain('Download #1010');
+  });
+});
+
+describe('JobsPage opening view', () => {
+  const rememberHistory = () => vi.stubGlobal('window', {
+    localStorage: { getItem: () => JSON.stringify({ jobsView: 'history' }), setItem: noop },
+  });
+  const selectedTab = (html) => html.match(/<button[^>]*aria-selected="true"[^>]*>(Queue|History)/)?.[1];
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('reopens on History when that was the last view', () => {
+    rememberHistory();
+    expect(selectedTab(page({ jobs }))).toBe('History');
+  });
+
+  it('opens on the queue when asked to, even if History was the last view', () => {
+    rememberHistory();
+    expect(selectedTab(page({ jobs, initialView: 'queue' }))).toBe('Queue');
   });
 });
