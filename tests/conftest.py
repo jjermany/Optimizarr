@@ -56,6 +56,7 @@ def reset_service_runtime_state():
     download_monitor_service._search_not_before.clear()
     download_monitor_service._client_unreadable_until.clear()
     download_monitor_service._recovery_refusals.clear()
+    download_monitor_service._complete_without_path_since.clear()
     download_monitor_service._indexer_fetch_blocked_until.clear()
     download_monitor_service._pending_settle_retry_at.clear()
     download_monitor_service._last_qbt_one_time_tag_cleanup_monotonic = 0.0
@@ -87,6 +88,7 @@ def reset_service_runtime_state():
     download_monitor_service._search_not_before.clear()
     download_monitor_service._client_unreadable_until.clear()
     download_monitor_service._recovery_refusals.clear()
+    download_monitor_service._complete_without_path_since.clear()
     download_monitor_service._indexer_fetch_blocked_until.clear()
     download_monitor_service._pending_settle_retry_at.clear()
     download_monitor_service._last_qbt_one_time_tag_cleanup_monotonic = 0.0

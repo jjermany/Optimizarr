@@ -95,6 +95,13 @@ _ACTIVE_DOWNLOAD_POLL_STATUSES = (
     DownloadJobStatus.stalled.value,
 )
 _CLIENT_TRACKING_GRACE_SECONDS = 10
+# A client can report a download complete a moment before it records where the
+# files ended up (SABnzbd lists a job as Completed while its history entry has
+# no folder yet). Keep polling this long before treating the missing path as a
+# failure. Keyed by DownloadJob id; in-memory only, so a restart waits again.
+_COMPLETE_WITHOUT_PATH_GRACE_SECONDS = 120
+_complete_without_path_since: dict[int, float] = {}
+_CLIENT_DISPLAY_NAMES = {'sabnzbd': 'SABnzbd', 'qbittorrent': 'qBittorrent'}
 _QBT_STRIKE_CHECK_INTERVAL_SECONDS = 60
 _QBT_METADATA_MAX_STRIKES = 3
 _QBT_STALLED_MAX_STRIKES = 3
@@ -5919,11 +5926,34 @@ def _check_download_progress(db: Session, dj: DownloadJob, qbt, sab, *, sab_snap
             _publish_download_job(dj, client_queue_position=status.get('client_queue_position'))
         save_path = status.get('save_path')
         if save_path:
+            _complete_without_path_since.pop(dj.id, None)
             logger.info('Download job %s complete; save_path=%r', dj.id, save_path)
             _import_file(db, dj, save_path, library, profile, qbt, sab)
-        else:
-            _mark_failed(db, dj, 'Download marked complete but no save path returned')
-            _fallback_to_encode(db, dj, library, profile)
+            return
+        client_name = _CLIENT_DISPLAY_NAMES.get(client_type, client_type or 'The download client')
+        client_state = str(status.get('sab_status') or status.get('qbt_state') or '').strip() or 'unknown'
+        now_monotonic = time.monotonic()
+        waiting_since = _complete_without_path_since.setdefault(dj.id, now_monotonic)
+        waited = now_monotonic - waiting_since
+        if waited < _COMPLETE_WITHOUT_PATH_GRACE_SECONDS:
+            if waited == 0:
+                logger.warning(
+                    'Download job %s: %s reports the download complete (state=%s) but gave no save path yet; '
+                    'waiting up to %ss',
+                    dj.id,
+                    client_name,
+                    client_state,
+                    _COMPLETE_WITHOUT_PATH_GRACE_SECONDS,
+                )
+            return
+        _complete_without_path_since.pop(dj.id, None)
+        _mark_failed(
+            db,
+            dj,
+            f'{client_name} reported the download complete (state: {client_state}) but gave no save path '
+            f'after {_COMPLETE_WITHOUT_PATH_GRACE_SECONDS}s',
+        )
+        _fallback_to_encode(db, dj, library, profile)
         return
 
     if status.get('is_failed'):
@@ -6899,7 +6929,7 @@ def _find_qbt_torrent_for_release(dj: DownloadJob, torrents: list[dict]) -> dict
             return chosen
 
     token_sources = [str(dj.release_name or '')]
-    source_title, _source_year = _extract_source_title_and_year(dj.source_file_path)
+    source_title, source_year = _extract_source_title_and_year(dj.source_file_path)
     if source_title:
         token_sources.append(source_title)
 
@@ -6913,9 +6943,25 @@ def _find_qbt_torrent_for_release(dj: DownloadJob, torrents: list[dict]) -> dict
         if len(source_tokens) < 2:
             continue
         for torrent in torrents:
-            torrent_tokens = set(_title_tokens_for_matching(str(torrent.get('name') or '')))
-            if source_tokens.issubset(torrent_tokens):
-                token_matches.append(torrent)
+            torrent_name = str(torrent.get('name') or '')
+            ordered_tokens = _title_tokens_for_matching(torrent_name)
+            torrent_tokens = set(ordered_tokens)
+            if not source_tokens.issubset(torrent_tokens):
+                continue
+            # A sequel repeats the title words and adds its own before the
+            # year ("28 Years Later" 2025, "28 Years Later The Bone Temple"
+            # 2026). A release of the same film may be dated a year apart from
+            # the library, so the year alone does not rule a torrent out; a
+            # different year together with extra title words does.
+            torrent_years = _years_named(torrent_name)
+            if source_year is not None and torrent_years and source_year not in torrent_years:
+                year_at = next(
+                    (i for i, token in enumerate(ordered_tokens) if i and re.fullmatch(r'(?:19|20)\d{2}', token)),
+                    len(ordered_tokens),
+                )
+                if set(ordered_tokens[:year_at]) - source_tokens:
+                    continue
+            token_matches.append(torrent)
 
     if token_matches:
         chosen = max(token_matches, key=lambda t: (1 if _is_optimizarr_tagged(t) else 0, t.get('added_on', 0)))
@@ -7731,14 +7777,44 @@ def run_download_startup_recovery(db: Session) -> dict:
 # Recovery runs every 30 seconds while idle. A job whose only match is a
 # finished download of the wrong quality would be matched, refused and logged
 # on every pass, so a refusal is remembered until something it depended on
-# changes, or for an hour at most.
+# changes, or for an hour at most. A match that is still downloading is
+# remembered the same way, until it finishes.
 _RECOVERY_REFUSAL_SECONDS = 3600
 _recovery_refusals: dict[int, tuple[tuple, float]] = {}
 
 
+def _qbt_torrents_relevant_to_job(dj: DownloadJob, qbt_map: dict) -> frozenset:
+    """The torrents that could be this job's download, each with whether it has finished.
+
+    A refusal depends only on these. qBittorrent also holds everything other
+    apps added, and those coming and going must not reopen the question.
+    """
+    from app.services.download_client_service import _QBT_COMPLETE_STATES
+
+    stored_hash = str(dj.download_hash or '').lower()
+    release_key = _normalize_release_key(dj.release_name)
+    source_title, _source_year = _extract_source_title_and_year(dj.source_file_path)
+    title_tokens = set(_title_tokens_for_matching(source_title))
+    if not title_tokens and not release_key:
+        # Nothing to tell torrents apart by: every one of them counts.
+        return frozenset((torrent_hash, True) for torrent_hash in qbt_map)
+
+    relevant = set()
+    for torrent_hash, torrent in qbt_map.items():
+        name = str(torrent.get('name') or '')
+        if not (
+            torrent_hash == stored_hash
+            or (release_key and release_key in _normalize_release_key(name))
+            or (title_tokens and title_tokens.issubset(_title_tokens_for_matching(name)))
+        ):
+            continue
+        relevant.add((torrent_hash, torrent.get('state', '') in _QBT_COMPLETE_STATES))
+    return frozenset(relevant)
+
+
 def _recovery_refusal_signature(dj: DownloadJob, qbt_map: dict, qbt_completed_root: str | None) -> tuple:
     return (
-        frozenset(qbt_map),
+        _qbt_torrents_relevant_to_job(dj, qbt_map),
         str(dj.download_hash or ''),
         str(dj.release_name or ''),
         str(dj.status or ''),
@@ -7824,6 +7900,9 @@ def _import_completed_qbt_candidates(
 
         state = torrent_info.get('state', '')
         if state not in _QBT_COMPLETE_STATES:
+            # Still downloading. The signature changes when it finishes, so
+            # the job is looked at again then and not on every pass until then.
+            _recovery_refusals[dj.id] = (refusal_signature, time.monotonic())
             continue
 
         release_title = str(torrent_info.get('name') or dj.release_name or '')

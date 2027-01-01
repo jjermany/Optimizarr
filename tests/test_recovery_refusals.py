@@ -82,3 +82,31 @@ def test_a_refusal_is_forgotten_after_an_hour(caplog, monkeypatch):
         download_monitor_service._recovery_refusals[dj.id] = (signature, when - 3601)
         _run(db, dj, [_torrent()])
     assert len(_refusals(caplog)) == 2
+
+
+def test_an_unrelated_torrent_arriving_does_not_repeat_the_refusal(caplog):
+    caplog.set_level(logging.INFO)
+    with SessionLocal() as db:
+        dj = _setup(db)
+        _run(db, dj, [_torrent()])
+        unrelated = _torrent('Gladiator.II.2024.1080p.AMZN.WEB-DL.H.264-GRP.mkv', 'c' * 40)
+        _run(db, dj, [_torrent(), unrelated])
+    assert len(_refusals(caplog)) == 1
+    assert len([r for r in caplog.records if ' match: ' in r.getMessage()]) == 1
+
+
+def test_a_match_that_is_still_downloading_is_logged_once_then_imported_when_it_finishes(caplog, monkeypatch):
+    caplog.set_level(logging.INFO)
+    imported = []
+    monkeypatch.setattr(download_monitor_service, '_import_file', lambda _db, job, path, *_a, **_k: imported.append(path))
+    with SessionLocal() as db:
+        dj = _setup(db)
+        downloading = _torrent('28.Years.Later.2025.1080p.WEB-DL.H265-GRP', 'b' * 40)
+        downloading['state'] = 'downloading'
+        for _ in range(5):
+            assert _run(db, dj, [downloading]) == 0
+        assert len([r for r in caplog.records if ' match: ' in r.getMessage()]) == 1
+
+        finished = {**downloading, 'state': sorted(_QBT_COMPLETE_STATES)[0]}
+        assert _run(db, dj, [finished]) == 1
+    assert imported == ['/dl/x']

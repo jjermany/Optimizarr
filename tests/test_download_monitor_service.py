@@ -7089,3 +7089,90 @@ def test_import_file_completes_when_the_source_cannot_be_removed_afterwards(monk
 
         assert dj.status == DownloadJobStatus.complete.value
         assert Path(dj.imported_file_path).read_bytes() == b'downloaded-video'
+
+
+def _seed_sab_job_reported_complete_without_path(db, monkeypatch):
+    """A SABnzbd job whose history entry says Completed but has no folder yet."""
+    from app.services import download_monitor_service
+
+    db.query(DownloadJob).delete()
+    db.query(LibraryProfile).delete()
+    db.query(Library).delete()
+    db.commit()
+    download_monitor_service._complete_without_path_since.clear()
+
+    library = _seed_library_with_profile(db)
+    dj = DownloadJob(
+        library_id=library.id,
+        source_file_path='/media/The Gorge (2025).mkv',
+        release_name='The.Gorge.2025.1080p.WEB-DL',
+        download_hash='NZO_DONE',
+        client_type='sabnzbd',
+        status=DownloadJobStatus.downloading.value,
+    )
+    db.add(dj)
+    db.commit()
+    db.refresh(dj)
+
+    monkeypatch.setattr(download_client_service, 'set_sab_category_and_priority', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(download_client_service, 'get_download_status', lambda *_args: {
+        'progress_percent': 100,
+        'is_complete': True,
+        'is_stalled': False,
+        'sab_status': 'Completed',
+        'save_path': '',
+        'not_found': False,
+    })
+    fallbacks = []
+    monkeypatch.setattr(
+        download_monitor_service, '_fallback_to_encode', lambda _db, job, *_args: fallbacks.append(job.id)
+    )
+    return dj, fallbacks
+
+
+def test_check_download_progress_waits_when_complete_download_has_no_save_path_yet(monkeypatch):
+    with SessionLocal() as db:
+        dj, fallbacks = _seed_sab_job_reported_complete_without_path(db, monkeypatch)
+
+        _check_download_progress(db, dj, SimpleNamespace(enabled=False), SimpleNamespace(enabled=True))
+        db.refresh(dj)
+
+        assert dj.status == DownloadJobStatus.downloading.value
+        assert dj.error_message is None
+        assert fallbacks == []
+
+
+def test_check_download_progress_fails_naming_client_when_save_path_never_arrives(monkeypatch):
+    from app.services import download_monitor_service
+
+    with SessionLocal() as db:
+        dj, fallbacks = _seed_sab_job_reported_complete_without_path(db, monkeypatch)
+        qbt, sab = SimpleNamespace(enabled=False), SimpleNamespace(enabled=True)
+
+        _check_download_progress(db, dj, qbt, sab)
+        waited = download_monitor_service._COMPLETE_WITHOUT_PATH_GRACE_SECONDS + 1
+        download_monitor_service._complete_without_path_since[dj.id] -= waited
+        _check_download_progress(db, dj, qbt, sab)
+        db.refresh(dj)
+
+        assert dj.status == DownloadJobStatus.failed.value
+        assert 'SABnzbd' in dj.error_message
+        assert 'Completed' in dj.error_message
+        assert 'no save path' in dj.error_message
+        assert fallbacks == [dj.id]
+
+
+def test_find_qbt_torrent_for_release_ignores_same_titled_film_from_another_year():
+    from app.services.download_monitor_service import _find_qbt_torrent_for_release
+
+    dj = DownloadJob(
+        id=673,
+        source_file_path='/media/28 Years Later (2025) {imdb-tt10548174}/28 Years Later (2025) [Bluray-2160p].mp4',
+        release_name=None,
+        client_type='qbittorrent',
+    )
+    original = {'hash': 'aaa', 'name': '28.Years.Later.2025.REPACK.UHD.BluRay.2160p.x265-GROUP.mp4', 'added_on': 1}
+    sequel = {'hash': 'bbb', 'name': '28.Years.Later.The.Bone.Temple.2026.REPACK.UHD.BluRay.2160p.x265-GROUP.mp4', 'added_on': 2}
+
+    assert _find_qbt_torrent_for_release(dj, [original, sequel]) == original
+    assert _find_qbt_torrent_for_release(dj, [sequel]) is None
