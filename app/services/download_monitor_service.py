@@ -6173,8 +6173,22 @@ def _assess_download_for_import(
                 f"Actual video resolution is {actual_resolution}; expected the {target_resolution}p target box"
             )
 
+    # The job's release name says what was asked for, not what this payload is:
+    # recovery can hand over a download another app added. A sequel or remake
+    # repeats the title words, so the payload's own file or folder name has to
+    # give the film's year before it is imported without a person looking.
+    payload_gives_year = selected is None or not all(
+        _release_lacks_source_movie_year(name, dj.source_file_path)
+        for name in (selected['name'], Path(save_path).name)
+    )
+    if not payload_gives_year:
+        reasons.append(
+            "The download's own name does not give the film's year, so it cannot be told apart from a sequel or remake"
+        )
+
     high_confidence = bool(
         len(inspected) == 1
+        and payload_gives_year
         and release_matches
         and release_edition_matches
         and selected

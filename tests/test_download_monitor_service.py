@@ -7176,3 +7176,39 @@ def test_find_qbt_torrent_for_release_ignores_same_titled_film_from_another_year
 
     assert _find_qbt_torrent_for_release(dj, [original, sequel]) == original
     assert _find_qbt_torrent_for_release(dj, [sequel]) is None
+
+
+def test_import_assessment_holds_payload_whose_own_name_gives_no_year(monkeypatch, tmp_path):
+    # A borrowed download of the sequel: the job's own release name says 2025,
+    # but nothing about the payload itself does.
+    folder = tmp_path / '28.Years.Later.The.Bone.Temple.1080p.WEB-DL'
+    folder.mkdir()
+    (folder / '28.Years.Later.The.Bone.Temple.1080p.WEB-DL.mkv').write_bytes(b'video')
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
+    dj = DownloadJob(
+        source_file_path='/movies/28 Years Later (2025).mkv',
+        release_name='28.Years.Later.2025.1080p.WEB-DL',
+    )
+
+    selected, review = _assess_download_for_import(dj, str(folder), _profile(DownloadQualityProfileEnum.web_dl))
+
+    assert selected is None
+    assert any('year' in reason for reason in review['reasons'])
+    assert review['definitive_mismatch'] is False
+
+
+def test_import_assessment_accepts_yearless_file_inside_a_folder_that_gives_the_year(monkeypatch, tmp_path):
+    folder = tmp_path / 'When.Harry.Met.Sally.1989.1080p.WEB-DL'
+    folder.mkdir()
+    video = folder / 'When.Harry.Met.Sally.1080p.WEB-DL.mkv'
+    video.write_bytes(b'video')
+    monkeypatch.setattr('app.services.download_monitor_service.probe_video_height', lambda _path: 1080)
+    dj = DownloadJob(
+        source_file_path='/movies/When Harry Met Sally (1989).mkv',
+        release_name='When.Harry.Met.Sally.1989.1080p.WEB-DL',
+    )
+
+    selected, review = _assess_download_for_import(dj, str(folder), _profile(DownloadQualityProfileEnum.web_dl))
+
+    assert selected == video
+    assert review['reasons'] == []
