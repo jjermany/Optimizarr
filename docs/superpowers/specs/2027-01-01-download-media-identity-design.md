@@ -6,16 +6,16 @@ Optimizarr should decide once what counts as the same film or episode. Search, c
 
 ## Where the paths disagree
 
-Local probes against this revision used real matching functions and synthetic client responses. The original 15-row audit was unavailable. These examples identify which function to exercise when recording the full baseline.
+The supplied read-only audit covers the 8,039-line monitor at this baseline. The [implementation plan](../plans/2027-01-01-download-media-identity.md) maps D1–D15 to regression cases and distinguishes executed checks from code inspection and inference. Local probes confirmed the following examples.
 
 | Request and candidate | Observed behavior |
 | --- | --- |
 | Toy Story (1995) and `Toy.Story.4.2019` | The qBittorrent finder accepts it. The search title check rejects it. |
 | Animal Farm (2026) and `Animal.Farm.2025` | Same disagreement. The finder can accept larger gaps too. An existing recovery test expects this adoption with import mocked. |
-| Fallout (2024) S01E06 and `Fallout.S01E06.1080p.WEB` | Title passes. The score is 73 against a torrent minimum of 75. Without the series year the score reaches 75. |
+| Fallout S01E06 and `Fallout.S01E06.1080p.WEB` | With “The Trap” in the source filename the score is 40 without the series year and 73 with (2024). Both fall below 75. Omitting both the year and episode title scores 75. |
 | Dune Part Two (2024) and queued `Dune` | SABnzbd release lookup returns the shorter item's NZO ID. |
 
-Code inspection also found bare-title substring checks in completed folders and three SAB history loops, single-word hash recovery and an unchecked sole recent torrent. A fix in one finder leaves these other entry points open.
+Code inspection also found bare-title substring checks in completed folders and three SAB history loops, single-word hash recovery and an unchecked sole recent torrent. Startup and post-scan history recovery can select downloading jobs. A matching title alone must never replace a live binding. Verify that the current item is absent or terminal before replacement. If the client is unreadable, defer.
 
 ## Contract
 
@@ -63,7 +63,7 @@ At import, evaluate the selected release when present and the actual payload ind
 
 1. Capture current decisions separately from the desired cases, including both reported live bugs.
 2. Build and test the pure comparator without changing runtime behavior.
-3. Protect completed folders, SAB history and weak hash recovery first.
+3. Protect completed folders, SAB history, active bindings and weak hash recovery first.
 4. Migrate the finder, client paths, search and import in independently tested increments.
 5. Remove redundant parsing and decision code after checking remaining callers and patch targets.
 

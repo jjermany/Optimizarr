@@ -11,6 +11,8 @@ $downloads = @(
   'tests/test_download_monitor_service.py',
   'tests/test_download_client_service.py',
   'tests/test_download_client_actions.py',
+  'tests/test_direct_submit.py',
+  'tests/test_recovery_refusals.py',
   'tests/test_download_ownership.py'
 )
 & $python -m pytest -q @downloads
@@ -20,30 +22,38 @@ Record unrelated failures before editing. For each task run the focused tests fi
 
 ## 1. Characterize the existing decisions
 
-- [ ] Create `tests/test_download_identity_paths.py` and a shared data file `tests/fixtures/download_identity.json`. Each row has an ID, full source path, candidate, optional payload folder, expected verdict and reason. Expand shorthand below into realistic paths and suffixes. These are reconstructed cases. If the original 15 audit inputs become available, reconcile by input and add any missing cases.
+- [ ] Create `tests/test_download_identity_paths.py` and shared data in `tests/fixtures/download_identity.json`. Give each variant a unique ID under its audit number, full source path, job release name or explicit absence, candidate, optional folder, expected verdict and reason. Preserve sparse names and parent folders. D12 checks a boundary and D15 describes several routes. Neither was a single name pair.
 
-| ID | Source | Candidate | Target |
+### Audit crosswalk at eaed65e
+
+The observations below come from the supplied audit. Unmarked observations were run with real helpers and stubbed clients. “Read” means code inspection and “inferred” means an untested consequence. A key hit alone does not demonstrate an import. Targets refer to the proposed comparison.
+
+| ID | Inputs | Audit observation | Target |
 | --- | --- | --- | --- |
-| exact | Animal Farm (2026) | Animal.Farm.2026 | MATCH |
-| earlier | Animal Farm (2026) | Animal.Farm.2025 | YEAR_MISMATCH |
-| later | Animal Farm (2026) | Animal.Farm.2027 | YEAR_MISMATCH |
-| missing | Animal Farm (2026) | Animal.Farm.1080p.WEB | MISSING_YEAR |
-| subtitle | 28 Years Later (2025) | 28.Years.Later.The.Bone.Temple.2026 | TITLE_MISMATCH |
-| number | Toy Story (1995) | Toy.Story.4.2019 | TITLE_MISMATCH |
-| same-year-number | Toy Story (1995) | Toy.Story.4.1995 | TITLE_MISMATCH |
-| word | Toy Story (1995) | Story.of.Your.Life.1995 | TITLE_MISMATCH |
-| sole-recent | Toy Story (1995) | Heat.1995 | TITLE_MISMATCH |
-| prefix | Dune Part Two (2024) | Dune | TITLE_MISMATCH |
-| episode | Fallout (2024) - S01E06 | Fallout.S01E06.1080p.WEB | MATCH |
-| episode-undated | Fallout - S01E06 | Fallout.S01E06.1080p.WEB | MATCH |
-| next | Fallout (2024) - S01E06 | Fallout.S01E07.1080p.WEB | EPISODE_MISMATCH |
-| accented | Amélie (2001) | Amelie.2001 | MATCH |
-| unreadable | Toy Story (1995) | empty name | UNREADABLE_TITLE |
+| D1 | Animal Farm (2026), release `Animal Farm 1080p`, candidate `Animal.Farm.2025.1080p` | Finder and root/history keys accept. Relevance, client item, SAB queue, NZO lookup and assessment reject. Score 65. qBit retry inferred from code. | YEAR_MISMATCH |
+| D2 | 28 Years Later (2025) / `28.Years.Later.The.Bone.Temple.2026`. Also Ghosts 2019/2021 S01E01, Metropolis 1927/2010 and Toy Story 1995/4 (2019) | Bare root and history keys accept all. Finder, relevance and key matchers reject Bone Temple. | TITLE_MISMATCH for sequels, YEAR_MISMATCH for remakes |
+| D3 | Toy Story (1995) / `Toy.Story.4.2019` | Finder accepts after dropping 4. Relevance rejects. | TITLE_MISMATCH |
+| D4 | D2 Bone Temple without year and `Toy.Story.2.1080p`. Also `Toy.Story.2.1995` | Yearless sequels pass relevance (73) and finder, fail client matching and get held at import. Same-year sequel gets high confidence. | TITLE_MISMATCH for all |
+| D5 | `It (2017)/It.mkv` vs Split.2016 and Up.mkv vs Supergirl.2016. Repeat with dated stems for It vs Split.2016 and It.Follows.2014, Up vs Upgrade | Finder accepts the short stems. Root/history keys accept the dated-stem examples while finder and relevance reject. | TITLE_MISMATCH |
+| D6 | Toy Story (1995) / `Story.of.Your.Life.2016` | Hash fallback returns the unrelated item. Other refusals inferred. | TITLE_MISMATCH |
+| D7 | `Dune.Part.Two.2024.1080p` / SAB slot `Dune` | Reverse substring returns an NZO ID. Pre-submit borrowing follows by inspection. | TITLE_MISMATCH |
+| D8 | Amélie (2001) / Amelie.2001 | Relevance and assessment accept. Finder, root, SAB history, client item and SAB queue reject. | MATCH |
+| D9 | Star Wars Rogue One / Rogue.One.A.Star.Wars.Story.2016 | Relevance and finder accept. Keys, client item and root reject. Rescue by correct release name inferred. | TITLE_MISMATCH under ordered words. Test with and without the release name. Document lost alias coverage. |
+| D10 | Wonder Woman 1984 (2020) / Wonder.Woman.1984.2020, no release name | Relevance and finder accept. Client item and SAB queue use 1984 as year and reject. | MATCH with year 2020 |
+| D11 | Ghosts (2019) S01E01 / Ghosts.S01E01 and Ghosts.2021.S01E01 | Client item and relevance accept undated show, finder rejects. Missed remake in stored-ID guard inferred. | MATCH without series year, YEAR_MISMATCH for 2021 |
+| D12 | Show - 1x02 / Show.S01E02 | Job key absent for NxNN, TV release key works. Cross-path dedupe limitation inferred. | MATCH in download comparator. Characterize job dedupe separately without changing it. |
+| D13 | `Fallout - S01E06 - The Trap.mkv` and `Fallout (2024) - S01E06 - The Trap.mkv` / `Fallout.S01E06.1080p.WEB` | Relevance passes, scores 40 and 73. Torrent veto follows by inspection. | MATCH for both |
+| D14 | Брат 2 (2000) / Такси.2.2000 | Finder accepts via ASCII key 22000. Client item and relevance reject. | TITLE_MISMATCH |
+| D15 | Read only. Construct a standard movie versus a different explicit cut and reverse the pair. | Finder, SAB queue, adoption and assessment check edition. Exact-name recovery, stored hash and client-item helper lack that check. | Extra or conflicting cut gives EDITION_MISMATCH. Missing required cut gives MISSING_EDITION. |
+
+### Additional controls and baseline capture
+
+- [ ] Keep Animal Farm 2026 exact, 2027 and yearless controls. Add Toy.Story.4.1995, Story.of.Your.Life.1995, sole recent Heat.1995 with no release name, empty name, and Fallout S01E06 without year or episode title (75) plus wrong S01E07. Exercise both S01E02 and 1x02 against a movie source.
 
 - [ ] Add rows for every other reason, including TV/movie crossover, wrong series year, wrong season, missing episode, packs, multi-episode, Roman sequels, short and repeated words, non-Latin titles, numeric titles, remasters, undated movies, ambiguous dates, contractions, dotted acronyms, edition aliases, omitted and extra cuts. Include yearless files with matching and conflicting parents.
 - [ ] In the path tests, parameterize adapters over the same data. Capture actual search eligibility and score, qBit finder and fallback, completed folder, each SAB history loop, queue and release lookup, stored-ID progress and import assessment. For name-only adapters record the evidence actually supplied. Use a missing release name and a single recent torrent for the sole-recent branch. Mock only I/O and stop before submission, import or client mutation.
 - [ ] Record results by ID and path in a separate historical Markdown matrix beside this plan with the baseline commit and fixture assumptions. Distinguish skip, adopt, review and retry. Mark unreachable paths with a reason. Never encode historical mistakes as permanent expected verdicts. Keep passing controls and use strict expected failures for confirmed disagreements until their migration.
-- [ ] Verify the 73/75 Fallout distinction and Dune false hit in both queue and history. Confirm a broken SAB response returns None. Run `& $python -m pytest -q -rxX tests/test_download_identity_paths.py` and review each expected failure.
+- [ ] Verify all three Fallout scores (40, 73, 75) and Dune false hit in both queue and history. Confirm a broken SAB response returns None. Run `& $python -m pytest -q -rxX tests/test_download_identity_paths.py` and review each expected failure.
 
 ## 2. Implement the comparator in isolation
 
@@ -53,6 +63,8 @@ Record unrelated failures before editing. For each task run the focused tests fi
 - [ ] Run `& $python -m pytest -q tests/test_media_identity.py tests/test_release_matching_safety.py`. No production call sites change in this commit.
 
 ## 3. Close borrowing shortcuts
+
+- [ ] Exercise startup and post-scan recovery with a downloading job and a different completed SAB history ID. Preserve a live binding even for the same media. Defer if the client cannot be read. Test confirmed missing and terminal items separately. Assert no repointing, cleanup or retry on an uncertain snapshot.
 
 - [ ] In monitor, gate `_find_completed_download_match`, `recover_completed_artifact_for_source`, `_recover_sab_completed_for_waiting_queue_jobs` and `_recover_sab_completed_for_existing_download_jobs` on MATCH. Replace substring acceptance with comparison before selecting or consuming an item. Keep profile and video checks. Test a sequel first, correct item second, and no correct item.
 - [ ] Gate every return from `_recover_qbt_hash_for_job`, including the delegated finder. Delete single-word scoring. In `_check_download_progress` require MATCH for any new name-based or recent binding. Test the single unrelated recent item without a release name. Preserve waiting and timeout behavior.
