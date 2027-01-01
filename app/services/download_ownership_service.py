@@ -1,14 +1,14 @@
 """Who owns a download-client item.
 
 Everything that tags, recategorizes, strikes or deletes a torrent or NZB must
-ask this module first. A configurable category is never proof of ownership:
+ask this module first. A category alone is insufficient outside a pending submission:
 setting the category to ``radarr`` must not turn Radarr's downloads into ours.
 
 An item is ours when either
 
 * Optimizarr added it to the client itself, which is recorded in
-  ``download_client_items`` (a torrent is recognized by the one-time tag its
-  add carried, an NZB by the id SABnzbd returned for the upload), or
+  ``download_client_items`` (a torrent is confirmed by its previously absent hash and
+  exclusive category, an NZB by the id SABnzbd returned for the upload), or
 * it predates that table and matches the narrow legacy rule:
   - qBittorrent: tagged ``optimizarr`` AND its category is ``optimizarr`` or
     the category Prowlarr's qBittorrent client uses (only ``optimizarr`` when

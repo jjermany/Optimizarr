@@ -349,9 +349,7 @@ _LIMIT_UNKNOWN = 'unknown'
 # qBittorrent — adding torrents
 # ─────────────────────────────────────────────────────────────────────────────
 
-# torrents/add takes "tags" since Web API 2.6.2 (qBittorrent 4.3.2). An older
-# qBittorrent ignores them, so the one-time tag that proves which torrent is
-# ours would never arrive.
+# Minimum supported Web API version, including legacy submission recovery.
 QBT_MIN_WEBAPI_VERSION = (2, 6, 2)
 QBT_TOO_OLD_MESSAGE = 'qBittorrent is too old; update to 4.3.2 or newer'
 
@@ -406,7 +404,6 @@ def add_qbt_torrent(
     s: QBittorrentSettings,
     *,
     category: str,
-    one_time_tag: str,
     torrent_file: bytes | None = None,
     magnet: str | None = None,
     ratio_limit: float | None = None,
@@ -414,16 +411,16 @@ def add_qbt_torrent(
 ) -> str:
     """Add a torrent file or magnet link to qBittorrent in Optimizarr's category.
 
-    The only tag is a temporary receipt removed after confirmation. No save
+    No tags are sent. No save
     path, Automatic Torrent Management mode or stopped state is sent, so
     qBittorrent's own settings and the category decide those. Share limits are
     sent only when given, so qBittorrent's global limits apply otherwise.
 
     The answer is not interpreted ("Ok.", "Fails.", HTTP 409 and JSON all occur
-    depending on the version): callers look the torrent up by ``one_time_tag``.
+    depending on the version): callers confirm the torrent by hash and category.
     Returns ADD_NOT_SENT, ADD_ANSWERED or ADD_UNKNOWN.
     """
-    if not is_qbt_one_time_tag(one_time_tag) or bool(torrent_file) == bool(magnet):
+    if bool(torrent_file) == bool(magnet):
         return ADD_NOT_SENT
     try:
         client = _qbt_session(s)
@@ -433,7 +430,7 @@ def add_qbt_torrent(
         logger.warning('qBittorrent could not be prepared for an add: %s', type(exc).__name__)
         return ADD_NOT_SENT
 
-    data: dict[str, str] = {'category': category, 'tags': one_time_tag}
+    data: dict[str, str] = {'category': category}
     if ratio_limit is not None:
         data['ratioLimit'] = _format_limit(ratio_limit)
     if seeding_time_limit is not None:

@@ -252,7 +252,7 @@ class FakeQbittorrent:
     def post(self, path, data=None, files=None, timeout=None):
         data = dict(data or {})
         if path == '/api/v2/torrents/createTags':
-            self.known_tags.update(data['tags'].split(','))
+            self.known_tags.update(list(filter(None, data.get('tags', '').split(','))))
             return _Response(text='')
         if path == '/api/v2/torrents/createCategory':
             if data['category'] in self.categories:
@@ -266,9 +266,9 @@ class FakeQbittorrent:
         targets = [t for t in self.torrents if t['hash'] in hashes]
         if path == '/api/v2/torrents/removeTags':
             for torrent in targets:
-                torrent['tags'] = [tag for tag in torrent['tags'] if tag not in data['tags'].split(',')]
+                torrent['tags'] = [tag for tag in torrent['tags'] if tag not in list(filter(None, data.get('tags', '').split(',')))]
         elif path == '/api/v2/torrents/deleteTags':
-            gone = set(data['tags'].split(','))
+            gone = set(list(filter(None, data.get('tags', '').split(','))))
             self.known_tags -= gone
             for torrent in self.torrents:
                 torrent['tags'] = [tag for tag in torrent['tags'] if tag not in gone]
@@ -280,7 +280,7 @@ class FakeQbittorrent:
                 torrent['seeding_time_limit'] = int(data['seedingTimeLimit'])
         elif path == '/api/v2/torrents/addTags':
             for torrent in targets:
-                torrent['tags'] = [*torrent['tags'], *[t for t in data['tags'].split(',') if t not in torrent['tags']]]
+                torrent['tags'] = [*torrent['tags'], *[t for t in list(filter(None, data.get('tags', '').split(','))) if t not in torrent['tags']]]
         elif path == '/api/v2/torrents/delete':
             if self.fail_delete:
                 return _Response(500, 'Internal Server Error')
@@ -304,9 +304,9 @@ class FakeQbittorrent:
         duplicate = any(t['hash'] == ids['hash'] for t in [*self.torrents, *self._hidden])
         created = self.accept and not duplicate
         if created:
-            self.known_tags.update(data['tags'].split(','))
+            self.known_tags.update(list(filter(None, data.get('tags', '').split(','))))
             torrent = {
-                **ids, 'name': self.name, 'tags': data['tags'].split(','), 'category': data['category'],
+                **ids, 'name': self.name, 'tags': list(filter(None, data.get('tags', '').split(','))), 'category': data['category'],
                 'added_on': time.time(), 'state': 'downloading', 'progress': 0.0,
                 'ratio_limit': -2 if self.ignore_limits_on_add else float(data.get('ratioLimit', -2)),
                 'seeding_time_limit': -2 if self.ignore_limits_on_add else int(data.get('seedingTimeLimit', -2)),
@@ -661,18 +661,17 @@ def _submit_torrent(monkeypatch, fake, *, fetched=None, qbt=None, indexers='defa
     return db, dj, fetch_calls
 
 
-def test_add_sends_category_and_only_a_temporary_tag(monkeypatch):
+def test_add_sends_category_without_tags(monkeypatch):
     fake = FakeQbittorrent(monkeypatch)
     db, dj, _calls = _submit_torrent(monkeypatch, fake, qbt=_qbt(category='opt-movies'))
 
     fields = _add_fields(fake)
-    tags = fields['tags'].split(',')
     assert fields['category'] == 'opt-movies'
-    assert len(tags) == 1 and download_client_service.is_qbt_one_time_tag(tags[0])
+    assert 'tags' not in fields
     assert 'optimizarr' not in fake.known_tags
     assert 'opt-movies' in fake.categories                     # created because it was missing
     # No save path, Automatic Torrent Management or stopped state is sent.
-    assert set(fields) == {'category', 'tags'}
+    assert set(fields) == {'category'}
     assert fake.adds[0]['files']['torrents'][1].startswith(b'd')
     db.close()
 
@@ -687,10 +686,10 @@ def test_added_torrent_is_owned_even_when_its_name_differs_from_the_title(monkey
     assert dj.release_name == TITLE and dj.indexer_id == 1 and dj.indexer_name == 'Idx1'
     assert dj.pending_submission is None
     assert _owned(db, hashes['v1']).category == 'opt-movies'
-    # The one-time tag is gone from the torrent and from qBittorrent's tag list.
+    # No tags were applied or removed.
     assert fake.torrents[0]['tags'] == []
     assert fake.one_time_tags() == []
-    assert [name for name, _data in fake.changes] == ['removeTags', 'deleteTags']
+    assert fake.changes == []
     db.close()
 
 
@@ -707,14 +706,15 @@ def test_magnet_link_is_added_and_owned(monkeypatch):
     db.close()
 
 
-def test_hash_already_in_qbittorrent_is_borrowed_and_left_untouched(monkeypatch):
+@pytest.mark.parametrize("category", ["radarr", "optimizarr"])
+def test_hash_already_in_qbittorrent_is_borrowed_and_left_untouched(monkeypatch, category):
     fetched, hashes = _fetched_torrent()
     existing = {
-        'hash': hashes['v1'], 'name': TITLE, 'tags': ['radarr'], 'category': 'radarr',
+        'hash': hashes['v1'], 'name': TITLE, 'tags': ['radarr'], 'category': category,
         'added_on': 500, 'state': 'downloading', 'progress': 0.4,
     }
     fake = FakeQbittorrent(monkeypatch, [existing])
-    db, dj, _calls = _submit_torrent(monkeypatch, fake, fetched=fetched, qbt=_qbt(category='radarr'))
+    db, dj, _calls = _submit_torrent(monkeypatch, fake, fetched=fetched, qbt=_qbt(category='optimizarr'))
 
     assert fake.adds == [] and fake.changes == []
     assert fake.torrents == [existing]
@@ -859,7 +859,7 @@ def test_one_time_tag_helpers_refuse_other_tags(monkeypatch):
         assert download_client_service.clear_qbt_one_time_tag(_qbt(), tag, HASH_OTHER) is False
     assert fake.changes == []
     assert download_client_service.add_qbt_torrent(
-        _qbt(), category='optimizarr', one_time_tag='optimizarr', torrent_file=b'd4:infodee',
+        _qbt(), category='optimizarr', torrent_file=None,
     ) == download_client_service.ADD_NOT_SENT
     assert fake.adds == []
 
@@ -1272,7 +1272,8 @@ def test_qbt_restart_between_submit_and_record_gives_exactly_one_owned_download(
     with SessionLocal() as db:
         dj = db.get(DownloadJob, job_id)
         assert dj.status == DownloadJobStatus.searching.value and dj.download_hash is None
-        assert json.loads(dj.pending_submission)['token'] in fake.torrents[0]['tags']
+        assert 'token' not in json.loads(dj.pending_submission)
+        assert fake.torrents[0]['tags'] == []
         assert db.query(DownloadClientItem).count() == 0
 
         _do_search(db, dj, PROWLARR, _qbt(), _sab(enabled=False))
@@ -1427,7 +1428,7 @@ def test_pending_submission_is_saved_before_the_request_is_made(monkeypatch):
 
     pending = seen['pending']
     assert pending['state'] == 'submitting' and pending['client'] == 'qbittorrent'
-    assert pending['token'] == _add_fields(fake)['tags']
+    assert 'token' not in pending and 'tags' not in _add_fields(fake)
     assert pending['release'] == {'title': TITLE, 'key': KEY, 'indexer_id': 1, 'indexer_name': 'Idx1'}
     assert pending['category'] == 'opt-movies' and pending['hashes'] == [hashes['v1']]
     assert SECRET not in json.dumps(pending) and 'download' not in json.dumps(pending).lower()
@@ -2070,11 +2071,12 @@ def _quiet_routes(monkeypatch):
 
 
 @pytest.mark.parametrize('deletion', _DELETIONS)
+@pytest.mark.parametrize('legacy_tag', [True, False])
 def test_qbt_download_of_a_deleted_job_is_still_recorded_as_ours_and_left_in_the_client(
-    monkeypatch, _quiet_routes, deletion,
+    monkeypatch, _quiet_routes, deletion, legacy_tag,
 ):
-    token = download_client_service.new_qbt_one_time_tag()
-    fake = FakeQbittorrent(monkeypatch, [_our_torrent(token)])
+    token = download_client_service.new_qbt_one_time_tag() if legacy_tag else None
+    fake = FakeQbittorrent(monkeypatch, [_our_torrent(token, tags=["optimizarr", token] if legacy_tag else [])])
     fake.hidden_for_lookups = 0
     _monitor_settings(monkeypatch)
 
@@ -2093,18 +2095,19 @@ def test_qbt_download_of_a_deleted_job_is_still_recorded_as_ours_and_left_in_the
         db.commit()
         _settle(db)
 
-        assert _owned(db, 'a' * 40) is not None            # found by its one-time tag: ours
+        assert _owned(db, 'a' * 40) is not None            # confirmed by the original submission evidence
         assert _parked_rows(db) == []
     assert [t['hash'] for t in fake.torrents] == ['a' * 40]  # a deleted job's download stays in the client
     assert fake.one_time_tags() == [] and fake.adds == []
 
 
 @pytest.mark.parametrize('reset', _RESETS)
+@pytest.mark.parametrize('legacy_tag', [True, False])
 def test_qbt_download_of_a_reset_job_is_recorded_and_then_removed_like_a_tracked_one(
-    monkeypatch, _quiet_routes, reset,
+    monkeypatch, _quiet_routes, reset, legacy_tag,
 ):
-    token = download_client_service.new_qbt_one_time_tag()
-    fake = FakeQbittorrent(monkeypatch, [_our_torrent(token)])
+    token = download_client_service.new_qbt_one_time_tag() if legacy_tag else None
+    fake = FakeQbittorrent(monkeypatch, [_our_torrent(token, tags=["optimizarr", token] if legacy_tag else [])])
     _monitor_settings(monkeypatch)
     monkeypatch.setattr(prowlarr_service, 'get_or_create_prowlarr_settings', lambda _db: SimpleNamespace(enabled=False))
 

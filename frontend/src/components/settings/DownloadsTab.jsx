@@ -44,7 +44,7 @@ export default function DownloadsTab({ form }) {
         <SettingsSection title="Torrent Client: qBittorrent" saveLabel="Save qBittorrent" section={form.section('qbittorrent')}>
           <ToggleField
             label="Enable qBittorrent"
-            hint={'Used for torrent releases from Prowlarr. New torrents use the category below. Optimizarr removes its temporary tag after confirming the download. They seed under qBittorrent\'s own rules after import. Needs qBittorrent 4.3.2 or newer.'}
+            hint={'Used for torrent releases from Prowlarr. New torrents use the category below. Reserve it exclusively for Optimizarr. They seed under qBittorrent\'s own rules after import. Needs qBittorrent 4.3.2 or newer.'}
             {...qbt.bind('enabled')}
           />
           <FieldGrid>

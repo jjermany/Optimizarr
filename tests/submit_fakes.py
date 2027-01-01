@@ -68,7 +68,11 @@ class SubmitFakes:
         self._next_id: dict[str, str] = {}
         monkeypatch.setattr(release_fetch_service, 'fetch_release', self._fetch)
         monkeypatch.setattr(download_client_service, 'add_qbt_torrent', self._add_qbt)
-        monkeypatch.setattr(download_client_service, 'find_qbt_torrents_by_tag', self._by_tag)
+        previous_list = download_client_service.list_qbt_torrents
+        def list_with_added(settings):
+            existing = previous_list(settings)
+            return None if existing is None else [*existing, *self.added_torrents.values()]
+        monkeypatch.setattr(download_client_service, 'list_qbt_torrents', list_with_added)
         monkeypatch.setattr(download_client_service, 'clear_qbt_one_time_tag', self._clear_tag)
         monkeypatch.setattr(download_client_service, 'ensure_qbt_share_limits', self._ensure_limits)
         monkeypatch.setattr(download_client_service, 'add_sab_nzb', self._add_sab)
@@ -88,10 +92,10 @@ class SubmitFakes:
     def _add_qbt(self, _settings, **kwargs):
         self.qbt_adds.append(kwargs)
         torrent_hash = self._next_id.get('torrent', '')
-        self.added_torrents[kwargs['one_time_tag']] = {
+        self.added_torrents[torrent_hash] = {
             'hash': torrent_hash,
             'name': self.torrent_name or 'added by optimizarr',
-            'tags': kwargs['one_time_tag'],
+            'tags': '',
             'category': kwargs['category'],
             'added_on': 1,
             'state': 'downloading',

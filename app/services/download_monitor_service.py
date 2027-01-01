@@ -3236,9 +3236,8 @@ def _do_search(db: Session, dj: DownloadJob, prowlarr, qbt, sab) -> None:
     # what the client already holds.
     qbt_ready, sab_ready = _readable_download_clients(qbt, sab)
     excluded_for_job = _load_excluded_protocols(dj)
-    # A qBittorrent that ignores tags sent with a new torrent cannot be used:
-    # the one-time tag is what proves a torrent is ours. Nothing is fetched or
-    # added through it. A version that cannot be read is an unreachable client.
+    # Keep the supported qBittorrent version floor. An unreadable version
+    # is treated as an unreachable client.
     qbt_too_old = False
     if qbt_ready:
         api_version = download_client_service.get_qbt_webapi_version(qbt)
@@ -3694,10 +3693,9 @@ def _drop_parked_submission(db: Session, row: DownloadOpenSubmission) -> None:
 def _settle_parked_submission(db: Session, row: DownloadOpenSubmission, qbt, sab) -> bool:
     """Find out what became of a parked add. Returns True once its record is gone.
 
-    The matching is the same as for a job's own submission: the torrent with
-    the one-time tag, or the one new SABnzbd job with the release's name in
-    our category. What is found is recorded as ours and then treated as the
-    action that parked it treats a tracked download. Nothing happens while the
+    The matching is the same as for a job's own submission: the new torrent
+    hash in our category, a legacy receipt tag, or the new SABnzbd job.
+    Record ownership before applying the parked action. Nothing happens while the
     client cannot be read; a torrent another app holds is never touched; when
     several SABnzbd jobs match, none is.
     """
@@ -3730,34 +3728,24 @@ def _settle_parked_submission(db: Session, row: DownloadOpenSubmission, qbt, sab
                 return True
             found = list(matches)
         else:
-            token = str(pending.get('token') or '')
-            tagged = download_client_service.find_qbt_torrents_by_tag(qbt, token)
-            if tagged is None:
+            owned, present = _find_pending_qbt_torrents(qbt, pending)
+            if owned is None:
                 _note_client_unreadable(ownership.QBITTORRENT)
                 return False
-            if not tagged:
-                all_torrents = download_client_service.list_qbt_torrents(qbt)
-                if all_torrents is None:
-                    _note_client_unreadable(ownership.QBITTORRENT)
-                    return False
-                present = _qbt_torrent_with_any_hash(all_torrents, pending.get('hashes'))
-                if present is not None and token and token in download_client_service.qbt_torrent_tags(present):
-                    # It showed up between the two looks, with our tag: ours.
-                    tagged = [present]
-                elif present is not None:
-                    # In qBittorrent without our one-time tag: another app's torrent. Left alone.
-                    download_client_service.clear_qbt_one_time_tag(qbt, token)
-                    _drop_parked_submission(db, row)
-                    return True
+            if not owned and present is not None:
+                if pending.get('token'):
+                    download_client_service.clear_qbt_one_time_tag(qbt, pending['token'])
+                _drop_parked_submission(db, row)
+                return True
             found = [
                 ownership.normalize_client_id(ownership.QBITTORRENT, torrent.get('hash'))
-                for torrent in tagged if str(torrent.get('hash') or '').strip()
+                for torrent in owned
             ]
         if not found:
             expired, changed = _pending_wait_is_over(pending)
             if expired:
                 # The client was readable, without the download, for the normal wait: that add never happened.
-                if not is_sab:
+                if not is_sab and pending.get('token'):
                     download_client_service.clear_qbt_one_time_tag(qbt, str(pending.get('token') or ''))
                 _drop_parked_submission(db, row)
                 return True
@@ -3782,7 +3770,8 @@ def _settle_parked_submission(db: Session, row: DownloadOpenSubmission, qbt, sab
         token = str(pending.get('token') or '')
         limits = pending.get('limits') if isinstance(pending.get('limits'), dict) else {}
         for torrent_hash in found:
-            download_client_service.clear_qbt_one_time_tag(qbt, token, torrent_hash)
+            if token:
+                download_client_service.clear_qbt_one_time_tag(qbt, token, torrent_hash)
             download_client_service.ensure_qbt_share_limits(
                 qbt, torrent_hash,
                 ratio_limit=limits.get('ratio_limit'), seeding_time_limit=limits.get('seeding_time_limit'),
@@ -4029,17 +4018,20 @@ def _submit_torrent_release(
     )
     if fetched is None:
         return
+    existing_torrents = download_client_service.list_qbt_torrents(qbt)
+    if existing_torrents is None:
+        _note_client_unreadable(ownership.QBITTORRENT)
+        _wait_for_unreachable_client(db, dj, 'qBittorrent')
+        return
     existing_torrent = _qbt_torrent_with_any_hash(existing_torrents, fetched.hashes)
     if existing_torrent is not None and str(existing_torrent.get('hash') or '').strip():
         _borrow_existing_qbt_torrent(db, dj, qbt, existing_torrent, release_meta)
         return
 
     category = download_client_service.configured_category(qbt)
-    token = download_client_service.new_qbt_one_time_tag()
     pending = {
         'state': _PENDING_SUBMITTING,
         'client': ownership.QBITTORRENT,
-        'token': token,
         'category': category,
         'hashes': sorted(fetched.hashes),
         'limits': limits,
@@ -4052,7 +4044,6 @@ def _submit_torrent_release(
     outcome = download_client_service.add_qbt_torrent(
         qbt,
         category=category,
-        one_time_tag=token,
         torrent_file=fetched.content if fetched.kind == release_fetch_service.TORRENT else None,
         magnet=fetched.magnet if fetched.kind == release_fetch_service.MAGNET else None,
         ratio_limit=limits.get('ratio_limit'),
@@ -4076,40 +4067,53 @@ def _submit_torrent_release(
     _resolve_pending_qbt_submission(db, dj, library, profile, qbt, pending, final=True)
 
 
+def _find_pending_qbt_torrents(qbt, pending: dict) -> tuple[list[dict] | None, dict | None]:
+    """Confirm a new hash in the exclusive recorded category, or a legacy receipt tag."""
+    token = str(pending.get('token') or '')
+    if token:
+        tagged = download_client_service.find_qbt_torrents_by_tag(qbt, token)
+        if tagged is None:
+            return None, None
+        owned = [item for item in tagged if item.get('hash')]
+        if owned:
+            return owned, None
+    torrents = download_client_service.list_qbt_torrents(qbt)
+    if torrents is None:
+        return None, None
+    present = _qbt_torrent_with_any_hash(torrents, pending.get('hashes'))
+    if present is None or not present.get('hash'):
+        return [], None
+    category = str(pending.get('category') or '')
+    if token:
+        owned = token in download_client_service.qbt_torrent_tags(present)
+    else:
+        owned = bool(category and present.get('category') == category)
+    return ([present], present) if owned else ([], present)
+
+
 def _resolve_pending_qbt_submission(
     db: Session, dj: DownloadJob, library: Library, profile: LibraryProfile, qbt, pending: dict, *, final: bool,
 ) -> bool:
     """Find out what became of a torrent add. Returns True when it is settled.
 
-    The torrent carrying the one-time tag is ours. When there is none but the
-    torrent itself is in qBittorrent, another app added it first and it is
-    borrowed. Only when qBittorrent can be read, shows neither, and has had
-    time to, does the add count as failed. While qBittorrent cannot be read
+    A newly present hash in the saved category belongs to Optimizarr.
+    A torrent in a different category is borrowed. A failed add requires a
+    readable client with no matching torrent after the settling period. While qBittorrent cannot be read
     the job waits: nothing is ever submitted again on a guess.
     """
-    token = str(pending.get('token') or '')
     release_meta = _pending_release_meta(pending)
-    tagged = download_client_service.find_qbt_torrents_by_tag(qbt, token) if getattr(qbt, 'enabled', False) else None
-    if tagged is not None:
-        tagged = [torrent for torrent in tagged if str(torrent.get('hash') or '').strip()]
-    if tagged:
-        _finish_owned_qbt_submission(db, dj, qbt, tagged[0], pending)
+    owned, present = _find_pending_qbt_torrents(qbt, pending) if getattr(qbt, 'enabled', False) else (None, None)
+    if owned:
+        _finish_owned_qbt_submission(db, dj, qbt, owned[0], pending)
         return True
     if not final:
         return False
-    all_torrents = download_client_service.list_qbt_torrents(qbt) if tagged is not None else None
-    if all_torrents is None:
+    if owned is None:
         if getattr(qbt, 'enabled', False):
             _note_client_unreadable(ownership.QBITTORRENT)
         _wait_for_unreachable_client(db, dj, 'qBittorrent')
         return False
-    present = _qbt_torrent_with_any_hash(all_torrents, pending.get('hashes'))
-    if present is not None and str(present.get('hash') or '').strip():
-        if token and token in download_client_service.qbt_torrent_tags(present):
-            _finish_owned_qbt_submission(db, dj, qbt, present, pending)
-            return True
-        # In qBittorrent without our one-time tag: another app added the same
-        # torrent first and our add was turned down.
+    if present is not None:
         _store_pending_submission(db, dj, None)
         _borrow_existing_qbt_torrent(db, dj, qbt, present, release_meta)
         return True
@@ -4159,7 +4163,7 @@ def _limits_pending_record(torrent_hash: str, limits: object) -> dict | None:
 
 
 def _finish_owned_qbt_submission(db: Session, dj: DownloadJob, qbt, torrent: dict, pending: dict) -> None:
-    """Record a torrent our add created, link the job to it and drop the one-time tag."""
+    """Record the new torrent and link the job, clearing any legacy receipt tag."""
     # The hash comes from qBittorrent: v1, v2 and hybrid torrents are listed
     # under different ids, so it is never computed here.
     torrent_hash = ownership.normalize_client_id(ownership.QBITTORRENT, torrent.get('hash'))
@@ -4175,7 +4179,8 @@ def _finish_owned_qbt_submission(db: Session, dj: DownloadJob, qbt, torrent: dic
     )
     _publish_download_job(dj)
     logger.info('Download job %s now downloading via qbittorrent; hash=%s', dj.id, torrent_hash)
-    download_client_service.clear_qbt_one_time_tag(qbt, token, torrent_hash)
+    if token:
+        download_client_service.clear_qbt_one_time_tag(qbt, token, torrent_hash)
     _confirm_qbt_share_limits(db, dj, qbt, torrent_hash, pending.get('limits'))
     if str(torrent.get('category') or '') == category:
         _categorized_qbt_job_ids.add(dj.id)
@@ -4395,8 +4400,7 @@ def _settle_pending_submission_of_tracked_job(db: Session, dj: DownloadJob, qbt,
 
     Either the seed limits still have to be confirmed on the job's torrent, or
     the job was pointed at another item while its own add was still open; the
-    item that add created is then recorded as ours so it is not left behind
-    with its one-time tag.
+    item that add created is then recorded as ours.
     """
     pending = _load_pending_submission(dj)
     if pending is None:
@@ -4442,23 +4446,24 @@ def _settle_pending_submission_of_tracked_job(db: Session, dj: DownloadJob, qbt,
     if not getattr(qbt, 'enabled', False):
         return
     token = str(pending.get('token') or '')
-    tagged = download_client_service.find_qbt_torrents_by_tag(qbt, token)
-    if tagged is None:
+    owned, present = _find_pending_qbt_torrents(qbt, pending)
+    if owned is None:
         return
-    for torrent in tagged:
+    for torrent in owned:
         torrent_hash = ownership.normalize_client_id(ownership.QBITTORRENT, torrent.get('hash'))
         if not torrent_hash:
             continue
         ownership.record_owned_item(
             db, ownership.QBITTORRENT, torrent_hash, category=str(pending.get('category') or '') or None,
         )
-        download_client_service.clear_qbt_one_time_tag(qbt, token, torrent_hash)
+        if token:
+            download_client_service.clear_qbt_one_time_tag(qbt, token, torrent_hash)
         limits = pending.get('limits') if isinstance(pending.get('limits'), dict) else {}
         download_client_service.ensure_qbt_share_limits(
             qbt, torrent_hash,
             ratio_limit=limits.get('ratio_limit'), seeding_time_limit=limits.get('seeding_time_limit'),
         )
-    if tagged or _pending_settle_expired(db, dj, pending):
+    if owned or present is not None or _pending_settle_expired(db, dj, pending):
         _store_pending_submission(db, dj, None)
 
 

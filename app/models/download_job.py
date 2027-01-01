@@ -58,7 +58,7 @@ class DownloadJob(Base):
     review_data: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     # JSON. What was handed to the download client and has not been confirmed
-    # yet: the one-time tag, the release and the client. Written before the
+    # yet: the expected hash or legacy tag, release and client. Written before the
     # request is made so a timeout or restart never submits a release twice.
     pending_submission: Mapped[str | None] = mapped_column(Text, nullable=True)
     encode_job_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
